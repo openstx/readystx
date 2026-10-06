@@ -1,0 +1,367 @@
+# Copyright (c) 2026 OpenSTX Foundation
+# SPDX-License-Identifier: Apache-2.0
+# Sample-local configuration; sourced on top of the full Kconfig tree.
+#
+# Same ownership rule as the bcast sample: variants of this
+# application are .conf fragments next to this file, applied with
+# -Dralprobe_EXTRA_CONF_FILE=<name>.conf, and each sets one readable
+# switch whose numbers live here as defaults. What the RADIO does -
+# which PHY, the debug pins - is a readystx snippet and not this
+# sample's business.
+
+mainmenu "readystx ralprobe sample"
+
+config READYSTX_PROBE_ROLE_TX
+	bool "Transmit instead of receive"
+	default n
+	help
+	  If set, this image transmits one frame per period and never
+	  listens (tx.conf). Otherwise it listens with scan = true,
+	  requests PSDU trigger indexes and checks every reception. A
+	  two-board bench check runs one of each.
+
+config READYSTX_PROBE_PSDU_LEN
+	int "PSDU octets per frame, or 0 for the PHY's advertised maximum"
+	default 16
+	range 0 255
+	help
+	  Plaintext frame size both roles agree on. 0 selects whatever
+	  phyMaxPacketSize reports for the bound PHY (maxframe.conf),
+	  which is the maximal-frame case: 127 octets on the IEEE
+	  802.15.4 PHY, its FCS among them, 251 on the Bluetooth one -
+	  the Data PDU's payload bound, not the 255 its LENGTH octet
+	  reaches with a MIC behind the payload.
+
+	  A short default would hide that case, and a fixed number
+	  would hide the PHY, so the fragment selects the attribute and
+	  the attribute selects the number.
+
+	  Values other than 0 must be small enough that a trigger index
+	  one octet past the PSDU still exists, which on Bluetooth LE is
+	  what proves the port does not report a CRC octet as PSDU data;
+	  on IEEE 802.15.4 the FCS is the PSDU's own last two octets and
+	  that index lies past the frame.
+
+config READYSTX_PROBE_CHANNEL
+	int "Channel number within the bound PHY's channel plan"
+	default 25 if READYSTX_NRF52_PHY_IEEE
+	default 36
+	range 0 65535
+	help
+	  phyCurrentChannelInfo, written through RAL_Conf_Set before the
+	  first command; the value is the number of a channel in the
+	  bound PHY's plan and nothing else. Same defaults as the bcast
+	  sample, so a probe run stays on the carrier the rest of the
+	  bench uses. Must match on both boards.
+
+config READYSTX_PROBE_HOP
+	bool "Alternate between two channels (transmit role)"
+	default n
+	depends on READYSTX_PROBE_ROLE_TX
+	help
+	  If set, the transmit role writes phyCurrentChannelInfo from
+	  inside its own end event - the one instant a timer-free client
+	  has for it, since the service refuses a write while the RAL is
+	  PENDING or RUNNING - and the next frame goes out on the new
+	  value (hop.conf).
+
+	  A BENCH SEQUENCE and nothing more. No layer of the
+	  specification owns a channel sequence: no normative sentence of
+	  the Core documents mentions a channel, their one mention of the
+	  word puts the setting in the RAL as a persistent attribute, and
+	  the Protocol draft contains none of channel, hop, frequency or
+	  carrier. Two channels alternating is a way to EXECUTE a switch
+	  on hardware, not a proposal that anything should hop this way.
+
+	  The receiver does not follow, and that is the point: a fixed
+	  receiver hears the frames of one channel and not the other,
+	  which is what says the switch reached the air rather than only
+	  the attribute store.
+
+config READYSTX_PROBE_HOP_CHANNEL
+	int "The second channel of the pair"
+	depends on READYSTX_PROBE_HOP
+	default 11 if READYSTX_NRF52_PHY_IEEE
+	default 0
+	range 0 65535
+	help
+	  The other half of the pair READYSTX_PROBE_CHANNEL starts on, a
+	  channel number of the same plan.
+
+	  Both defaults are as far from the sample's own default channel
+	  as the plan allows, because the cost a switch could have is the
+	  synthesizer's relock and adjacent channels are the case least
+	  likely to show one: 25 and 11 are 70 MHz apart on the IEEE
+	  802.15.4 2450 MHz plan, 36 and 0 are 74 MHz apart on the
+	  Bluetooth one.
+
+config READYSTX_PROBE_HOP_EVERY
+	int "Transmissions on one channel before the sequence moves"
+	depends on READYSTX_PROBE_HOP
+	default 2
+	range 1 255
+	help
+	  2 is the value a capture wants rather than 1. At 1 every
+	  transmission follows a channel change, so a switch that cost a
+	  fixed amount of time would lengthen every span equally and be
+	  invisible without a second run to compare against. At 2 the
+	  transmissions alternate between one whose frequency differs from
+	  the last operation's and one whose frequency is the same, so a
+	  cost that depends on how far the synthesizer has to move appears
+	  as a period-2 pattern inside ONE capture, on one board, in one
+	  run.
+
+	  What does NOT alternate is whether the register is written: the
+	  port programs the frequency at every arm, on a radio it has
+	  disabled, so there is no such thing here as an operation that
+	  skips the write. Only the value differs.
+
+	  The receiver's side of the same choice: with this at 1 a fixed
+	  receiver hears every other frame and the frame counters it does
+	  hear step by 2, at 2 they step 1, 3, 1, 3. Either signature says
+	  the frames it did not hear went somewhere else.
+
+config READYSTX_PROBE_AA_SWAP
+	bool "Alternate between two access addresses (transmit role)"
+	default n
+	depends on READYSTX_PROBE_ROLE_TX && !READYSTX_PROBE_HOP
+	depends on !READYSTX_NRF52_PHY_IEEE
+	help
+	  If set, the transmit role writes phyBleAccessAddress from inside
+	  its own end event, two frames on the address the bound port
+	  served at start-up and two on READYSTX_PROBE_AA_SWAP_ADDRESS, in
+	  turn (aa-swap.conf). The end event is the instant hop.conf
+	  writes the channel from, for the same reason: the service
+	  refuses a write while the RAL is PENDING or RUNNING.
+
+	  What it executes is the rule no suite reaches: a write the port
+	  accepts takes effect on the next operation the RAL arms.
+	  The next frame is armed in the same end event, right after the
+	  write. The port keeps the radio powered and programmed beneath
+	  every armed operation and sets it up again only at a wake from
+	  SLEEP, which this probe does not take, so only the port
+	  applying the value at the write can put the new address on air,
+	  at the default period and at aa-near.conf's 3 ms alike.
+
+	  Two frames per address, fixed, so the receiver's frame-counter
+	  steps read exactly as they do for hop.conf. The receiver runs
+	  the same application unchanged, on the served address, and
+	  hears two frames of every four.
+
+	  A BENCH SEQUENCE: two addresses alternating is a way to execute
+	  a write on hardware, not a model of how a client should use the
+	  attribute. Bluetooth only, because no other binding serves it.
+
+config READYSTX_PROBE_AA_SWAP_ADDRESS
+	hex "The second access address of the pair"
+	depends on READYSTX_PROBE_AA_SWAP
+	default 0xB89F3C49
+	range 0x0 0xFFFFFFFF
+	help
+	  The address the sequence moves to and back from. The default is
+	  the candidate that ranks next after the address the Bluetooth
+	  profile ships under the rules the nRF52 port states for its
+	  access address, so it passes every one of them. It also shares
+	  that address's least significant bit, and so its preamble
+	  (Bluetooth Core 6.3, Vol 6, Part B, 2.1.1): the only thing on
+	  air that differs between the two halves of the pair is the
+	  address itself, which differs in every octet.
+
+config READYSTX_PROBE_PERIOD_MS
+	int "Milliseconds between transmissions (transmit role)"
+	default 20
+	range 1 10000
+	help
+	  The transmitter chains each frame from the end event of the
+	  last one, so this is the whole pacing mechanism: there is no
+	  timer in this stack. Short enough to gather statistics
+	  quickly, long enough that a rejected schedule is visible as a
+	  gap rather than as a busy radio.
+
+config READYSTX_PROBE_RX_LEAD_TICKS
+	int "Radio ticks ahead of now for the receive window (receive role)"
+	default 8000
+	help
+	  Where the receive window opens: rx_min_at is this far ahead of
+	  the instant the receiver arms. With scan = true the port
+	  listens immediately, and a frame whose PTA precedes rx_min_at
+	  is disregarded, so the lead is a stretch after every arm in
+	  which no frame is received: it has to pass intake validation,
+	  which rejects a target closer than the port's
+	  min_schedule_lead, and stay short against the transmitter's
+	  period. 8000 ticks is 500 us at 16 MHz, comfortably past the
+	  widest lead any PHY of this platform declares (333 us on IEEE
+	  802.15.4).
+
+config READYSTX_PROBE_RX_SPAN_TICKS
+	int "rx_max_at - rx_min_at of the receive window, in radio ticks (receive role)"
+	default 1600000000
+	range 0 2147483647
+	help
+	  How long the receive window stays open. The receiver does not
+	  know when its transmitter sends, and a frame whose PTA follows
+	  rx_max_at ends the scan ERROR_PTA_TIMEOUT whatever scan says,
+	  so the default covers every frame a transmitter of this sample
+	  sends: 1600000000 ticks is 100 s at 16 MHz, longer than the
+	  longest READYSTX_PROBE_PERIOD_MS and than the time an operator
+	  takes to start the second board.
+
+	  deadline-spent.conf sets 0, a window that closes at rx_min_at,
+	  so every frame the transmitter sends arrives after it.
+
+config READYSTX_PROBE_FRAME_TIMEOUT
+	int "frame_timeout for the receive window, in radio ticks (0 = none)"
+	default 7008 if READYSTX_PROBE_OVERFLOW_BAND && READYSTX_NRF52_PHY_IEEE
+	default 2016 if READYSTX_PROBE_OVERFLOW_BAND
+	default 12800 if READYSTX_PROBE_OVERFLOW && READYSTX_NRF52_PHY_IEEE
+	default 2560 if READYSTX_PROBE_OVERFLOW
+	default 0
+	range 0 100000000
+	help
+	  RAL_Rx_Schedule_Cmd's frame_timeout: a duration, ignored when
+	  0, naming a DEADLINE at which the RAL stops an unfinished
+	  reception. It is measured from rx_max_at, scan or not, so it
+	  lands inside a frame only where the window ends shortly ahead
+	  of that frame's PTA - and this probe's receiver does not know
+	  when its transmitter sends, so under the default
+	  READYSTX_PROBE_RX_SPAN_TICKS every deadline lies past every
+	  frame. Core passes 0 and so does every other client in this
+	  tree.
+
+	  Two values are fragments beside this file:
+
+	    deadline-spent.conf   1 tick, under a window that closes at
+	                          rx_min_at. Every frame's PTA follows
+	                          rx_max_at and the deadline is spent
+	                          before the frame begins, so every
+	                          reception must end ERROR_PTA_TIMEOUT at
+	                          the frame's detection, ahead of the
+	                          spent deadline, with no trigger event,
+	                          and the radio must re-arm afterwards.
+	    deadline-slack.conf   more ticks than the ether can spend, so
+	                          every reception must still succeed -
+	                          which is what shows that arming the
+	                          deadline timer at every frame lock
+	                          disturbs nothing.
+
+	  READYSTX_PROBE_OVERFLOW gives it a third value by default, per
+	  PHY, sized for a frame longer than the receive buffer: later
+	  than a payload truncated at the buffer's PSDU room would end,
+	  and earlier than the frame on air ends, counted from the PTA.
+	  The port judges a deadline against where the announced frame
+	  ends, and the END capture each console line carries says which
+	  instant the radio itself stopped at. Measured from rx_max_at,
+	  as it is, the value lies past every frame under the default
+	  span, so the fixture's receptions conclude as they do with no
+	  deadline until its receive window bounds each frame's PTA. In
+	  octets of airtime after the PTA:
+
+	    Bluetooth LE 1M   2560 ticks, 20 octets (160 us). A payload
+	                      truncated at 14 octets ends with its
+	                      3-octet CRC at 17; a 40-octet frame ends
+	                      at 43 and a 251-octet one at 254.
+	    IEEE 802.15.4     12800 ticks, 25 octets (800 us). A payload
+	                      truncated at MAXLEN ends at 14, the room
+	                      the buffer leaves behind the PHR's two
+	                      stored octets; a 40-octet PSDU ends at 40
+	                      and a 127-octet one at 127, the FCS being
+	                      the PSDU's own last octets.
+
+	  The port's frame timer fires late and never early, by less than
+	  three kernel ticks (about 92 us at 32768 Hz) before the work
+	  handler it wakes runs, so on Bluetooth a 40-octet frame leaves
+	  that lateness little room and the maximal frame leaves it
+	  plenty. overflow-nodeadline.conf sets 0 for the control that
+	  reads END with nothing else able to conclude the reception.
+	  READYSTX_PROBE_OVERFLOW_BAND sizes the deadline for inside that
+	  lateness instead (overflow-band.conf).
+
+config READYSTX_PROBE_OVERFLOW
+	bool "Receive into a PacketBuffer shorter than the frame (receive role)"
+	default n
+	depends on !READYSTX_PROBE_ROLE_TX
+	help
+	  The buffer-overrun fixture (overflow-rx.conf). Every reception
+	  is armed into one PacketBuffer of
+	  READYSTX_PROBE_OVERFLOW_BUF_SIZE octets, and the frames
+	  overflow-tx.conf sends are longer than it can hold. Such a
+	  reception stores what the buffer affords and no more,
+	  and its PSDU is longer than the declared psdu_length, so
+	  it concludes ERROR_FRAME_REJECTED where no deadline
+	  concludes it first.
+
+	  What no suite can say is WHEN the reception concludes on this
+	  port. The port programs PCNF1.MAXLEN from the buffer's room,
+	  and the Product Specification says a longer payload is truncated
+	  at MAXLEN and its CRC calculated as if the packet were MAXLEN
+	  long, which leaves open whether END follows the truncated
+	  payload or the frame on air. So every conclusion is reported,
+	  one line per reception: its status, the ADDRESS and END instants
+	  the port's clock captured for it, where its frame deadline lay,
+	  how many leading octets of the frame reached RAM, and whether
+	  any octet past the PacketBuffer changed. The rstx-debug-cutoff
+	  snippet puts the same END and DISABLED edges on a logic
+	  analyzer.
+
+	  The receiver does not need the frame's length. It recognizes
+	  the transmitter's frames by their octet pattern and reports the
+	  LENGTH octet the radio stored, so one receiver image serves
+	  every frame length a transmitter image sends.
+
+config READYSTX_PROBE_OVERFLOW_BUF_SIZE
+	int "buffer_size of the overrun fixture's PacketBuffer (0 = full size)"
+	default 16
+	range 0 255
+	depends on READYSTX_PROBE_OVERFLOW
+	help
+	  16 octets leaves 14 of PSDU room on both PHYs: Bluetooth LE 1M
+	  puts two header octets ahead of the PSDU, and IEEE 802.15.4
+	  stores its one-octet PHR as two, the Frame Length and the
+	  Reserved bit (rstx_nrf52_phy_rx_capacity). The port programs
+	  MAXLEN from that room, so every frame of overflow-tx.conf
+	  overruns it.
+
+	  0 sizes the buffer as PHY_MAX_PSDU_LENGTH plus
+	  bufferSpaceMargin, which no frame of this PHY overruns
+	  (overflow-fullbuf.conf). That is the control that isolates the
+	  buffer: the same deadline over the same frames, with the
+	  truncation taken out.
+
+config READYSTX_PROBE_OVERFLOW_BAND
+	bool "Place the overrun fixture's frame deadline just ahead of the truncated END"
+	default n
+	depends on READYSTX_PROBE_OVERFLOW
+	help
+	  overflow-band.conf. The frame deadline is sized to sit 160
+	  ticks (10 us) before the END of a reception truncated at the
+	  14-octet PSDU room, so that a reception ends past its deadline
+	  with a checksum that fails over the truncated payload. In ticks
+	  after the PTA:
+
+	    Bluetooth LE 1M   2016, where the truncated payload and its
+	                      CRC end at 2176 (17 octets)
+	    IEEE 802.15.4     7008, where the truncated PSDU ends at
+	                      7168 (14 octets)
+
+	  The port's frame timer fires at least one kernel tick past the
+	  deadline (about 30.5 us at 32768 Hz), so END reaches the port
+	  first and the reception is judged on the END capture - the one
+	  place where a spent deadline and a failed checksum are both
+	  known. A PPDU not received within frame_timeout concludes
+	  ERROR_FRAME_TIMEOUT, whatever its checksum then says; each
+	  console line carries the END and deadline instants that show
+	  where the reception ended against the deadline. The deadline
+	  is measured from rx_max_at (READYSTX_PROBE_FRAME_TIMEOUT), so
+	  it sits in that band only under a receive window that bounds
+	  each frame's PTA.
+
+config READYSTX_PROBE_REPORT_EVERY
+	int "Log a summary every N frames"
+	default 50
+	range 1 10000
+	help
+	  Per-frame logging would outrun a 115200-baud console at the
+	  default period and change what it measures; the aggregate
+	  counters are the evidence anyway.
+
+source "Kconfig.zephyr"

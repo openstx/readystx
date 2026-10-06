@@ -1,0 +1,121 @@
+/*
+ * Copyright (c) 2026 OpenSTX Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/**
+ * @file
+ * @brief ReadySTX - nRF52 platform port.
+ *
+ * RAL platform port for the nRF52 family: RADIO peripheral plus one
+ * dedicated 32-bit TIMER at 16 MHz as the radio clock, extended in
+ * software to the 64-bit counter the port declares, PPI-wired
+ * absolute-time TX/RX and hardware PTA timestamp capture. Event
+ * delivery context: the ISR records the outcome, and a k_work item
+ * calls the rstx_ral_port_on_*() functions.
+ *
+ * Implementation-level, not an OpenSTX primitive surface: this is the
+ * hardware binding beneath the RAL primitives (see
+ * readystx/ral_port.h).
+ *
+ * The TIMER instance comes from the devicetree chosen node
+ * "readystx,timer" (the module CMake passes RSTX_TIMER_BASE_ADDR).
+ */
+
+#ifndef READYSTX_NRF52_PORT_H_
+#define READYSTX_NRF52_PORT_H_
+
+#include <readystx/ral_port.h>
+#include <readystx/core.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * @brief Get the nRF52 RAL platform port for the Bluetooth LE 1M PHY.
+ *
+ * One RAL instance runs one PHY: the port an application binds is
+ * what selects the radio standard, because changing standard changes
+ * the framing, the PacketBuffer layout and the scheduling lead
+ * together. This port puts Bluetooth LL data PDUs on air - the
+ * register set is the one Zephyr's Bluetooth controller programs, so
+ * a standard Bluetooth receiver told the access address decodes the
+ * frames, with the ReadySTX PSDU as their payload.
+ *
+ * `phyCurrentChannelInfo` on this port is the Bluetooth channel
+ * index, and the range it accepts is the one the port's packet
+ * profile belongs to rather than the whole plan: a Data PDU on an
+ * advertising carrier is a frame of the standard on a channel the
+ * standard reserves to another PDU kind. The port takes 0 to 36 and
+ * defaults to 36 (2478 MHz). Values outside that range end
+ * `RAL_Conf_Set_Cmd` with `INVALID_VALUE` and change nothing.
+ *
+ * There is one radio per SoC, so only one port may be bound at a
+ * time. Implementation-level, not an OpenSTX primitive: accessor for
+ * the hardware binding (readystx/ral_port.h).
+ *
+ * @return Port descriptor to pass to rstx_ral_init().
+ */
+const struct rstx_ral_port *rstx_nrf52_ble_port_get(void);
+
+#if defined(CONFIG_HAS_HW_NRF_RADIO_IEEE802154) || defined(__DOXYGEN__)
+/**
+ * @brief Get the nRF52 RAL platform port for the IEEE 802.15.4 250K
+ *        (2450 MHz O-QPSK) PHY.
+ *
+ * The second PHY this platform offers: a frame this port puts on air
+ * is a valid 802.15.4 PPDU - 4 zero preamble octets, SFD 0xA7, a PHY
+ * header counting the FCS, the standard's CRC-16 - carrying the
+ * ReadySTX PSDU as its payload, so an off-the-shelf 802.15.4 receiver
+ * decodes the PHY layer. The register set is the one Nordic's own
+ * 802.15.4 driver programs.
+ *
+ * `phyCurrentChannelInfo` on this port is the channel number alone,
+ * 11 to 26 (2405 + 5(k-11) MHz), default 25 = 2475 MHz. A channel
+ * outside the plan, or a value carrying anything above the channel
+ * number, ends `RAL_Conf_Set_Cmd` with `INVALID_VALUE` and changes
+ * nothing.
+ *
+ * `PHY_MAX_PSDU_LENGTH` is the standard's 127: the RAL PSDU is the
+ * 802.15.4 one, whose last two octets are the FCS. The radio computes
+ * the FCS on transmit and the port delivers the received one there, a
+ * protected frame's MIC behind the PSDU, so `psdu_length` counts it and
+ * a client supplies none of its content. `bufferSpaceMargin` is 1, which
+ * is what a caller adds to the PSDU when sizing `buffer_data`: the PHR
+ * ahead of it. PCNF1.MAXLEN is compared against the PHR (measured),
+ * which counts exactly the octets the PSDU does, so a buffer of that
+ * size affords the value its PSDU needs.
+ *
+ * Only available where the RADIO has the mode (nRF52840, nRF52833).
+ * There is one radio per SoC, so only one port may be bound at a time.
+ * Implementation-level, not an OpenSTX primitive: accessor for the
+ * hardware binding (readystx/ral_port.h).
+ *
+ * @return Port descriptor to pass to rstx_ral_init().
+ */
+const struct rstx_ral_port *rstx_nrf52_ieee_port_get(void);
+#endif
+
+/**
+ * @brief Get the Core system-time port bound to the Zephyr kernel
+ *        clock.
+ *
+ * Implementation-level, not an OpenSTX primitive: hardware side of
+ * the system time binding (k_uptime_ticks() at
+ * CONFIG_SYS_CLOCK_TICKS_PER_SEC, driven by the always-on RTC, so it
+ * is readable while the radio sleeps as core-overview.md requires),
+ * and of the wake alarm Core takes a skip's sleep permission through:
+ * a kernel timeout on the same clock whose expiry is replayed on the
+ * system work queue, the context every RAL outcome reaches Core in.
+ *
+ * @return Port descriptor to pass to rstx_core_init().
+ */
+const struct rstx_core_port *rstx_nrf52_core_port_get(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* READYSTX_NRF52_PORT_H_ */

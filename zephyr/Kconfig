@@ -1,0 +1,490 @@
+# Copyright (c) 2026 OpenSTX Foundation
+# SPDX-License-Identifier: Apache-2.0
+menu "ReadySTX (OpenSTX RAL + Core)"
+
+config READYSTX
+	bool "ReadySTX OpenSTX stack"
+	default n
+	help
+	  Minimal, spec-driven implementation of the OpenSTX Radio
+	  Abstraction Layer (RAL) and Core layer, plus a toy broadcast
+	  protocol for synchronous-transmission experiments.
+
+if READYSTX
+
+config READYSTX_PLATFORM_NRF52
+	bool "nRF52 radio platform"
+	depends on SOC_SERIES_NRF52X || SOC_SERIES_NRF52
+	default y if SOC_SERIES_NRF52X || SOC_SERIES_NRF52
+	select NRFX_GPPI
+	# HFXO on/off service (z_nrf_clock_control_get_onoff) for the
+	# RAL wakeup/sleep commands.
+	select CLOCK_CONTROL
+	help
+	  RAL platform port for the nRF52 family: RADIO + a dedicated
+	  32-bit TIMER at 16 MHz as radio clock, extended in software to
+	  the 64-bit counter the port declares, PPI-wired absolute-time
+	  TX/RX scheduling and PTA timestamp capture.
+
+# The port gives the HF crystal up in RAL `SLEEP`, and bridges the
+# radio clock across that interval on the always-on 32.768 kHz
+# counter. That needs one compare channel on the counter, taken
+# through nrf_rtc_timer.h - the driver hands them out, so the kernel's
+# instance need not be seized, but only as many as the image asked
+# for. The port's init fails outright without one, because a clock it
+# cannot measure is a grid it would lose silently.
+#
+# This SETS the count rather than raising a floor, and the distinction
+# is not academic: a configdefault is inserted ahead of the symbol's own
+# defaults, so whatever else in the image would have asked for more gets
+# this instead. One other consumer in tree asks - the 802.15.4 driver,
+# which wants three - so it is named here and given a channel more.
+# Anything else combining this port with a consumer of those channels
+# has to set the symbol itself, and readystx fails its init loudly if
+# what is left over is nothing.
+configdefault NRF_RTC_TIMER_USER_CHAN_COUNT
+	default 4 if READYSTX_PLATFORM_NRF52 && NRF_802154_RADIO_DRIVER
+	default 1 if READYSTX_PLATFORM_NRF52
+
+choice READYSTX_NRF52_PHY
+	prompt "Radio PHY the nRF52 umbrella bring-up binds"
+	depends on READYSTX_PLATFORM_NRF52
+	default READYSTX_NRF52_PHY_BLE
+	help
+	  One RAL instance runs one PHY, and the PHY is bound by which
+	  platform-port getter the application passes to rstx_ral_init() -
+	  not by a configuration attribute and not by the RAL. This
+	  choice only tells the umbrella convenience bring-up
+	  rstx_stack_init() (api/readystx_app.c) which getter to call; an
+	  application wiring its ports by hand ignores it and simply
+	  calls the getter it wants.
+
+config READYSTX_NRF52_PHY_BLE
+	bool "Bluetooth LE 1M"
+	help
+	  rstx_nrf52_ble_port_get(): Bluetooth LL data PDUs, 4-octet
+	  access address, CRC24, the data channels of the Bluetooth
+	  channel plan (phyCurrentChannelInfo 0..36, default 36 =
+	  2478 MHz); the advertising channels 37..39 are refused.
+
+config READYSTX_NRF52_PHY_IEEE
+	bool "IEEE 802.15.4 250K (2450 MHz O-QPSK)"
+	depends on HAS_HW_NRF_RADIO_IEEE802154
+	help
+	  rstx_nrf52_ieee_port_get(): 802.15.4 PPDUs, SFD 0xA7, no
+	  access address, FCS-inclusive PHR, channels 11..26
+	  (phyCurrentChannelInfo default 25 = 2475 MHz). Needs a part
+	  whose RADIO has the mode (nRF52840, nRF52833); the nRF52832
+	  RADIO does not.
+
+	  A network must agree on the PHY: every node needs the same
+	  image variant (snippet rstx-phy-ieee).
+
+endchoice
+
+config READYSTX_NRF52_PHY_IEEE_REQUESTED
+	bool "The build asked for the IEEE 802.15.4 PHY (set by its snippet)"
+	help
+	  Set by the rstx-phy-ieee snippet alongside the choice symbol,
+	  and deliberately WITHOUT the hardware dependency, so the build
+	  can tell "the IEEE PHY was asked for" apart from "the IEEE PHY
+	  is available". A choice symbol whose dependency is unmet simply
+	  reverts to the default, which would hand back a Bluetooth image
+	  that looks configured for 802.15.4; the module CMake turns that
+	  case into a build failure instead. Not for direct use.
+
+config READYSTX_NRF52_WAKEUP_TICKS
+	int "Radio ticks this port needs to leave SLEEP"
+	depends on READYSTX_PLATFORM_NRF52
+	default 13600
+	range 0 16000000
+	help
+	  Served as the `radioWakeupTime` configuration attribute: the
+	  interval from being asked to leave SLEEP to the radio being
+	  able to start an operation, in radio ticks. 13600 ticks is
+	  850 us at 16 MHz.
+
+	  What dominates it is the high-frequency crystal's startup, so
+	  the figure belongs to the BOARD's crystal rather than to the
+	  part, which is why it is a build-time constant an integrator
+	  sets rather than a number this port computes. The default is
+	  the longest wake measured on the project bench's nRF52840 DKs
+	  and half as much again, rounded up to 50 us: it bounds the
+	  boards measured and no other, and a deployment that measures
+	  its own board should set what it measured. A value larger
+	  than the truth costs a client margin it did not need; one
+	  smaller than the truth is a client scheduling against a radio
+	  that is not ready yet - Core wakes the radio after a slept
+	  skip too late for the action it slept ahead of, and the RAL
+	  refuses that action at intake - so the default errs long.
+
+config READYSTX_NRF52_ALARM_DELIVERY_TICKS
+	int "System ticks this port's wake alarm may reach Core late"
+	depends on READYSTX_PLATFORM_NRF52
+	default 3
+	range 0 32768
+	help
+	  Served to Core as the binding's alarm delivery bound: the
+	  longest interval, in ticks of the 32768 Hz system clock, from
+	  the instant Core arms its wake alarm for to the call reaching
+	  Core. The alarm is a kernel timeout whose expiry submits a work
+	  item to the queue Core's events run on, so the interval is that
+	  hop plus whatever the queue is running when it lands. Core wakes
+	  the radio that much earlier ahead of an action it slept for.
+
+	  The default is the longest delivery measured on the project
+	  bench's nRF52840 DKs and half as much again, rounded up to a
+	  whole tick. An application that keeps the system work queue
+	  busier than the sample does should measure its own and set it;
+	  one smaller than the truth wakes the radio too late for the
+	  action it slept ahead of, and the RAL refuses that action at
+	  intake.
+
+config READYSTX_NRF52_HFXO_ACCURACY_PPM
+	int "High-frequency crystal accuracy, in ppm"
+	depends on READYSTX_PLATFORM_NRF52
+	default 60
+	range 1 100000
+	help
+	  What the board's 32 MHz crystal is worth, in parts per million,
+	  as the high-frequency half of the one-device clock bound this
+	  port offers Core. It is the integrator's number and not the
+	  part's: the nRF52840 Product Specification states a frequency
+	  tolerance REQUIREMENT on the crystal a board fits rather than
+	  an accuracy the part guarantees, and no register reports which
+	  crystal is there.
+
+	  The default is the loosest of the figures an nRF52840 Product
+	  Specification states, fTOL_HFXO in the CLOCK electrical
+	  specification: 60 ppm for 2.4 GHz proprietary radio
+	  applications, against 40 for Bluetooth LE at packet lengths up
+	  to 200 octets and 30 above. The loosest is the default because
+	  a single value has to cover both PHYs this port binds and
+	  because a bound may be conservative; a board fitted for one of
+	  the tighter rows can say so here and get a tighter bound. A board that fits a worse crystal raises this; one
+	  that fits a better one may lower it, and gets a tighter bound
+	  for a client to schedule against. The low-frequency half is not
+	  configured here - it is the ceiling of the band Zephyr's clock
+	  driver was set up for, CLOCK_CONTROL_NRF_ACCURACY - and the
+	  served value is the larger of the two, because radio time is
+	  carried on the high-frequency crystal while the radio is on and
+	  reconstructed from the low-frequency one across every `SLEEP`,
+	  the one interval this port releases the crystal for.
+
+config READYSTX_PLATFORM_SIM
+	bool "Simulated radio platform"
+	default y if ARCH_POSIX
+	help
+	  Deterministic simulated radio platform with a virtual tick
+	  clock and an in-process "ether" connecting multiple RAL
+	  instances. Used by the host unit tests (native_sim) and for
+	  protocol experiments without hardware.
+
+config READYSTX_SECURITY
+	bool "AES-CCM frame security (a RAL that has a cipher)"
+	default n
+	# The IV seed comes from the part's own entropy source, which is
+	# the half of a cipher that cannot be portable and the reason
+	# RAL_Crypto_Iv_Seed_Command lives in the RAL at all. The
+	# simulator draws from a counted source of its own and needs no
+	# driver.
+	select ENTROPY_GENERATOR if READYSTX_PLATFORM_NRF52
+	help
+	  Compile the cipher into the image and bind it behind the
+	  platform port, so the RAL has a cipher: AES-CCM over an AES-128
+	  key, with a message integrity code of `micSize` octets (4, 8
+	  or 16). The RAL protects every partition that declares a
+	  protected region.
+
+	  Without this symbol the RAL has no cipher: it reports
+	  `nonceSize` and `micSize` 0, refuses every protected partition
+	  and ends every command of the RAL Security Service with
+	  ERROR_UNSUPPORTED. A port that binds no cipher is a RAL
+	  without one whatever this symbol says, since the build chooses
+	  the port.
+
+	  ALL nodes of a network must agree: a secured frame carries
+	  octets an unsecured node reads as payload, and an unsecured
+	  frame carries no tag a secured node could verify.
+
+	  The CCM construction is portable code in lib/crypto/ that every
+	  port links. The AES-128 block under it is chosen separately, so
+	  that a part with an engine computes the same octets as one
+	  without: see READYSTX_NRF52_AES_ECB.
+
+config READYSTX_NRF52_AES_ECB
+	bool "Take the cipher's AES block from the nRF52 ECB engine"
+	depends on READYSTX_SECURITY && READYSTX_PLATFORM_NRF52
+	default y
+	help
+	  Provide the cipher's AES-128 block from this part's ECB
+	  peripheral instead of computing it in software.
+
+	  Only the block moves. The CCM construction above it - the
+	  formatting, the CBC-MAC, the counter mode and the tag - stays
+	  the portable code in lib/crypto/, so an image built with this
+	  and one built without it put identical octets on air. What
+	  differs is the cost: the engine answers in a few microseconds
+	  where the portable block spends tens of them on this core, and
+	  the cipher runs at the point of commit inside a slot.
+
+	  Clear it to compile the portable block instead, which is the
+	  comparison the engine is held to: the same suites, the same
+	  published vectors, on the same board.
+
+	  The part's other cipher engine, CCM, is not bound. It is a
+	  Bluetooth Link Layer engine and it authenticates an octet of its
+	  input packet whether a partition declared additional data or
+	  not, so the integrity code it computes covers an octet outside
+	  the regions the code is taken over.
+
+config READYSTX_SECURITY_KEY
+	string "Network key, 32 hexadecimal characters"
+	depends on READYSTX_SECURITY
+	default "000102030405060708090a0b0c0d0e0f"
+	help
+	  The AES-CCM-128 network key every node of the network is built
+	  with. There is no key management in this tree - no
+	  provisioning, no distribution, no rekeying - so this constant
+	  is the whole of it, and a deployment whose key is in a
+	  committed default has confidentiality against nobody. The RAL
+	  says so in its log when the key is installed.
+
+	  Exactly 32 hexadecimal characters; anything else fails the
+	  build.
+
+config READYSTX_CORE
+	bool "Core layer (timeframes, slots, TREF synchronization)"
+	default y
+	help
+	  The OpenSTX Core layer: timeframe/slot scheduling in time
+	  units (TU), TREF management, CorePacket manager.
+
+config READYSTX_PROTO_BCAST
+	bool "Toy broadcast protocol"
+	default n
+	depends on READYSTX_CORE
+	help
+	  Minimal broadcast protocol: a timesync node starts a flood
+	  once per timeframe; every node relays what it receives within
+	  a budget, and followers synchronize their TREF to whichever
+	  transmission they hear first.
+
+if READYSTX_PROTO_BCAST
+
+choice
+	prompt "Synchronous flooding mode"
+	default READYSTX_BCAST_GLOSSY
+	help
+	  The two differ in what makes a node transmit; in both a node
+	  whose budget is spent listens no further. Both are given the
+	  same budget across the same slots. ALL nodes of a network must
+	  agree: wherever a node's budget and its layout together let it
+	  place more than one transmission, the two put them in different
+	  slots, so a mixed network transmits into its own receive slots.
+	  At a budget of one they run the same flood.
+
+config READYSTX_BCAST_GLOSSY
+	bool "Glossy (Rx-Tx-Rx-Tx)"
+	help
+	  Relay what was just received, then listen again. No two
+	  consecutive actions of one flood are both transmissions, so on
+	  a layout with room for the alternation a node alternates
+	  receive and transmit until its budget is spent, and listens no
+	  further; every transmission is a fresh reception's echo.
+
+config READYSTX_BCAST_ROF
+	bool "Robust Flooding (Rx-Tx-Tx-Tx)"
+	help
+	  Once the payload is in hand, transmit it in every following
+	  slot until the budget is spent, listening no further. The same
+	  airtime is concentrated behind ONE reception, which is what
+	  makes it robust where receiving again is the unreliable part,
+	  and blind for the rest of the frame, which is the trade.
+
+endchoice
+
+config READYSTX_BCAST_NSLOTS
+	int "Flood slots per timeframe"
+	default 12
+	range 1 32
+	help
+	  Action slots the protocol lays out in each timeframe, slot 0
+	  being the timesync node's beacon. Slot k+1 carries a relay of
+	  what slot k delivered, which is the synchronous transmission
+	  this protocol exists to exercise.
+
+	  1 makes the timeframe a bare beacon and 2 puts a single relay
+	  behind it - the same mechanism, not special cases. ALL nodes of
+	  a network must agree, and nslots * action_slot_tu must fit the
+	  timeframe.
+
+config READYSTX_BCAST_NTX
+	int "Transmissions per node per timeframe"
+	default 6
+	range 1 32
+	help
+	  Per-node transmission budget within the flood slots - the N of
+	  both modes. The timesync node spends one unit on its
+	  beacon.
+
+endif # READYSTX_PROTO_BCAST
+
+config READYSTX_UPCOMING_SCHEDULE_CAPACITY
+	int "Core upcoming schedule capacity"
+	default 8
+	range 4 64
+	help
+	  coreUpcomingScheduleCapacity: maximum number of schedule
+	  entries (slots and timeframe starts) not yet run to completion.
+	  The value is a readable attribute, so a client can size what it
+	  schedules ahead to it; the range is a build choice.
+
+config READYSTX_EXPIRED_SCHEDULE_CAPACITY
+	int "Core expired schedule capacity"
+	default 2
+	range 1 16
+	help
+	  coreExpiredScheduleCapacity: completed RECEIVE commands retained
+	  so their handles stay valid for CORE_Tref_Sync_Command. The
+	  specification states this limit over completed slots; a transmit
+	  handle retires when its lifecycle closes and is never valid for
+	  that command, so what is counted here is receive commands and
+	  the difference is a deliberate divergence from that statement.
+
+config READYSTX_CORE_RX_GUARD_TICKS
+	int "RX guard floor in radio ticks"
+	default 800
+	help
+	  The FLOOR of the half-width a synced receive window takes to
+	  each side of the expected PTA. Core issues rx_min_at = pta - G -
+	  D' and rx_max_at = pta + G + D, where D is the drift accumulated
+	  since the reference was last confirmed, D' the same term limited
+	  to what the RAL can still arm once the command is issued, and
+	  the PTA is the slot's start advanced by coreTxOffset rather than
+	  the slot's start itself. 800 ticks = 50 us at 16 MHz.
+
+	  This is the value coreRxGuard starts at, not the value it
+	  keeps: the guard is a Core configuration attribute a client can
+	  read and write, and this constant is what an instance
+	  initialises it to, clamped to the range the bound port's tick
+	  counter admits.
+
+	  D is computed per action from coreSystemTimeAccuracy and the
+	  interval since the last successful Tref_Sync, so this constant
+	  is not a drift budget. What it holds now is placement error, and
+	  it stays at 50 us because that is what an UNCALIBRATED follower
+	  needs: with phyRxRmarkerOffset and phyTxRmarkerOffset at their
+	  defaults of 0, the grid bias those attributes exist to remove is
+	  about 11.0 to 11.2 us on Bluetooth LE 1M and 43.8 us on IEEE
+	  802.15.4 250K - 177 to 180 and 701 ticks, measured on the
+	  project bench's pins against the transmit lead the port arms
+	  with - and a systematic no drift term reaches. A follower hears
+	  the node it took its reference from at its window's centre,
+	  since the bias enters its grid and its reception alike, and a
+	  fellow follower one bias late. The node that SET the reference
+	  hears its followers two biases late, since their grids carry one
+	  and its own reception adds the other: about 22.4 us on Bluetooth
+	  LE 1M, inside this floor, and about 87.6 us on IEEE 802.15.4,
+	  outside it. So an uncalibrated IEEE 802.15.4 image leaves
+	  rstx-bcast's timesync node deaf to its followers' relays, and in
+	  Glossy mode, which relays only what it received, that node
+	  transmits once per flood - measured, not only derived.
+	  Calibrated, the bias is gone and the floor holds on both PHYs.
+
+	  Calibrate the population and what remains is smaller by two
+	  orders of magnitude: over three captures and about nine
+	  thousand receptions the worst placement error within one
+	  re-anchor period was 563 ns on IEEE 802.15.4 250K and 376 ns on
+	  Bluetooth LE 1M. Narrowing this constant to that residual is
+	  measured and not taken, because a node that never runs
+	  CORE_Tref_Sync_Command confirms no reference and gets no drift
+	  term to compensate - rstx-bcast's timesync role is such a node
+	  and it receives, on IEEE 802.15.4 once calibrated.
+
+config READYSTX_PACKET_POOL_SIZE
+	int "CorePacket pool size"
+	default 4
+	range 1 16
+	help
+	  Number of CorePacket objects (each wrapping one RAL
+	  PacketBuffer) available from the Core packet manager. Each
+	  costs one slot of the octet pool inside the Core instance,
+	  which is where the frame octets live because the Buffer
+	  Manager requires its caller to supply them. A build
+	  reaches at most RSTX_RAL_BUFFER_POOL_SIZE of them whatever
+	  this says, since every CorePacket also takes a RAL buffer.
+
+config READYSTX_NRF52_BRIDGE_DIAG
+	bool "nRF52 crystal bridge diagnostics log"
+	depends on READYSTX_PLATFORM_NRF52
+	default n
+	help
+	  Log, for every `SLEEP` the port gave the HF crystal up for,
+	  how long the interval was in ticks of the always-on counter and
+	  what the closing correction moved the radio clock by, in signed
+	  radio ticks. The radio clock is stopped across the interval, so
+	  the second number is the interval less what the restarted TIMER
+	  counted before the closing pin: a bench run reads it as the
+	  witness that the clock was stopped and the bridge closed, not
+	  as a measurement of the part. Implementation diagnostics only.
+
+config READYSTX_CORE_TIMING_DIAG
+	bool "Core timing diagnostics log"
+	default n
+	help
+	  Log, for every successful receive action, the signed offset in
+	  radio ticks between the received PTA timestamp and the slot
+	  start. Implementation diagnostics only (the Core API never
+	  exposes radio time, per the spec); used for on-air calibration.
+
+config READYSTX_CORE_DISPATCH_DIAG
+	bool "Core dispatch depth counter"
+	default n
+	help
+	  Count the call depth of the Core dispatch loop and keep its
+	  maximum. The re-entrancy guard bounds that depth at 1, and no
+	  event sequence can show it: a nested dispatch submits the entry
+	  the outer loop would have submitted, so the emitted events are
+	  the same whether the guard is there or not. What the guard
+	  prevents is recursion that grows with every intake rejection a
+	  client answers by scheduling again, which ends in a stack
+	  overflow rather than in a wrong event.
+
+	  Conformance tests only; no production build sets it.
+
+config READYSTX_DEBUG_GPIO
+	bool "Hardware-routed radio debug pins (nRF52)"
+	default n
+	depends on READYSTX_PLATFORM_NRF52
+	# GPIOTE channels are shared with the app: allocation goes
+	# through the nrfx_gpiote allocator (the Zephyr gpio driver
+	# draws from the same pool).
+	select NRFX_GPIOTE
+	help
+	  Route radio events to GPIOTE pins via PPI for logic-analyzer
+	  timing capture: the txrx window (READY set, END clear), the
+	  ADDRESS toggle (the PTA edge), the TXEN/RXEN arming edges
+	  (forks of the schedule PPI channels), and BCMATCH, the PSDU
+	  trigger edge, which shares the TXEN pin unless the board
+	  gives it one of its own - a transmit arm and a bit-counter
+	  match cannot occur in the same operation, which is a property
+	  of the port parking that compare rather than of the hardware.
+
+	  WHICH pins carry them is board data: a readystx,debug-pins
+	  devicetree node names one per event (the rstx-debug-pins
+	  snippet ships the bench map for the nRF52840 DK), and a build
+	  without such a node fails with a message saying so. Pure
+	  hardware routing: on-air timing is unaffected.
+
+config READYSTX_LOG_LEVEL
+	int "ReadySTX log level"
+	default 3
+	range 0 4
+	help
+	  0=off 1=error 2=warning 3=info 4=debug, passed to the Zephyr
+	  log subsystem for all ReadySTX modules.
+
+endif # READYSTX
+
+endmenu

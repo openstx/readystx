@@ -1,0 +1,10 @@
+# Copyright (c) 2026 OpenSTX Foundation
+# SPDX-License-Identifier: Apache-2.0
+tests:
+  readystx.core.conf:
+    platform_allow:
+      - native_sim
+      - nrf52840dk/nrf52840
+    integration_platforms:
+      - native_sim
+    tags: readystx

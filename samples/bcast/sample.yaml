@@ -1,0 +1,52 @@
+# Copyright (c) 2026 OpenSTX Foundation
+# SPDX-License-Identifier: Apache-2.0
+sample:
+  name: ReadySTX bcast
+  description: Toy OpenSTX broadcast protocol (TS beacons, follower syncs)
+common:
+  tags:
+    - readystx
+    - radio
+  integration_platforms:
+    - nrf52840dk/nrf52840
+  platform_allow:
+    - nrf52840dk/nrf52840
+    - nrf52dk/nrf52832
+# One entry per variant, each naming the same fragment a hand build
+# would pass to -Dbcast_EXTRA_CONF_FILE, so the two cannot describe
+# different images. The PHY is a ReadySTX snippet rather than a sample
+# fragment, hence SNIPPET= for that one; the flood layout is the
+# protocol's Kconfig and needs no sample variant at all.
+tests:
+  sample.readystx.bcast.follower:
+    build_only: true
+  sample.readystx.bcast.ts:
+    build_only: true
+    extra_conf_files:
+      - ts.conf
+  sample.readystx.bcast.sec.wrongkey:
+    build_only: true
+    extra_conf_files:
+      - sec.conf
+      - wrongkey.conf
+  sample.readystx.bcast.calibrated:
+    build_only: true
+    extra_conf_files:
+      - uncalibrated.conf
+      - calibrated.conf
+  sample.readystx.bcast.uncalibrated:
+    build_only: true
+    extra_conf_files:
+      - uncalibrated.conf
+  sample.readystx.bcast.maxpower:
+    build_only: true
+    extra_conf_files:
+      - maxpower.conf
+  sample.readystx.bcast.ieee:
+    build_only: true
+    platform_allow:
+      - nrf52840dk/nrf52840
+    extra_args:
+      - SNIPPET=rstx-phy-ieee
+    extra_conf_files:
+      - ts.conf

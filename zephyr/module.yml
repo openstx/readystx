@@ -1,0 +1,16 @@
+# Copyright (c) 2026 OpenSTX Foundation
+# SPDX-License-Identifier: Apache-2.0
+name: readystx
+build:
+  cmake: zephyr/readystx
+  kconfig: zephyr/Kconfig
+  settings:
+    snippet_root: zephyr
+    # dts/bindings/ carries the readystx,debug-pins binding, so an
+    # application's overlay can name the pins the port routes radio
+    # events to.
+    dts_root: .
+samples:
+  - samples
+tests:
+  - tests

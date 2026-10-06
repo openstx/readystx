@@ -1,0 +1,517 @@
+/*
+ * Copyright (c) 2026 OpenSTX Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+/*
+ * ReadySTX - hardware-routed radio debug pins (CONFIG_READYSTX_DEBUG_GPIO)
+ *
+ * Routes RADIO and schedule events to the bench logic-analyzer pins
+ * (nRF52840 DK convention) purely in hardware: GPIOTE tasks fired
+ * over PPI, wired once at port init.
+ *
+ * On-air neutrality: a debug build is on-air identical to a plain
+ * build. Everything here happens at init time - the additions are
+ * FORK task endpoints on the port's existing PPI channels plus
+ * dedicated READY, BCMATCH and optional DISABLED channels; the arm
+ * paths, timing constants and ISRs are
+ * untouched, and after init there is ZERO CPU involvement (no ISR
+ * code, no software pin toggling).
+ *
+ * Pin map: devicetree, not this file. A node with the
+ * `readystx,debug-pins` compatible names one pin per event
+ * (dts/bindings/readystx,debug-pins.yaml), because which pins carry
+ * them is a property of the board and of the rig clipped to it. The
+ * rstx-debug-pins snippet ships the bench convention for the nRF52840
+ * DK - P1.01 txrx, P1.02 addr, P1.03 txen, P1.04 rxen - and any other
+ * board or probe layout supplies its own overlay.
+ *
+ * What each pin carries, which IS this file's business:
+ *
+ *   txrx    SET on RADIO EVENTS_READY, CLR on EVENTS_END. An operation
+ *           that concludes without an END event (RX detection timeout,
+ *           abort) leaves the pin high until the next operation's END
+ *           edge.
+ *   addr    toggle on EVENTS_ADDRESS (TX and RX alike). This is the
+ *           ADDRESS anchor, the end of the sync header: the end of the
+ *           access address on Bluetooth, the end of the SFD on
+ *           802.15.4. The spec PTA is one PHY header of airtime later
+ *           - 16 us at BLE 1M (S0 plus LENGTH, two octets) and 32 us
+ *           at IEEE 802.15.4 250K (the single PHR octet) - so all pin
+ *           deltas measured here are ADDRESS-anchored, and the
+ *           correction is the bound PHY's own.
+ *   txen    toggle when COMPARE[SCHEDULE] fires TASKS_TXEN.
+ *   rxen    toggle when COMPARE[SCHEDULE] fires TASKS_RXEN.
+ *   bcmatch toggle on EVENTS_BCMATCH, the PSDU trigger edge.
+ *           Optional: without a pin of its own it shares txen, which
+ *           is safe because the two cannot occur in one operation -
+ *           the schedule compare drives TASKS_TXEN only on a transmit,
+ *           the bit counter matches only during a receive that
+ *           requested trigger indexes - and rxen tells a capture which
+ *           kind of operation it is looking at. The second half of that
+ *           is the port's doing rather than the hardware's: the bit
+ *           counter runs on every operation, and what keeps it from
+ *           matching is a compare parked out of reach whenever no index
+ *           is armed, in the static configuration as well as at
+ *           teardown.
+ *
+ *           Against the addr edge of the same board it measures what
+ *           no serial log can: where the bit counter actually anchors.
+ *           A trigger at PSDU index i must land (hdr_octets + i + 1)
+ *           octets of airtime after addr, 8 us per octet on Bluetooth
+ *           LE 1M and 32 us on 802.15.4, and one octet of error there
+ *           is the difference between reporting an octet and promising
+ *           one still on air.
+ *   disabled toggle on EVENTS_DISABLED, after either TX or RX ramp-down.
+ *           Optional and separate from txrx: an aborted reception has
+ *           no END edge, so this is the hardware cutoff witness.
+ *
+ * PPI channel / fork map after init. Verified against nrf52_hw_init
+ * (nrf52_port.c): each of the port's five channels carries exactly
+ * one event and one primary task endpoint, so every FORK slot is
+ * free for a pin task; events with no port channel get their own route:
+ *
+ *   channel          EEP                      TEP (primary)         FORK (added here)
+ *   ch_txen          TIMER COMPARE[SCHEDULE]  RADIO TASKS_TXEN      GPIOTE OUT -> txen
+ *   ch_rxen          TIMER COMPARE[SCHEDULE]  RADIO TASKS_RXEN      GPIOTE OUT -> rxen
+ *   ch_addr_capture  RADIO EVENTS_ADDRESS     TIMER CAPTURE[2]      GPIOTE OUT -> addr
+ *   ch_end_capture   RADIO EVENTS_END         TIMER CAPTURE[3]      GPIOTE CLR -> txrx
+ *   ch_bridge        RTC COMPARE (user chan)  TIMER CAPTURE[4]      - (free)
+ *   ch_ready (new)   RADIO EVENTS_READY       GPIOTE SET -> txrx    -
+ *   ch_bcmatch (new) RADIO EVENTS_BCMATCH     GPIOTE OUT -> bcmatch -
+ *   ch_disabled(new) RADIO EVENTS_DISABLED   GPIOTE OUT -> disabled -
+ *
+ * The END fork can carry only ONE task: it serves the P1.01 clear
+ * because the CAPTURE[3] capture is the channel's primary endpoint
+ * and the fork was free. EVENTS_END is the frame-end event on both
+ * PHYs - after the CRC on Bluetooth, after the FCS on 802.15.4 - so
+ * the txrx falling edge means the same thing whichever PHY the
+ * image binds. Should a future change occupy a fork this
+ * file needs, allocate an extra PPI channel instead (nRF52 has 20;
+ * with ch_ready and ch_bcmatch the port uses 7, or 8 when DISABLED is
+ * also exposed). The txen/rxen forks
+ * ride the per-arm enable/disable of their channels, so they pulse
+ * exactly when the schedule compare actually starts a ramp-up.
+ *
+ * GPIOTE channels (4, plus optional bcmatch and disabled pins, of 8) are allocated
+ * through the nrfx allocator
+ * shared with the Zephyr gpio driver. Any allocation failure fails
+ * the whole port init (fail loudly) - a partial pin set is never
+ * silently accepted.
+ *
+ * Implementation-level diagnostics, not an OpenSTX primitive surface;
+ * feeds the rmarker calibration.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <zephyr/devicetree.h>
+#include <zephyr/sys/util.h>
+#include <soc_nrf_common.h>
+
+#include <hal/nrf_gpio.h>
+#include <hal/nrf_gpiote.h>
+#include <hal/nrf_radio.h>
+#include <helpers/nrfx_gppi.h>
+#include <gpiote_nrfx.h>
+
+#include "nrf52_private.h"
+
+/*
+ * The pins come from the board, through a node the application's
+ * devicetree provides (the rstx-debug-pins snippet ships one for the
+ * nRF52840 DK). Absolute pin numbers are what the GPIOTE task
+ * configuration wants, which is exactly what NRF_DT_GPIOS_TO_PSEL
+ * produces from a `<&gpioN pin flags>` specifier. The flags cell is
+ * not read: what a pin does is decided by the event routed to it.
+ */
+#define RSTX_DBG_NODE DT_COMPAT_GET_ANY_STATUS_OKAY(readystx_debug_pins)
+
+BUILD_ASSERT(DT_HAS_COMPAT_STATUS_OKAY(readystx_debug_pins),
+	     "READYSTX_DEBUG_GPIO needs a readystx,debug-pins devicetree "
+	     "node naming the pins to route radio events to; the "
+	     "rstx-debug-pins snippet carries one for the boards it knows");
+
+/*
+ * A pin named in devicetree is a pin routed, and one that is not named
+ * builds no code at all. That is the whole enable mechanism: there is
+ * no per-pin Kconfig, because which events a rig can watch is a
+ * property of how many probes are clipped to the board and of nothing
+ * else. A two-channel rig names two pins and gets two.
+ *
+ * PIN_ABSENT is what an unnamed pin expands to. Nothing compares
+ * against it - every use is guarded by the matching HAS macro - so it
+ * only has to be a value the expansion can carry.
+ */
+#define RSTX_DBG_PIN_ABSENT 0xffffffffu
+
+#if DT_HAS_COMPAT_STATUS_OKAY(readystx_debug_pins)
+#define RSTX_DBG_HAS_TXRX DT_NODE_HAS_PROP(RSTX_DBG_NODE, txrx_gpios)
+#define RSTX_DBG_HAS_ADDR DT_NODE_HAS_PROP(RSTX_DBG_NODE, addr_gpios)
+#define RSTX_DBG_HAS_TXEN DT_NODE_HAS_PROP(RSTX_DBG_NODE, txen_gpios)
+#define RSTX_DBG_HAS_RXEN DT_NODE_HAS_PROP(RSTX_DBG_NODE, rxen_gpios)
+/* BCMATCH shares the txen pin unless the board gives it one of its
+ * own: the two events cannot occur in the same operation (see the map
+ * above), so a four-channel rig loses nothing by sharing. That rule
+ * rests on the port parking the bit-counter compare out of reach
+ * whenever no trigger index is armed - including in the configuration
+ * replayed after a power cycle, since BCC resets to zero with the
+ * block and a zero compare fires at ADDRESS. */
+#define RSTX_DBG_HAS_BCM  DT_NODE_HAS_PROP(RSTX_DBG_NODE, bcmatch_gpios)
+#define RSTX_DBG_HAS_DIS  DT_NODE_HAS_PROP(RSTX_DBG_NODE, disabled_gpios)
+/* The power pin is written by software rather than routed: a power
+ * transition is not a RADIO event, so there is no edge to fork. */
+#define RSTX_DBG_HAS_PWR  DT_NODE_HAS_PROP(RSTX_DBG_NODE, power_gpios)
+#else
+/* No node: the assertion above is the whole diagnosis, so the rest of
+ * the file stays compilable rather than burying it under expansions of
+ * macros that cannot resolve. */
+#define RSTX_DBG_HAS_TXRX 0
+#define RSTX_DBG_HAS_ADDR 0
+#define RSTX_DBG_HAS_TXEN 0
+#define RSTX_DBG_HAS_RXEN 0
+#define RSTX_DBG_HAS_BCM  0
+#define RSTX_DBG_HAS_DIS  0
+#define RSTX_DBG_HAS_PWR  0
+#endif
+
+#if RSTX_DBG_HAS_TXRX
+#define RSTX_DBG_PIN_TXRX NRF_DT_GPIOS_TO_PSEL(RSTX_DBG_NODE, txrx_gpios)
+#else
+#define RSTX_DBG_PIN_TXRX RSTX_DBG_PIN_ABSENT
+#endif
+#if RSTX_DBG_HAS_ADDR
+#define RSTX_DBG_PIN_ADDR NRF_DT_GPIOS_TO_PSEL(RSTX_DBG_NODE, addr_gpios)
+#else
+#define RSTX_DBG_PIN_ADDR RSTX_DBG_PIN_ABSENT
+#endif
+#if RSTX_DBG_HAS_TXEN
+#define RSTX_DBG_PIN_TXEN NRF_DT_GPIOS_TO_PSEL(RSTX_DBG_NODE, txen_gpios)
+#else
+#define RSTX_DBG_PIN_TXEN RSTX_DBG_PIN_ABSENT
+#endif
+#if RSTX_DBG_HAS_RXEN
+#define RSTX_DBG_PIN_RXEN NRF_DT_GPIOS_TO_PSEL(RSTX_DBG_NODE, rxen_gpios)
+#else
+#define RSTX_DBG_PIN_RXEN RSTX_DBG_PIN_ABSENT
+#endif
+#if RSTX_DBG_HAS_BCM
+#define RSTX_DBG_PIN_BCM NRF_DT_GPIOS_TO_PSEL(RSTX_DBG_NODE, bcmatch_gpios)
+#else
+#define RSTX_DBG_PIN_BCM RSTX_DBG_PIN_ABSENT
+#endif
+#if RSTX_DBG_HAS_DIS
+#define RSTX_DBG_PIN_DIS NRF_DT_GPIOS_TO_PSEL(RSTX_DBG_NODE, disabled_gpios)
+#else
+#define RSTX_DBG_PIN_DIS RSTX_DBG_PIN_ABSENT
+#endif
+#if RSTX_DBG_HAS_PWR
+#define RSTX_DBG_PIN_PWR NRF_DT_GPIOS_TO_PSEL(RSTX_DBG_NODE, power_gpios)
+#else
+#define RSTX_DBG_PIN_PWR RSTX_DBG_PIN_ABSENT
+#endif
+
+/*
+ * Two events on one pin is a decision (bcmatch, above), two events on
+ * one pin by accident is an overlay typo that produces a capture
+ * nobody can read - and the numbers are far enough apart in the source
+ * (a port and a pin cell, per event) for that to be easy.
+ */
+/* Two pins collide only if BOTH are named; an absent one carries the
+ * same sentinel as every other absent one, so the presence flags are
+ * part of the comparison rather than something checked beside it. */
+#define RSTX_DBG_DISTINCT(a, b)                                        \
+	(!(RSTX_DBG_HAS_##a && RSTX_DBG_HAS_##b) ||                    \
+	 RSTX_DBG_PIN_##a != RSTX_DBG_PIN_##b)
+
+BUILD_ASSERT(RSTX_DBG_DISTINCT(TXRX, ADDR) &&
+		     RSTX_DBG_DISTINCT(TXRX, TXEN) &&
+		     RSTX_DBG_DISTINCT(TXRX, RXEN) &&
+		     RSTX_DBG_DISTINCT(ADDR, TXEN) &&
+		     RSTX_DBG_DISTINCT(ADDR, RXEN) &&
+		     RSTX_DBG_DISTINCT(TXEN, RXEN),
+	     "each readystx,debug-pins event needs a pin of its own");
+#if RSTX_DBG_HAS_BCM
+BUILD_ASSERT(RSTX_DBG_DISTINCT(BCM, TXRX) && RSTX_DBG_DISTINCT(BCM, ADDR) &&
+		     RSTX_DBG_DISTINCT(BCM, TXEN) &&
+		     RSTX_DBG_DISTINCT(BCM, RXEN),
+	     "bcmatch-gpios names a pin of its own, or is omitted to share "
+	     "the txen pin");
+#endif
+#if RSTX_DBG_HAS_PWR
+BUILD_ASSERT(RSTX_DBG_DISTINCT(PWR, TXRX) && RSTX_DBG_DISTINCT(PWR, ADDR) &&
+		     RSTX_DBG_DISTINCT(PWR, TXEN) &&
+		     RSTX_DBG_DISTINCT(PWR, RXEN) &&
+		     RSTX_DBG_DISTINCT(PWR, BCM),
+	     "power-gpios names a pin of its own");
+#endif
+#if RSTX_DBG_HAS_DIS
+BUILD_ASSERT(RSTX_DBG_DISTINCT(DIS, TXRX) && RSTX_DBG_DISTINCT(DIS, ADDR) &&
+		     RSTX_DBG_DISTINCT(DIS, TXEN) &&
+		     RSTX_DBG_DISTINCT(DIS, RXEN) &&
+		     RSTX_DBG_DISTINCT(DIS, BCM) &&
+		     RSTX_DBG_DISTINCT(DIS, PWR),
+	     "disabled-gpios names a pin of its own");
+#endif
+
+#define RSTX_DBG_GPIOTE_NODE DT_NODELABEL(gpiote)
+BUILD_ASSERT(DT_NODE_HAS_STATUS_OKAY(RSTX_DBG_GPIOTE_NODE),
+	     "READYSTX_DEBUG_GPIO needs the gpiote devicetree node enabled");
+
+/* True when at least one pin is routed over PPI. The power pin does
+ * not count: it is written by software and needs no GPIOTE task. */
+#define RSTX_DBG_ANY_ROUTED                                            \
+	(RSTX_DBG_HAS_TXRX || RSTX_DBG_HAS_ADDR || RSTX_DBG_HAS_TXEN || \
+	 RSTX_DBG_HAS_RXEN || RSTX_DBG_HAS_BCM || RSTX_DBG_HAS_DIS)
+
+#if RSTX_DBG_ANY_ROUTED
+/* Configure one GPIOTE channel as a PPI-driven task output on pin.
+ * polarity selects what TASKS_OUT does; TASKS_SET/CLR always work. */
+static void dbg_pin_task_setup(NRF_GPIOTE_Type *reg, uint8_t te, uint32_t pin,
+			       nrf_gpiote_polarity_t polarity)
+{
+	nrf_gpio_cfg_output(pin);
+	nrf_gpiote_task_configure(reg, te, pin, polarity,
+				  NRF_GPIOTE_INITIAL_VALUE_LOW);
+	nrf_gpiote_task_enable(reg, te);
+}
+#endif /* RSTX_DBG_ANY_ROUTED */
+
+int rstx_nrf52_debug_pins_init(uint8_t ch_txen, uint8_t ch_rxen,
+			       uint8_t ch_addr_capture, uint8_t ch_end_capture)
+{
+	nrfx_gpiote_t *gpiote = &GPIOTE_NRFX_INST_BY_NODE(RSTX_DBG_GPIOTE_NODE);
+	NRF_GPIOTE_Type *reg = gpiote->p_reg;
+	uint32_t domain = nrfx_gppi_domain_id_get((uint32_t)NRF_RADIO);
+#if RSTX_DBG_HAS_TXRX
+	uint8_t te_txrx;
+	int ch_ready;
+#endif
+#if RSTX_DBG_HAS_ADDR
+	uint8_t te_addr;
+#endif
+#if RSTX_DBG_HAS_TXEN
+	uint8_t te_txen;
+#endif
+#if RSTX_DBG_HAS_RXEN
+	uint8_t te_rxen;
+#endif
+#if RSTX_DBG_HAS_BCM || RSTX_DBG_HAS_TXEN
+	uint8_t te_bcm;
+	int ch_bcmatch;
+#endif
+#if RSTX_DBG_HAS_DIS
+	uint8_t te_disabled;
+	int ch_disabled;
+#endif
+
+	/* A rig that named no pin for one of these routes nothing for
+	 * it, so the channel it would have taken is not allocated and
+	 * the port channel it would have forked from is not touched.
+	 * Unused here means unused on this board, not unused in the
+	 * file. */
+	(void)reg;
+	(void)domain;
+#if !RSTX_DBG_HAS_TXEN
+	(void)ch_txen;
+#endif
+#if !RSTX_DBG_HAS_RXEN
+	(void)ch_rxen;
+#endif
+#if !RSTX_DBG_HAS_ADDR
+	(void)ch_addr_capture;
+#endif
+#if !RSTX_DBG_HAS_TXRX
+	(void)ch_end_capture;
+#endif
+
+	/* GPIOTE channels are scarce and shared with the application
+	 * (the Zephyr gpio driver draws from the same nrfx pool);
+	 * allocation goes through the common allocator, and
+	 * exhaustion fails the port init. */
+#if RSTX_DBG_HAS_TXRX
+	if (nrfx_gpiote_channel_alloc(gpiote, &te_txrx) != 0) {
+		return -1;
+	}
+#endif
+#if RSTX_DBG_HAS_ADDR
+	if (nrfx_gpiote_channel_alloc(gpiote, &te_addr) != 0) {
+		return -1;
+	}
+#endif
+#if RSTX_DBG_HAS_TXEN
+	if (nrfx_gpiote_channel_alloc(gpiote, &te_txen) != 0) {
+		return -1;
+	}
+#endif
+#if RSTX_DBG_HAS_RXEN
+	if (nrfx_gpiote_channel_alloc(gpiote, &te_rxen) != 0) {
+		return -1;
+	}
+#endif
+#if RSTX_DBG_HAS_TXEN
+	te_bcm = te_txen;
+#endif
+#if RSTX_DBG_HAS_BCM
+	if (nrfx_gpiote_channel_alloc(gpiote, &te_bcm) != 0) {
+		return -1;
+	}
+#endif
+#if RSTX_DBG_HAS_DIS
+	if (nrfx_gpiote_channel_alloc(gpiote, &te_disabled) != 0) {
+		return -1;
+	}
+#endif
+
+#if RSTX_DBG_HAS_TXRX
+	dbg_pin_task_setup(reg, te_txrx, RSTX_DBG_PIN_TXRX,
+			   NRF_GPIOTE_POLARITY_NONE); /* SET/CLR only */
+#endif
+#if RSTX_DBG_HAS_ADDR
+	dbg_pin_task_setup(reg, te_addr, RSTX_DBG_PIN_ADDR,
+			   NRF_GPIOTE_POLARITY_TOGGLE);
+#endif
+#if RSTX_DBG_HAS_TXEN
+	dbg_pin_task_setup(reg, te_txen, RSTX_DBG_PIN_TXEN,
+			   NRF_GPIOTE_POLARITY_TOGGLE);
+#endif
+#if RSTX_DBG_HAS_RXEN
+	dbg_pin_task_setup(reg, te_rxen, RSTX_DBG_PIN_RXEN,
+			   NRF_GPIOTE_POLARITY_TOGGLE);
+#endif
+#if RSTX_DBG_HAS_BCM
+	dbg_pin_task_setup(reg, te_bcm, RSTX_DBG_PIN_BCM,
+			   NRF_GPIOTE_POLARITY_TOGGLE);
+#endif
+#if RSTX_DBG_HAS_DIS
+	dbg_pin_task_setup(reg, te_disabled, RSTX_DBG_PIN_DIS,
+			   NRF_GPIOTE_POLARITY_TOGGLE);
+#endif
+#if RSTX_DBG_HAS_PWR
+	/* Written by software, so it is a plain output rather than a
+	 * GPIOTE task: nothing forks onto it. Low, because this runs from
+	 * the port's init and the block is powered down at the end of it -
+	 * the pin has to start at the state the radio is about to be in,
+	 * or a capture opens on a claim the port then never contradicts.
+	 * Every write to POWER marks the pin, so a low stretch on a
+	 * capture is `SLEEP`, the one state in which the port powers the
+	 * block down. */
+	nrf_gpio_cfg_output(RSTX_DBG_PIN_PWR);
+	nrf_gpio_pin_clear(RSTX_DBG_PIN_PWR);
+#endif
+
+	/* FORK endpoints on the port's channels (map in the header):
+	 * each channel already carries its event and primary task
+	 * endpoint, so the second task endpoint attached here lands
+	 * in the channel's FORK slot. */
+#if RSTX_DBG_HAS_TXEN
+	if (nrfx_gppi_ep_to_ch_attach(
+		    nrf_gpiote_task_address_get(
+			    reg, nrf_gpiote_out_task_get(te_txen)),
+		    ch_txen) != 0) {
+		return -1;
+	}
+#endif
+#if RSTX_DBG_HAS_RXEN
+	if (nrfx_gppi_ep_to_ch_attach(
+		    nrf_gpiote_task_address_get(
+			    reg, nrf_gpiote_out_task_get(te_rxen)),
+		    ch_rxen) != 0) {
+		return -1;
+	}
+#endif
+#if RSTX_DBG_HAS_ADDR
+	if (nrfx_gppi_ep_to_ch_attach(
+		    nrf_gpiote_task_address_get(
+			    reg, nrf_gpiote_out_task_get(te_addr)),
+		    ch_addr_capture) != 0) {
+		return -1;
+	}
+#endif
+#if RSTX_DBG_HAS_TXRX
+	if (nrfx_gppi_ep_to_ch_attach(
+		    nrf_gpiote_task_address_get(
+			    reg, nrf_gpiote_clr_task_get(te_txrx)),
+		    ch_end_capture) != 0) {
+		return -1;
+	}
+
+	/* EVENTS_READY has no port channel: one new, always-enabled
+	 * PPI channel opens the txrx window pin. */
+	ch_ready = nrfx_gppi_channel_alloc(domain);
+	if (ch_ready < 0) {
+		return -1;
+	}
+	if (nrfx_gppi_ep_to_ch_attach(
+		    nrf_radio_event_address_get(NRF_RADIO,
+						NRF_RADIO_EVENT_READY),
+		    (uint8_t)ch_ready) != 0 ||
+	    nrfx_gppi_ep_to_ch_attach(
+		    nrf_gpiote_task_address_get(
+			    reg, nrf_gpiote_set_task_get(te_txrx)),
+		    (uint8_t)ch_ready) != 0) {
+		return -1;
+	}
+	nrfx_gppi_channels_enable(domain, BIT((unsigned int)ch_ready));
+#endif
+
+	/* EVENTS_BCMATCH likewise has no port channel: the bit counter's
+	 * matches are consumed by the RADIO ISR, not by PPI. Where the
+	 * board named no pin for it, te_bcm IS the txen task - two PPI
+	 * channels may point at the same task endpoint, and that pin is
+	 * idle whenever the counter can match (see the map above). With
+	 * neither pin named there is nothing to drive and the channel is
+	 * not allocated at all. */
+#if RSTX_DBG_HAS_BCM || RSTX_DBG_HAS_TXEN
+	ch_bcmatch = nrfx_gppi_channel_alloc(domain);
+	if (ch_bcmatch < 0) {
+		return -1;
+	}
+	if (nrfx_gppi_ep_to_ch_attach(
+		    nrf_radio_event_address_get(NRF_RADIO,
+						NRF_RADIO_EVENT_BCMATCH),
+		    (uint8_t)ch_bcmatch) != 0 ||
+	    nrfx_gppi_ep_to_ch_attach(
+		    nrf_gpiote_task_address_get(
+			    reg, nrf_gpiote_out_task_get(te_bcm)),
+		    (uint8_t)ch_bcmatch) != 0) {
+		return -1;
+	}
+	nrfx_gppi_channels_enable(domain, BIT((unsigned int)ch_bcmatch));
+#endif
+
+#if RSTX_DBG_HAS_DIS
+	/* DISABLED follows ramp-down even when a cutoff prevented END.
+	 * A separate hardware route preserves the existing END witness. */
+	ch_disabled = nrfx_gppi_channel_alloc(domain);
+	if (ch_disabled < 0) {
+		return -1;
+	}
+	if (nrfx_gppi_ep_to_ch_attach(
+		    nrf_radio_event_address_get(NRF_RADIO,
+						NRF_RADIO_EVENT_DISABLED),
+		    (uint8_t)ch_disabled) != 0 ||
+	    nrfx_gppi_ep_to_ch_attach(
+		    nrf_gpiote_task_address_get(
+			    reg, nrf_gpiote_out_task_get(te_disabled)),
+		    (uint8_t)ch_disabled) != 0) {
+		return -1;
+	}
+	nrfx_gppi_channels_enable(domain, BIT((unsigned int)ch_disabled));
+#endif
+
+	return 0;
+}
+
+void rstx_nrf52_debug_power_mark(bool powered)
+{
+#if RSTX_DBG_HAS_PWR
+	if (powered) {
+		nrf_gpio_pin_set(RSTX_DBG_PIN_PWR);
+	} else {
+		nrf_gpio_pin_clear(RSTX_DBG_PIN_PWR);
+	}
+#else
+	(void)powered;
+#endif
+}

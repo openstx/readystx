@@ -1,0 +1,40 @@
+/*
+ * The bench convention for the nRF52840 DK: P1.01-P1.04 for the four
+ * logic-analyzer channels this rig gives each board, and P1.05 for the
+ * power state. Any board or rig with a different map supplies its own
+ * node instead of this one - that is the whole point of the pins being
+ * devicetree data (dts/bindings/readystx,debug-pins.yaml).
+ *
+ * The fifth pin is for a different instrument. A logic analyzer wants
+ * EDGES and gets four channels here; a current probe wants INTERVALS,
+ * and the interval it needs is the one nothing else marks - whether the
+ * RADIO block is powered. What that buys is the difference between one
+ * average for a run and a figure per state, which is what a power
+ * measurement needs: not what the board draws, but what the radio-off
+ * interval costs. The probe's other digital channels take txen and rxen
+ * from the same header, so the powered state splits into transmit and
+ * receive as well.
+ *
+ * BCMATCH is deliberately not given a pin here: with four channels it
+ * shares txen, which is idle on every receive - and BCMATCH is idle on
+ * every transmit, which is the port's doing rather than the radio's,
+ * since the bit counter runs on every operation and what keeps it from
+ * matching is a parked compare.
+ *
+ * Copyright (c) 2026 OpenSTX Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <zephyr/dt-bindings/gpio/gpio.h>
+
+/ {
+	rstx_debug_pins: rstx-debug-pins {
+		compatible = "readystx,debug-pins";
+		txrx-gpios = <&gpio1 1 GPIO_ACTIVE_HIGH>;
+		addr-gpios = <&gpio1 2 GPIO_ACTIVE_HIGH>;
+		txen-gpios = <&gpio1 3 GPIO_ACTIVE_HIGH>;
+		rxen-gpios = <&gpio1 4 GPIO_ACTIVE_HIGH>;
+		power-gpios = <&gpio1 5 GPIO_ACTIVE_HIGH>;
+	};
+};

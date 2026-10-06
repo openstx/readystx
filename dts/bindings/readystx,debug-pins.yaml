@@ -1,0 +1,109 @@
+# Copyright (c) 2026 OpenSTX Foundation
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  Pins the nRF52 platform port routes radio events to for
+  logic-analyzer capture (CONFIG_READYSTX_DEBUG_GPIO, snippet
+  rstx-debug-pins).
+
+  Which pins those are is a property of the board and of the rig
+  clipped to it, not of the port, so they come from devicetree.
+
+  EVERY pin is optional and naming one is what turns its routing on:
+  a rig with four channels per board names four, a rig with two names
+  two, and the code for an unnamed pin is not built. Nothing has to be
+  disabled - a pin that is not there is a capture nobody asked for. The
+  routing is GPIOTE tasks fired over PPI: only the pin identity is
+  taken from each specifier, since what a pin does - set, clear or
+  toggle, and its idle level - is fixed by the event it carries.
+
+  Two events share the txen pin. The schedule compare drives
+  TASKS_TXEN only on a transmit, and the bit counter matches only
+  during a receive with PSDU trigger indexes, so no operation
+  produces both; a board with a spare channel can give BCMATCH its own
+  pin instead (bcmatch-gpios).
+
+  Only half of that is the hardware's. The bit counter RUNS on every
+  operation, transmit included, because the short that starts it is
+  part of the static configuration; what keeps it from matching is the
+  port parking its compare out of reach whenever no trigger index is
+  armed, including in the configuration replayed after a power cycle.
+  A port that dropped the parking would put a BCMATCH edge on the
+  ADDRESS edge of every transmit, and this pin would carry it.
+
+  Example, the four-channel bench convention on an nRF52840 DK:
+
+      / {
+              rstx_debug_pins: rstx-debug-pins {
+                      compatible = "readystx,debug-pins";
+                      txrx-gpios = <&gpio1 1 GPIO_ACTIVE_HIGH>;
+                      addr-gpios = <&gpio1 2 GPIO_ACTIVE_HIGH>;
+                      txen-gpios = <&gpio1 3 GPIO_ACTIVE_HIGH>;
+                      rxen-gpios = <&gpio1 4 GPIO_ACTIVE_HIGH>;
+              };
+      };
+
+compatible: "readystx,debug-pins"
+
+properties:
+  txrx-gpios:
+    type: phandle-array
+    description: |
+      Transmit/receive window: set on RADIO EVENTS_READY, cleared on
+      EVENTS_END. An operation concluding without an END event (RX
+      detection timeout, abort) leaves it high until the next END.
+
+  addr-gpios:
+    type: phandle-array
+    description: |
+      Toggled on RADIO EVENTS_ADDRESS, transmit and receive alike. This
+      is the ADDRESS anchor - the end of the access address on
+      Bluetooth LE, the end of the SFD on 802.15.4 - and the spec PTA
+      is one PHY header of airtime later.
+
+  txen-gpios:
+    type: phandle-array
+    description: |
+      Toggled when the schedule compare fires RADIO TASKS_TXEN, and,
+      unless bcmatch-gpios names a pin of its own, also on
+      EVENTS_BCMATCH.
+
+  rxen-gpios:
+    type: phandle-array
+    description: |
+      Toggled when the schedule compare fires RADIO TASKS_RXEN. It is
+      also what tells a capture which kind of operation it is looking
+      at when the txen pin carries both of its events.
+
+  bcmatch-gpios:
+    type: phandle-array
+    description: |
+      Optional pin for RADIO EVENTS_BCMATCH, the PSDU trigger edge.
+      Omit it on a rig with four channels per board, where the event
+      shares txen-gpios; name it where a fifth channel exists and the
+      two events should be told apart without reading rxen.
+
+  disabled-gpios:
+    type: phandle-array
+    description: |
+      Optional pin toggled on RADIO EVENTS_DISABLED after transmit or
+      receive ramp-down. This also marks an aborted reception that has
+      no END event, including configured early frame rejection. It has
+      its own GPIOTE task and PPI route; txrx-gpios retains its
+      READY/END meaning.
+
+  power-gpios:
+    type: phandle-array
+    description: |
+      Radio power state: driven LOW whenever the RADIO block is powered
+      down and HIGH whenever it is powered. The port powers it down in
+      RAL `SLEEP` only, and the pin starts low, because the port's own
+      init leaves the block powered down.
+
+      Unlike every other pin here this one is written by software
+      rather than routed over PPI, because a power transition is not a
+      RADIO event - there is nothing to fork from. It is therefore not
+      a timing reference: it marks the interval, and the edge that
+      matters beside it is the txen or rxen pin's, which is hardware.
+      What a capture of the two together shows is that the radio is
+      powered from the wake onwards, across every armed operation.

@@ -1,0 +1,20 @@
+# Copyright (c) 2026 OpenSTX Foundation
+# SPDX-License-Identifier: Apache-2.0
+name:  Action Item
+description: Task to be completed
+title: "[AI]"
+labels: ["action item"]
+projects: ["readystx"]
+assignees: 
+  - davide-vecchia
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: Outline Action Item Details
+      description: Outline Action Item Details
+      placeholder: Tell us what you see
+      value: "Add details"
+    validations:
+      required: true
+

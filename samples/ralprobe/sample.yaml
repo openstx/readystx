@@ -1,0 +1,67 @@
+# Copyright (c) 2026 OpenSTX Foundation
+# SPDX-License-Identifier: Apache-2.0
+sample:
+  name: ReadySTX ralprobe
+  description: Direct RAL client for bench checks the Core stack cannot make
+common:
+  tags:
+    - readystx
+    - radio
+  integration_platforms:
+    - nrf52840dk/nrf52840
+  platform_allow:
+    - nrf52840dk/nrf52840
+    - nrf52dk/nrf52832
+# One entry per variant, each naming the same fragment a hand build
+# would pass to -Dralprobe_EXTRA_CONF_FILE, so the two cannot describe
+# different images. A bench run pairs one tx image with one rx image,
+# both carrying the same frame-size fragment.
+tests:
+  sample.readystx.ralprobe.rx:
+    build_only: true
+  sample.readystx.ralprobe.tx:
+    build_only: true
+    extra_conf_files:
+      - tx.conf
+  sample.readystx.ralprobe.ieee.rx:
+    build_only: true
+    platform_allow:
+      - nrf52840dk/nrf52840
+    extra_args:
+      - SNIPPET=rstx-phy-ieee
+  sample.readystx.ralprobe.ieee.tx.maxframe:
+    build_only: true
+    platform_allow:
+      - nrf52840dk/nrf52840
+    extra_args:
+      - SNIPPET=rstx-phy-ieee
+    extra_conf_files:
+      - tx.conf
+      - maxframe.conf
+  # The receive side of a maximal-frame pair is the one whose buffer
+  # arithmetic can overflow (PSDU + bufferSpaceMargin + slack against
+  # PROBE_BUF_CAP), so it is built for both PHYs - the Bluetooth
+  # maximum is 255 octets, twice the 802.15.4 one.
+  sample.readystx.ralprobe.ieee.rx.maxframe:
+    build_only: true
+    platform_allow:
+      - nrf52840dk/nrf52840
+    extra_args:
+      - SNIPPET=rstx-phy-ieee
+    extra_conf_files:
+      - maxframe.conf
+  sample.readystx.ralprobe.rx.maxframe:
+    build_only: true
+    extra_conf_files:
+      - maxframe.conf
+  # The frame-deadline pair. Only the receiver carries them:
+  # frame_timeout is a receive parameter, and a bench run keeps the
+  # transmitter image it already has.
+  sample.readystx.ralprobe.rx.deadline.spent:
+    build_only: true
+    extra_conf_files:
+      - deadline-spent.conf
+  sample.readystx.ralprobe.rx.deadline.slack:
+    build_only: true
+    extra_conf_files:
+      - deadline-slack.conf

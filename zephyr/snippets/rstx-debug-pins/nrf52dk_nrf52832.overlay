@@ -1,0 +1,49 @@
+/*
+ * The bench convention for the nRF52 DK (nRF52832), which has one GPIO
+ * port and therefore no spare block of five pins the way the nRF52840
+ * DK's P1 is. What is left once the board's own enabled nodes are
+ * subtracted is six pins, and these are five of them:
+ *
+ *   uart0     P0.05 - P0.08      console
+ *   buttons   P0.13 - P0.16
+ *   LEDs      P0.17 - P0.20      pwm0 drives P0.17
+ *   i2c0      P0.26, P0.27       arduino_i2c, status okay
+ *   spi1      P0.29 - P0.31      status okay
+ *   spi2      P0.22 - P0.25      arduino_spi, status okay, CS on P0.22
+ *   XL1/XL2   P0.00, P0.01       the 32.768 kHz crystal the bridge
+ *                                spends a slept interval on, so these
+ *                                two are never available here
+ *   RESET     P0.21
+ *   NFC       P0.09, P0.10       unless NFCT_PINS_AS_GPIOS is set
+ *
+ * leaving P0.02, P0.03, P0.04, P0.11, P0.12 and P0.28. The five taken
+ * below are the ones brought out on the Arduino headers: A0, A1 and A2
+ * are three adjacent positions on the analog header, D0 and D1 two
+ * adjacent ones on the digital header, so a probe clips to two groups
+ * rather than to five scattered pins.
+ *
+ * The instrument this part is measured with is a current probe rather
+ * than a logic analyzer, which is why the power pin is here at all:
+ * what the crystal, the RADIO block and the stopped radio clock cost
+ * while they are off is the one thing about sleeping the radio that a
+ * grid measurement cannot answer, and a part's idle floor, its crystal
+ * start-up and what its clock tree holds up are that part's own, so it
+ * is not the other part's measurement repeated.
+ *
+ * Copyright (c) 2026 OpenSTX Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <zephyr/dt-bindings/gpio/gpio.h>
+
+/ {
+	rstx_debug_pins: rstx-debug-pins {
+		compatible = "readystx,debug-pins";
+		txrx-gpios = <&gpio0 3 GPIO_ACTIVE_HIGH>;	/* A0 */
+		addr-gpios = <&gpio0 4 GPIO_ACTIVE_HIGH>;	/* A1 */
+		txen-gpios = <&gpio0 28 GPIO_ACTIVE_HIGH>;	/* A2 */
+		rxen-gpios = <&gpio0 11 GPIO_ACTIVE_HIGH>;	/* D0 */
+		power-gpios = <&gpio0 12 GPIO_ACTIVE_HIGH>;	/* D1 */
+	};
+};

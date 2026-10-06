@@ -1,0 +1,15 @@
+# Build trees
+build*/
+twister-out*/
+
+# Object files and binaries anywhere in the tree: nothing compiled
+# belongs in git
+*.o
+*.obj
+*.a
+*.so
+*.elf
+*.exe
+*.hex
+*.bin
+*.map

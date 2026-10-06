@@ -1,0 +1,19 @@
+# Copyright (c) 2026 OpenSTX Foundation
+# SPDX-License-Identifier: Apache-2.0
+name: rstx-debug-pins
+append:
+  EXTRA_CONF_FILE: rstx-debug-pins.conf
+# The pin map is board data, so it ships per board rather than as one
+# overlay for every target: P1.01-P1.04 exist on an nRF52840 and not on
+# an nRF52832, whose pins are all on one port and most of them already
+# spoken for, and a rig with a different probe layout wants different
+# pins anyway. A board without an entry here builds only if the
+# application's own overlay provides the node, and says so if it does
+# not.
+boards:
+  nrf52840dk/nrf52840:
+    append:
+      EXTRA_DTC_OVERLAY_FILE: nrf52840dk_nrf52840.overlay
+  nrf52dk/nrf52832:
+    append:
+      EXTRA_DTC_OVERLAY_FILE: nrf52dk_nrf52832.overlay

@@ -1,0 +1,39 @@
+# Copyright (c) 2026 OpenSTX Foundation
+# SPDX-License-Identifier: Apache-2.0
+# ReadySTX as a west manifest repository: creates a self-contained
+# workspace with NCS (and through it Zephyr) pinned to a known-good
+# revision. Consumers:
+#
+#     west init -m <readystx-url> readystx-ws
+#     cd readystx-ws && west update
+#
+# or, from an existing checkout: west init -l readystx && west update.
+# The module is then auto-discovered by the Zephyr build system; no
+# ZEPHYR_EXTRA_MODULES needed.
+#
+# To use ReadySTX inside an EXISTING workspace instead, either add it
+# to that workspace's manifest as a project, or export
+# ZEPHYR_EXTRA_MODULES=<path-to-readystx> in the build environment.
+
+manifest:
+  self:
+    path: modules/lib/readystx
+
+  remotes:
+    - name: nordic
+      url-base: https://github.com/nrfconnect
+
+  projects:
+    - name: nrf
+      remote: nordic
+      repo-path: sdk-nrf
+      revision: v3.4.0
+      import:
+        file: west.yml
+        name-allowlist:
+          - zephyr
+          - cmsis
+          - cmsis_6
+          - hal_nordic
+          - segger
+          - nrfxlib
