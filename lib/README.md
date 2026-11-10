@@ -20,10 +20,10 @@ backend is a port capability (`struct rstx_ral_crypto_backend` in
 business: the CCM construction is arithmetic and lives here, where both
 ports bind it, while the AES-128 block underneath is chosen at build
 time through `rstx_aes.h` - the portable `rstx_sw_aes.c` for a platform
-with no engine, a part's own where there is one. Splitting it there is
-what makes a hardware image and a software one put identical octets on
-air, since a provider that supplies a block cannot change what a frame
-looks like.
+with no engine, a part's own where there is one. Splitting it
+there is what makes a hardware image and a software one put identical
+octets on air, since a provider that supplies a block cannot change
+what a frame looks like.
 
 The construction also answers for a frame that is still arriving: its
 counter stage can be run over any run of a body's octets on its own
@@ -31,17 +31,17 @@ counter stage can be run over any run of a body's octets on its own
 to the next), and the integrity check then taken over a body whose first
 octets are plaintext already (`rstx_sw_ccm_open_from`), which is how a
 reception's octets are made plain at the data event that reports them,
-ahead of the check. And for a frame the radio is already reading: the
-out-of-place seal enciphers counter mode first into its destination and
-authenticates the source afterwards (`rstx_sw_ccm_seal_to`), so the
-destination never holds the body in clear; and for a frame committed in
-parts, the same two stages run a part at a time - the counter stage over
-each run of octets, carrying its last keystream block
-(`rstx_sw_ccm_encipher`), and the integrity code absorbing each block
-once all its octets are available (`rstx_sw_ccm_mac_start`,
-`rstx_sw_ccm_mac_feed`, `rstx_sw_ccm_mac_finish`), which together
-compute the one seal.
+ahead of the check. And for a frame the radio is already
+reading: the out-of-place seal enciphers counter mode first into its
+destination and authenticates the source afterwards
+(`rstx_sw_ccm_seal_to`), so the destination never holds the body in
+clear; and for a frame committed in parts, the same two stages run a
+part at a time - the counter stage over each run of octets, carrying its
+last keystream block (`rstx_sw_ccm_encipher`), and the integrity code
+absorbing each block once all its octets are available
+(`rstx_sw_ccm_mac_start`, `rstx_sw_ccm_mac_feed`,
+`rstx_sw_ccm_mac_finish`), which together compute the one seal.
 
-The rules this project holds `src/` to do not apply: nothing here
+The rules ReadySTX holds `src/` to do not apply: nothing here
 implements normative text, and nothing here is reached by a rule of the
 specifications except through the port that binds it.

@@ -21,33 +21,33 @@
  *
  * CCM (NIST SP 800-38C, RFC 3610) with a 13-octet nonce, so the length
  * field is two octets, and a tag of the width each call names: the
- * RAL passes its current `micSize`. The AES-128 block underneath comes
- * through `crypto/rstx_aes.h`, whose provider is chosen at build
- * time - the portable one in `rstx_sw_aes.c`, or a part's own engine.
- * The construction is the same either way, which is what makes the
- * octets the same either way. Encryption only: CCM uses the block
- * cipher in one direction for both operations, so no inverse is
- * compiled.
+ * RAL passes its current `micSize`. The AES-128 block
+ * underneath comes through `crypto/rstx_aes.h`, whose provider is
+ * chosen at build time - the portable one in `rstx_sw_aes.c`, or a
+ * part's own engine. The construction is the same either way, which is
+ * what makes the octets the same either way. Encryption only: CCM uses
+ * the block cipher in one direction for both operations, so no inverse
+ * is compiled.
  *
  * @par One construction
  * `rstx_sw_ccm_seal`, `rstx_sw_ccm_seal_to` and `rstx_sw_ccm_open` are
  * CCM at those parameters and nothing beside it, which is what the
  * published vectors grade and what a cipher backend runs over a frame:
  * the additional data is the `AE+-` octets and nothing else, and the
- * body is the `AE++` octets. The two seals differ in where the
- * ciphertext goes and therefore in their order, never in what they
- * compute: in place the MAC has to come first, and out of place the
- * counter stage comes first, so the destination never holds a
- * plaintext octet of the body. `rstx_sw_ccm_encipher` and
- * `rstx_sw_ccm_tag` are the out-of-place seal's two halves, for a
+ * body is the `AE++` octets. The two seals differ in
+ * where the ciphertext goes and therefore in their order, never in
+ * what they compute: in place the MAC has to come first, and out of
+ * place the counter stage comes first, so the destination never holds
+ * a plaintext octet of the body. `rstx_sw_ccm_encipher`
+ * and `rstx_sw_ccm_tag` are the out-of-place seal's two halves, for a
  * caller that has to say how far its output has got while it runs, and
  * `rstx_sw_ccm_mac_start`, `rstx_sw_ccm_mac_feed` and
  * `rstx_sw_ccm_mac_finish` are the tag taken a block at a time, for a
  * caller whose message becomes available in pieces: a transmission
  * whose frame is committed in parts runs the counter stage over each
  * part and absorbs it into the MAC as it is committed, and is left the
- * blocks committed last when the frame is whole. Every entry computes
- * the one construction, so the pieces together are the seal.
+ * blocks committed last when the frame is whole. Every entry
+ * computes the one construction, so the pieces together are the seal.
  *
  * Nothing here allocates, blocks or touches the OS, so it is callable
  * from the contexts a radio outcome is replayed in.
@@ -63,10 +63,10 @@
  * construction's answer rather than the short form's (SP 800-38C,
  * A.2.2). That is the library's own domain and no rule of the RAL
  * above, which bounds a FRAME by the PHY and the buffer far below it.
- * The tag's width is the one parameter that is refused outside its
- * range: SP 800-38C defines a tag of 4, 6, 8, 10, 12, 14 or 16 octets
- * and no other, and a width it does not define has no answer to
- * compute.
+ * The tag's width is the one
+ * parameter that is refused outside its range: SP 800-38C defines a
+ * tag of 4, 6, 8, 10, 12, 14 or 16 octets and no other, and a width it
+ * does not define has no answer to compute.
  */
 
 #ifndef READYSTX_SW_CCM_H_
@@ -82,8 +82,10 @@ extern "C" {
 
 /** @brief AES-128 key length in octets. */
 #define RSTX_SW_CCM_KEY_LEN   RSTX_AES_KEY_LEN
-/** @brief CCM nonce length in octets: the `nonceSize` a RAL that has a
- *         cipher reports (ral-config-service.md). */
+/**
+ * @brief CCM nonce length in octets: the `nonceSize` a RAL that has a
+ *        cipher reports (ral-config-service.md).
+ */
 #define RSTX_SW_CCM_NONCE_LEN 13
 /** @brief Shortest authentication tag the construction defines, in
  *         octets (NIST SP 800-38C, Appendix A.1). */
@@ -96,6 +98,9 @@ extern "C" {
 /** @brief Octets of one keystream block: what a caller carrying one
  *         from one decipher to the next sizes its storage by. */
 #define RSTX_SW_CCM_BLOCK_LEN RSTX_AES_BLOCK_LEN
+/** @brief What a call returns for a parameter it cannot use (each call's
+ *         -2). */
+#define RSTX_SW_CCM_ERR_PARAM (-2)
 
 /**
  * @brief One installed AES-128 key.
@@ -104,8 +109,8 @@ extern "C" {
  * material for as long as the cipher needs it: the RAL's own copy of
  * the key `RAL_Crypto_ConfigureKey_Command` installs. What form it is
  * in is the block provider's business (`crypto/rstx_aes.h`): a
- * round-key schedule for the portable one, a key an engine will
- * expand for itself otherwise.
+ * round-key schedule for the portable one, a key an engine will expand
+ * for itself otherwise.
  */
 struct rstx_sw_ccm {
 	/** The block provider's key state. @note internal */
@@ -173,13 +178,13 @@ int rstx_sw_ccm_seal(const struct rstx_sw_ccm *ctx,
  *
  * Implementation-level, not an OpenSTX primitive: what a cipher backend
  * runs to compose a protected frame where its port transmits from,
- * from the caller's body, which it reads and never writes. The counter
- * stage runs first, from `body` into `out`, and the CBC-MAC second,
- * over `body`, so `out` holds, at every instant of the call, nothing
- * but what it held before and the ciphertext of the octets the counter
- * stage has reached - never a plaintext octet of the body. The answer
- * is the one `rstx_sw_ccm_seal` gives in place: the same ciphertext and
- * the same tag.
+ * from the caller's body, which it reads and never writes. The
+ * counter stage runs first, from `body` into `out`, and the CBC-MAC
+ * second, over `body`, so `out` holds, at every instant of the call,
+ * nothing but what it held before and the ciphertext of the octets the
+ * counter stage has reached - never a plaintext octet of the body. The
+ * answer is the one `rstx_sw_ccm_seal` gives in place: the same
+ * ciphertext and the same tag.
  *
  * @param ctx      Context holding the installed key.
  * @param nonce    13 octets, unique per frame under this key.
@@ -210,11 +215,11 @@ int rstx_sw_ccm_seal_to(const struct rstx_sw_ccm *ctx,
  *
  * Implementation-level, not an OpenSTX primitive: the first half of
  * `rstx_sw_ccm_seal_to`, for a backend that makes the ciphertext final
- * a run at a time and says how far it has got between runs. Octets
- * `from` up to `to` (exclusive) of `dst` receive those of `src` under
- * the keystream they take in the whole body's counter stage, so a body
- * enciphered in runs is the body the seal would have enciphered. `src`
- * and `dst` may be the same buffer.
+ * a run at a time and says how far it has got between runs.
+ * Octets `from` up to `to` (exclusive) of `dst` receive those of `src`
+ * under the keystream they take in the whole body's counter stage, so a
+ * body enciphered in runs is the body the seal would have enciphered.
+ * `src` and `dst` may be the same buffer.
  *
  * `carry` and `carry_counter` keep one keystream block from one run to
  * the next, as `rstx_sw_ccm_decipher`'s do: a run starting inside the
@@ -278,11 +283,11 @@ int rstx_sw_ccm_tag(const struct rstx_sw_ccm *ctx,
  *
  * Implementation-level, not an OpenSTX primitive: the tag of
  * `rstx_sw_ccm_tag` taken a block at a time, for a caller whose message
- * becomes available in pieces. The first block formats the nonce, the
- * tag's width and the body's length, all of which are known before any
- * octet of the message is, so it can be absorbed first and on its own.
- * `mac` holds the chain from here on; every other block follows through
- * `rstx_sw_ccm_mac_feed`, and the tag comes from
+ * becomes available in pieces. The first block formats the nonce,
+ * the tag's width and the body's length, all of which are known before
+ * any octet of the message is, so it can be absorbed first and on its
+ * own. `mac` holds the chain from here on; every other block follows
+ * through `rstx_sw_ccm_mac_feed`, and the tag comes from
  * `rstx_sw_ccm_mac_finish`.
  *
  * @param ctx      Context holding the installed key.
@@ -304,8 +309,8 @@ int rstx_sw_ccm_mac_start(const struct rstx_sw_ccm *ctx,
  * @brief Absorb into a running integrity code every block of the
  *        message whose octets are all available.
  *
- * Implementation-level, not an OpenSTX primitive. The message is the
- * additional data, then the body, and `present` says how many of its
+ * Implementation-level, not an OpenSTX primitive. The message is
+ * the additional data, then the body, and `present` says how many of its
  * octets, counted from the additional data's first, are available. Each
  * part is formatted as the construction formats it - the additional data
  * behind its length prefix - and zero-padded to a whole block, and a
@@ -360,11 +365,11 @@ int rstx_sw_ccm_mac_finish(const struct rstx_sw_ccm *ctx,
  * @brief Verify a tag and decrypt a body in place.
  *
  * Implementation-level, not an OpenSTX primitive: what the RAL runs
- * over a received frame before it closes the receive lifecycle. The
- * body is left decrypted whether or not the tag verified; the caller
- * is what removes a failed one, and the RAL erases every octet it
- * decrypted of a reception that does not end SUCCESS before it reports
- * it. `rstx_sw_ccm_open_from` with a deciphered prefix of 0.
+ * over a received frame before it closes the receive lifecycle.
+ * The body is left decrypted whether or not the tag verified; the
+ * caller is what removes a failed one, and the RAL erases every octet
+ * it decrypted of a reception that does not end SUCCESS before it
+ * reports it. `rstx_sw_ccm_open_from` with a deciphered prefix of 0.
  *
  * @param ctx      Context holding the installed key.
  * @param nonce    13 octets, the sender's.
@@ -393,10 +398,10 @@ int rstx_sw_ccm_open(const struct rstx_sw_ccm *ctx,
  *
  * Implementation-level, not an OpenSTX primitive: what the RAL runs at a
  * reception's conclusion where data events deciphered a prefix of the
- * encrypted region with `rstx_sw_ccm_decipher`. The counter stage runs
- * over octets `plain` up to `body_len` only, and the tag is then checked
- * over the whole plaintext, so the answer is the one `rstx_sw_ccm_open`
- * gives over the whole ciphertext.
+ * encrypted region with `rstx_sw_ccm_decipher`.
+ * The counter stage runs over octets `plain` up to `body_len` only, and
+ * the tag is then checked over the whole plaintext, so the answer is
+ * the one `rstx_sw_ccm_open` gives over the whole ciphertext.
  *
  * @param ctx      Context holding the installed key.
  * @param nonce    13 octets, the sender's.
@@ -425,11 +430,11 @@ int rstx_sw_ccm_open_from(const struct rstx_sw_ccm *ctx,
  * Implementation-level, not an OpenSTX primitive: what the RAL runs at a
  * data event whose range reaches the encrypted region of a reception
  * still arriving, to make the reported octets plain ahead of the
- * integrity check. Octets `from` up to `to` (exclusive) of the body take
- * the keystream they take in the whole body's counter stage, so a body
- * deciphered in runs is the body `rstx_sw_ccm_open` would have
- * deciphered, and no tag is checked: the tag is over the whole frame and
- * `rstx_sw_ccm_open_from` checks it.
+ * integrity check. Octets `from` up to `to`
+ * (exclusive) of the body take the keystream they take in the whole
+ * body's counter stage, so a body deciphered in runs is the body
+ * `rstx_sw_ccm_open` would have deciphered, and no tag is checked: the
+ * tag is over the whole frame and `rstx_sw_ccm_open_from` checks it.
  *
  * A data event reports one octet position, so successive calls over one
  * reception often take a few octets each out of one keystream block.
@@ -437,9 +442,10 @@ int rstx_sw_ccm_open_from(const struct rstx_sw_ccm *ctx,
  * a call starting inside the block they hold uses it rather than
  * computing it again, and leaves in them the last block it computed, so
  * any number of calls through one block cost that block once.
- * `*carry_counter` 0 holds no block, the body's keystream counting
- * from 1. The block is keystream and so secret material; the caller
- * zeroes both when the reception ends. Both NULL runs without a carry.
+ * `*carry_counter` 0 holds no block, the body's
+ * keystream counting from 1. The block is keystream and so secret
+ * material; the caller zeroes both when the reception ends. Both NULL
+ * runs without a carry.
  *
  * @param ctx           Context holding the installed key.
  * @param nonce         13 octets, the sender's.

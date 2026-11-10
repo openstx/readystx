@@ -1,5 +1,12 @@
 /*
- * ReadySTX - portable AES-128 block cipher.
+ * Copyright (c) 2026 OpenSTX Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/**
+ * @file
+ * @brief ReadySTX - portable AES-128 block cipher.
  *
  * AES-128 (FIPS 197) and nothing else: the provider side of
  * `lib/crypto/rstx_aes.h`, linked into an image whose platform has no
@@ -12,17 +19,15 @@
  * compiled - which is also why decrypting is the same keystream that
  * encrypted, the property the RAL uses to put a transmitted buffer's
  * plaintext back.
- *
- * Copyright (c) 2026 OpenSTX Foundation
- *
- * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <string.h>
 
 #include <crypto/rstx_aes.h>
 
+/** @brief Octets of one AES block. */
 #define AES_BLOCK  RSTX_AES_BLOCK_LEN
+/** @brief Rounds of AES-128 (FIPS 197, section 5). */
 #define AES_ROUNDS 10
 
 /* The seam sizes its key state for the largest provider, and this is
@@ -32,6 +37,7 @@
 _Static_assert((AES_ROUNDS + 1) * AES_BLOCK <= RSTX_AES_KEY_STATE_LEN,
 	       "the AES key state is too small for the round-key schedule");
 
+/** @brief The forward S-box (FIPS 197, Figure 7). */
 static const uint8_t aes_sbox[256] = {
 	0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5,
 	0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
@@ -67,7 +73,14 @@ static const uint8_t aes_sbox[256] = {
 	0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
 };
 
-/* Multiply by x in GF(2^8) with the AES reduction polynomial. */
+/* bare-fixed: FIPS 197: xtime, rstx_aes_set_key, rstx_aes_encrypt */
+
+/**
+ * @brief Multiply by x in GF(2^8) with the AES reduction polynomial.
+ *
+ * @param a The field element.
+ * @return a times x.
+ */
 static uint8_t xtime(uint8_t a)
 {
 	return (uint8_t)((a << 1) ^ ((a & 0x80u) ? 0x1bu : 0x00u));

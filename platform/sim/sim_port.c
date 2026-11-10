@@ -1,5 +1,12 @@
 /*
- * ReadySTX - simulated radio platform (test harness backbone)
+ * Copyright (c) 2026 OpenSTX Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/**
+ * @file
+ * @brief ReadySTX - simulated radio platform (test harness backbone)
  *
  * Deterministic event-driven radio simulation behind the contract in
  * sim_port.h. All activity happens inside rstx_sim_advance(_to): the
@@ -13,10 +20,6 @@
  * Masked RalInstants crossing the port boundary are converted to the
  * unmasked domain on arm (forward, wraparound-safe) so all internal
  * comparisons are plain integer comparisons.
- *
- * Copyright (c) 2026 OpenSTX Foundation
- *
- * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <errno.h>
@@ -26,9 +29,11 @@
 
 #ifdef __ZEPHYR__
 #include <zephyr/sys/__assert.h>
+/** @brief Assert an invariant of the simulation, through Zephyr's assert. */
 #define RSTX_SIM_ASSERT(cond) __ASSERT_NO_MSG(cond)
 #else
 #include <assert.h>
+/** @brief Assert an invariant of the simulation, through the C library's assert. */
 #define RSTX_SIM_ASSERT(cond) assert(cond)
 #endif
 
@@ -36,7 +41,7 @@
 /* The PHY this binding models, and the field it specifies             */
 /* ------------------------------------------------------------------ */
 
-/*
+/**
  * No published standard defines this radio, so the model carries a
  * frame check sequence of its own. CRC-16/CMS: the truncated polynomial
  * 0x8005 from an initial remainder of 0xffff, reflected in neither
@@ -59,9 +64,9 @@ const struct rstx_sim_phy *rstx_sim_phy(void)
 /*
  * One accumulator for all three readers - the transmitter over what it
  * airs, the listener over what arrived, and the suite over a vector -
- * so no second statement of the arithmetic can drift from this one.
- * A listener's input is in two pieces where its buffer held less than
- * the frame, which is why this takes a running remainder rather than a
+ * so no second statement of the arithmetic can drift from this one. A
+ * listener's input is in two pieces where its buffer held less than the
+ * frame, which is why this takes a running remainder rather than a
  * whole frame: the octets past the truncation were still on air, so the
  * field verifies over the frame as it arrived, and the truncation is
  * concluded by the rule that concludes it, the frame's length.
@@ -70,12 +75,21 @@ static uint16_t sim_rx_check(const struct rstx_ral_packet_buffer *pkt,
 			     uint16_t stored, const uint8_t *on_air,
 			     uint16_t len);
 
+/**
+ * @brief Run the check field's CRC over a run of octets.
+ *
+ * @param crc The running remainder: the initial remainder for the first run,
+ *            the previous run's result otherwise.
+ * @param p The octets.
+ * @param len The number of octets at @p p.
+ * @return The remainder after the octets.
+ */
 static uint16_t sim_frame_check(uint16_t crc, const uint8_t *p, uint16_t len)
 {
 	for (uint16_t i = 0; i < len; i++) {
-		crc ^= (uint16_t)((uint16_t)p[i] << 8);
-		for (uint8_t b = 0; b < 8; b++) {
-			crc = (crc & 0x8000u) ?
+		crc ^= (uint16_t)((uint16_t)p[i] << 8); /* bare: shift 8 */
+		for (uint8_t b = 0; b < 8; b++) { /* bare: size 8 */
+			crc = (crc & 0x8000u) ? /* bare: mask 0x8000u */
 				      (uint16_t)((crc << 1) ^ sim_phy.crc_poly) :
 				      (uint16_t)(crc << 1);
 		}
@@ -83,12 +97,21 @@ static uint16_t sim_frame_check(uint16_t crc, const uint8_t *p, uint16_t len)
 	return crc;
 }
 
-/*
+/**
+ * @brief The check field a listener computes over a frame as it arrived.
+ *
  * What a listener computes: the octets that ARRIVED, which is what it
  * holds plus what was still on air past the room its buffer afforded.
  * Covering the stored prefix alone would fail every truncated
  * reception at the check, a verdict about octets this listener never
  * stored rather than about the ones it did.
+ *
+ * @param pkt The listener's PacketBuffer, whose PSDU holds the stored octets.
+ * @param stored Octets the listener stored, the first of the frame.
+ * @param on_air The frame as it was aired, read past @p stored.
+ * @param len Octets of the frame the field is computed over.
+ * @return The field computed over the stored octets followed by the rest of the
+ *         aired ones.
  */
 static uint16_t sim_rx_check(const struct rstx_ral_packet_buffer *pkt,
 			     uint16_t stored, const uint8_t *on_air,
@@ -101,11 +124,18 @@ static uint16_t sim_rx_check(const struct rstx_ral_packet_buffer *pkt,
 	return sim_frame_check(crc, on_air + stored, (uint16_t)(len - stored));
 }
 
-/*
+/**
+ * @brief Octets a frame airs after its PTA.
+ *
  * Octets a frame airs after its PTA whose aired length - the PSDU and a
  * protected frame's MIC - is `len`: those, and this binding's check field
  * behind them, which the PSDU counts itself where the ether says so
  * (rstx_sim_config::psdu_fcs_octets) and so adds nothing there.
+ *
+ * @param ether The ether.
+ * @param len The aired length: the PSDU and a protected frame's MIC.
+ * @return @p len, plus the check field's octets where the PSDU does not count
+ *         them.
  */
 static uint32_t sim_air_octets(const struct rstx_sim_ether *ether,
 			       uint32_t len)
@@ -118,57 +148,77 @@ static uint32_t sim_air_octets(const struct rstx_sim_ether *ether,
 /* Event engine                                                        */
 /* ------------------------------------------------------------------ */
 
-/*
+/**
  * Same-instant events dispatch in enum order: ramp-ups before on-air
  * starts (op_started precedes any delivery at the same tick), a frame
  * arriving exactly at the detection deadline still counts as detected,
- * and PSDU triggers never fire after their end event. The frame
- * deadline sorts last for the same reason the detection one does: an
- * octet delivered at that instant was delivered, and a frame that ends
- * exactly at its deadline was received within the interval. The PTA
- * timeout is concluded at the lock that detects it, so nothing of its
- * reception is due at that instant but the conclusion.
+ * the detection interval being closed at its end, and PSDU triggers
+ * never fire after their end event. The frame deadline sorts last for
+ * the same reason the detection one does: an octet delivered at that
+ * instant was delivered. A frame that ends exactly at its deadline was
+ * received within the interval and is given no deadline event at all:
+ * sim_deliver_frame decides the deadline at the lock, where the whole
+ * frame is known. The PTA timeout is concluded at the lock that detects
+ * it, so nothing of its reception is due at that instant but the
+ * conclusion.
  */
 enum sim_event_kind {
-	SIM_EV_TX_RAMPUP = 0,
-	SIM_EV_RX_LISTEN_START,
-	SIM_EV_TX_PTA,
-	SIM_EV_RX_TRIGGER,
-	SIM_EV_TX_END,
-	SIM_EV_RX_END,
-	SIM_EV_RX_PTA_TIMEOUT,
-	SIM_EV_RX_DETECTION_DEADLINE,
-	SIM_EV_RX_FRAME_DEADLINE,
+	SIM_EV_TX_RAMPUP = 0, /**< A transmission's ramp-up starts. */
+	SIM_EV_RX_LISTEN_START, /**< A reception starts listening. */
+	SIM_EV_TX_PTA, /**< A transmission's PTA is on air. */
+	SIM_EV_RX_TRIGGER, /**< A PSDU trigger position of a reception is reached. */
+	SIM_EV_TX_END, /**< A transmission's frame has ended on air. */
+	SIM_EV_RX_END, /**< A received frame has ended. */
+	SIM_EV_RX_PTA_TIMEOUT, /**< A locked frame's PTA fell past the window. */
+	SIM_EV_RX_DETECTION_DEADLINE, /**< A reception's detection interval has ended. */
+	SIM_EV_RX_FRAME_DEADLINE, /**< A received frame has passed its deadline. */
 };
 
+/** @brief One pending event of the engine's pool. */
 struct sim_event {
-	bool used;
-	uint8_t kind;         /* enum sim_event_kind */
-	uint16_t psdu_index;  /* SIM_EV_RX_TRIGGER only */
-	uint64_t at;          /* unmasked virtual ticks */
-	struct rstx_sim_node *node;
+	bool used; /**< Whether this pool entry holds an event. */
+	uint8_t kind;         /**< enum sim_event_kind */
+	uint16_t psdu_index;  /**< SIM_EV_RX_TRIGGER only */
+	uint64_t at;          /**< unmasked virtual ticks */
+	struct rstx_sim_node *node; /**< The node the event belongs to. */
 };
 
-/*
+/**
  * One static pool for all ethers in the process: every event belongs
  * to a node, and node->ether keys it to its ether, so concurrent
  * ethers coexist as long as their combined load fits the pool.
  */
 static struct sim_event sim_events[RSTX_SIM_MAX_EVENTS];
 
+/**
+ * @brief The node a RAL port descriptor belongs to.
+ *
+ * @param port The RAL port descriptor, whose context is the node.
+ * @return The node.
+ */
 static struct rstx_sim_node *sim_node(const struct rstx_ral_port *port)
 {
 	return port->ctx;
 }
 
+/**
+ * @brief The mask of the tick counter's width.
+ *
+ * @param ether The ether.
+ * @return A mask with the low tick_counter_width bits set, all bits at 64 or
+ *         more.
+ */
 static uint64_t sim_time_mask(const struct rstx_sim_ether *ether)
 {
 	uint8_t width = ether->cfg.tick_counter_width;
 
-	return (width >= 64) ? UINT64_MAX : ((1ULL << width) - 1);
+	return (width >= RSTX_SIM_COUNTER_WIDTH_MAX) ? UINT64_MAX : ((1ULL << width) - 1);
 }
 
-/*
+/**
+ * @brief Ticks a node's counter has gained or lost against the ether by an
+ *        ether instant.
+ *
  * Ticks this node's counter has gained or lost against the ether by
  * ether instant `at`, from its rate skew. Absolute rather than
  * incremental, which is what makes two nodes diverge without bound: at
@@ -178,6 +228,11 @@ static uint64_t sim_time_mask(const struct rstx_sim_ether *ether)
  * Zero is the default and an exact identity - every conversion below
  * reduces to the ether's own arithmetic when no test asks for skew - so
  * this models a fault rather than changing the oracle.
+ *
+ * @param node The node.
+ * @param at The ether instant, unmasked ticks.
+ * @return The signed drift in ticks; positive for a node that runs fast, 0
+ *         without skew.
  */
 static int64_t sim_clock_drift(const struct rstx_sim_node *node, uint64_t at)
 {
@@ -188,15 +243,24 @@ static int64_t sim_clock_drift(const struct rstx_sim_node *node, uint64_t at)
 	}
 	ppm = (uint64_t)(node->clock_skew_ppm < 0 ? -node->clock_skew_ppm :
 						    node->clock_skew_ppm);
-	return (int64_t)((at * ppm) / 1000000u) *
+	return (int64_t)((at * ppm) / RSTX_SIM_PPM_ONE) *
 	       (node->clock_skew_ppm < 0 ? -1 : 1);
 }
 
-/*
+/**
+ * @brief The ether ticks a span counted by the node takes.
+ *
  * An ether SPAN as this node counts it, inverted: a span the node counts
- * as `d` takes d * 1e6 / (1e6 + ppm) ether ticks. The inverse of
- * sim_clock_drift() to within one tick of truncation, which is the
- * resolution the counter has anyway.
+ * as `d` takes d * 1e6 / (1e6 + ppm) ether ticks, rounded UP - the first
+ * ether tick by which the node's counter has advanced by `d`, which is
+ * where a target `d` ahead is met. Rounded up rather than truncated
+ * because a target is reached when the counter reads it: a truncated span
+ * would place a fast node's target up to a tick before its own counter
+ * gets there, and the late checks of the two arms would then read a lead
+ * the RAL admitted at exactly its value as a whole tick short where the
+ * counter's gain over it is a fraction of one. The inverse of
+ * sim_clock_drift() to within one tick, which is the resolution the
+ * counter has anyway.
  *
  * The multiplication bounds what a skewed node may be asked to convert.
  * A span is masked to the counter width before it arrives here, so a
@@ -206,17 +270,51 @@ static int64_t sim_clock_drift(const struct rstx_sim_node *node, uint64_t at)
  * keeps to a few timeframes. One past the headroom is asserted rather
  * than silently wrapped, since it would get an answer with no relation
  * to the question.
+ *
+ * @param node The node.
+ * @param d The span in the node's ticks.
+ * @return The span in ether ticks, rounded up; @p d itself without skew.
  */
 static uint64_t sim_ether_span(const struct rstx_sim_node *node, uint64_t d)
 {
+	uint64_t rate;
+
 	if (node->clock_skew_ppm == 0) {
 		return d;
 	}
-	RSTX_SIM_ASSERT(d <= UINT64_MAX / 1000000u);
-	return (d * 1000000u) / (uint64_t)(1000000 + node->clock_skew_ppm);
+	rate = (uint64_t)((int32_t)RSTX_SIM_PPM_ONE + node->clock_skew_ppm);
+	RSTX_SIM_ASSERT(d <= (UINT64_MAX - rate) / RSTX_SIM_PPM_ONE);
+	return (d * RSTX_SIM_PPM_ONE + rate - 1u) / rate;
 }
 
-/*
+/**
+ * @brief Ticks a fast node's counter gains over a span of its own.
+ *
+ * The ticks a node whose counter runs fast gains, rounded up, over a
+ * span of `d` of its own: the most a target its RAL admitted `d` ahead
+ * on that counter can lie short of `d` on the ether's clock. Zero on a
+ * node that runs at the ether's rate or slower, whose targets lie at
+ * least as far ahead on the ether as on its counter.
+ *
+ * @param node The node.
+ * @param d The span in the node's ticks.
+ * @return The gain in ticks, rounded up; 0 for a node not running fast.
+ */
+static uint64_t sim_skew_gain(const struct rstx_sim_node *node, uint64_t d)
+{
+	uint64_t ppm;
+
+	if (node->clock_skew_ppm <= 0) {
+		return 0u;
+	}
+	ppm = (uint64_t)node->clock_skew_ppm;
+	RSTX_SIM_ASSERT(d <= (UINT64_MAX - RSTX_SIM_PPM_ONE) / ppm);
+	return (d * ppm + (RSTX_SIM_PPM_ONE - 1u)) / RSTX_SIM_PPM_ONE;
+}
+
+/**
+ * @brief The node's radio time, unmasked.
+ *
  * The node's own radio time: the ether's clock, less whatever its
  * counter did not count while it slept, plus whatever its own rate has
  * gained or lost. All three are the same number on a node that has
@@ -235,6 +333,9 @@ static uint64_t sim_ether_span(const struct rstx_sim_node *node, uint64_t d)
  * instant IS the sleep's start, and it is the same number the wake
  * settles to, so the counter is continuous across the wake rather than
  * corrected at it.
+ *
+ * @param node The node.
+ * @return The node's counter reading in unmasked ticks.
  */
 static uint64_t sim_radio_now(const struct rstx_sim_node *node)
 {
@@ -262,22 +363,35 @@ static uint64_t sim_radio_now(const struct rstx_sim_node *node)
 			  sim_clock_drift(node, at));
 }
 
-/*
+/**
+ * @brief Saturating sum of two ether instants or spans.
+ *
  * A sum of two ether instants or spans, held at UINT64_MAX where it
  * would pass it. A receive window's end and the deadlines hung from it
  * are formed in ether time, which no run advances that far, so a window
  * or deadline beyond what the ether's clock can name stays open for the
  * whole run rather than wrapping to an instant already gone.
+ *
+ * @param a The first operand.
+ * @param b The second operand.
+ * @return @p a + @p b, or UINT64_MAX where the sum would pass it.
  */
 static uint64_t sim_ticks_add(uint64_t a, uint64_t b)
 {
 	return (b > UINT64_MAX - a) ? UINT64_MAX : a + b;
 }
 
-/*
+/**
+ * @brief The ether instant at which the node's counter next reads a masked
+ *        value.
+ *
  * Ether time at which THIS node's counter will next read masked_at.
  * Callers guarantee the target is not in the past (RAL intake
  * validation), so the forward interpretation is the correct one.
+ *
+ * @param node The node.
+ * @param masked_at The masked counter reading, not in the past.
+ * @return The ether instant, unmasked ticks.
  */
 static uint64_t sim_unmask_from_now(const struct rstx_sim_node *node,
 				    uint64_t masked_at)
@@ -289,7 +403,15 @@ static uint64_t sim_unmask_from_now(const struct rstx_sim_node *node,
 			      (masked_at - rnow) & sim_time_mask(node->ether));
 }
 
-/* An ether instant as this node's counter reports it. */
+/**
+ * @brief An ether instant as the node's counter reports it.
+ *
+ * An ether instant as this node's counter reports it.
+ *
+ * @param node The node.
+ * @param ether_at The ether instant, unmasked ticks.
+ * @return The masked counter reading at @p ether_at.
+ */
 static rstx_ral_instant_t sim_radio_instant(const struct rstx_sim_node *node,
 					    uint64_t ether_at)
 {
@@ -298,7 +420,9 @@ static rstx_ral_instant_t sim_radio_instant(const struct rstx_sim_node *node,
 	       sim_time_mask(node->ether);
 }
 
-/*
+/**
+ * @brief The instant a reception reports as its PTA.
+ *
  * The instant a reception reports as its PTA. Both rmarker offsets are
  * unsigned radio-tick counts carried in a uint32, and a port applies
  * them where it schedules or timestamps an edge rather than where the
@@ -310,6 +434,10 @@ static rstx_ral_instant_t sim_radio_instant(const struct rstx_sim_node *node,
  * counter's own reading of the PTA. The subtraction is modular and the
  * mask takes the counter's width, so a calibration wider than the
  * reading wraps as the counter does.
+ *
+ * @param node The node.
+ * @param ether_at The ether instant the PTA arrived at.
+ * @return The node's masked reading of @p ether_at less its phyRxRmarkerOffset.
  */
 static rstx_ral_instant_t sim_rx_report_instant(const struct rstx_sim_node *node,
 						uint64_t ether_at)
@@ -319,6 +447,15 @@ static rstx_ral_instant_t sim_rx_report_instant(const struct rstx_sim_node *node
 	       sim_time_mask(node->ether);
 }
 
+/**
+ * @brief Add an event to the pool.
+ *
+ * @param node The node the event belongs to.
+ * @param kind The event's kind.
+ * @param at When it is due, unmasked ether ticks.
+ * @param psdu_index The PSDU index of a SIM_EV_RX_TRIGGER, 0 for every other
+ *                   kind.
+ */
 static void sim_event_add(struct rstx_sim_node *node, enum sim_event_kind kind,
 			  uint64_t at, uint16_t psdu_index)
 {
@@ -337,6 +474,11 @@ static void sim_event_add(struct rstx_sim_node *node, enum sim_event_kind kind,
 	RSTX_SIM_ASSERT(false); /* RSTX_SIM_MAX_EVENTS exceeded */
 }
 
+/**
+ * @brief Remove every pending event of a node.
+ *
+ * @param node The node.
+ */
 static void sim_events_remove_node(struct rstx_sim_node *node)
 {
 	for (unsigned int i = 0; i < RSTX_SIM_MAX_EVENTS; i++) {
@@ -346,6 +488,12 @@ static void sim_events_remove_node(struct rstx_sim_node *node)
 	}
 }
 
+/**
+ * @brief Remove a node's pending events of one kind.
+ *
+ * @param node The node.
+ * @param kind The kind removed.
+ */
 static void sim_events_remove_kind(struct rstx_sim_node *node,
 				   enum sim_event_kind kind)
 {
@@ -357,6 +505,13 @@ static void sim_events_remove_kind(struct rstx_sim_node *node,
 	}
 }
 
+/**
+ * @brief The ether's earliest pending event due by a limit.
+ *
+ * @param ether The ether.
+ * @param limit The latest due instant considered, unmasked ticks.
+ * @return The event, ties broken in kind order, or NULL where none is due.
+ */
 static struct sim_event *sim_event_next_due(struct rstx_sim_ether *ether,
 					    uint64_t limit)
 {
@@ -376,6 +531,11 @@ static struct sim_event *sim_event_next_due(struct rstx_sim_ether *ether,
 	return best;
 }
 
+/**
+ * @brief Clear the node's operation state.
+ *
+ * @param node The node.
+ */
 static void sim_op_clear(struct rstx_sim_node *node)
 {
 	node->op = RSTX_SIM_OP_NONE;
@@ -403,7 +563,10 @@ static void sim_op_clear(struct rstx_sim_node *node)
 /* Event dispatch                                                      */
 /* ------------------------------------------------------------------ */
 
-/*
+/**
+ * @brief Place the received check field and a protected frame's MIC where the
+ *        RAL reads them.
+ *
  * Where the PSDU counts the check field, deliver the field this listener
  * received as the PSDU's last octets - the value as it arrived, which is
  * what a radio that checks a field it counts reports in them - and put a
@@ -413,6 +576,13 @@ static void sim_op_clear(struct rstx_sim_node *node)
  * buffer held are not written, and a frame the reception truncated keeps
  * the order it arrived in, since what the RAL reads of it is its length,
  * which it refuses.
+ *
+ * @param rx_node The listener.
+ * @param rx_pkt The listener's PacketBuffer.
+ * @param stored Octets the listener stored.
+ * @param len The frame's aired length.
+ * @param covered Octets ahead of the check field, which it is computed over.
+ * @param carried The check field's value as it arrived.
  */
 static void sim_rx_place_field(const struct rstx_sim_node *rx_node,
 			       struct rstx_ral_packet_buffer *rx_pkt,
@@ -424,14 +594,14 @@ static void sim_rx_place_field(const struct rstx_sim_node *rx_node,
 	uint16_t mic = 0u;
 
 	if (stored > covered) {
-		psdu[covered] = (uint8_t)(carried >> 8);
+		psdu[covered] = (uint8_t)(carried >> 8); /* bare: shift 8 */
 	}
 	if (stored > covered + 1u) {
 		psdu[covered + 1u] = (uint8_t)carried;
 	}
 	mic = rstx_ral_port_mic_len(rx_node->ral, rx_pkt);
 	if (mic != 0u && stored == len && covered >= mic) {
-		uint8_t field[2];
+		uint8_t field[2]; /* bare: size 2 */
 
 		memcpy(field, psdu + covered, fcs);
 		memmove(psdu + len - mic, psdu + covered - mic, mic);
@@ -439,22 +609,28 @@ static void sim_rx_place_field(const struct rstx_sim_node *rx_node,
 	}
 }
 
-/*
+/**
+ * @brief Whether the transmission reaches its PTA holding an octet not final.
+ *
  * Whether a transmission reaches its PTA holding an octet this port does
  * not hold final, and which: `*octet` is the first such octet, as an
  * offset into the PSDU, a protected frame's integrity code counted from
  * the end of its frame content on. The ether composes the whole frame at
  * the PTA, so that is the latest instant this platform can place any of
- * its octets on air, and every octet's deadline is there;
- * nothing of the frame is on air before it, so the abort puts none of it
- * there. A frame of no content has no octet that could be late, and the
- * check field the PSDU counts is computed here and needs no commit. An
- * unprotected frame airs from the caller's buffer, so what it holds
- * final is what is committed. A protected one airs the frame this port
- * composed, so what it holds final is what the cipher has placed there -
- * clear octets as committed, the rest as the cipher produced them once
- * the nonce was committed - and a run still going at the PTA has been
- * outpaced by the radio; the RAL names the deadline missed.
+ * its octets on air, and every octet's deadline is there; nothing of the
+ * frame is on air before it, so the abort puts none of it there. A frame
+ * of no content has no octet that could be late, and the check field the
+ * PSDU counts is computed here and needs no commit. An unprotected frame
+ * airs from the caller's buffer, so what it holds final is what is
+ * committed. A protected one airs the frame this port composed, so what
+ * it holds final is what the cipher has placed there - clear octets as
+ * committed, the rest as the cipher produced them once the nonce was
+ * committed - and a run still going at the PTA has been outpaced by the
+ * radio; the RAL names the deadline missed.
+ *
+ * @param node The node.
+ * @param octet Set to the first octet not final, as an offset into the PSDU.
+ * @return True where the transmission is late at its PTA.
  */
 static bool sim_tx_late(const struct rstx_sim_node *node, uint16_t *octet)
 {
@@ -483,7 +659,13 @@ static bool sim_tx_late(const struct rstx_sim_node *node, uint16_t *octet)
 	return first < pkt->psdu_length;
 }
 
-/* A TX frame's PTA appeared on air: lock every eligible listener. */
+/**
+ * @brief Deliver a transmission's frame at its PTA.
+ *
+ * A TX frame's PTA appeared on air: lock every eligible listener.
+ *
+ * @param tx_node The transmitting node.
+ */
 static void sim_deliver_frame(struct rstx_sim_node *tx_node)
 {
 	struct rstx_sim_ether *ether = tx_node->ether;
@@ -499,13 +681,13 @@ static void sim_deliver_frame(struct rstx_sim_node *tx_node)
 	RSTX_SIM_ASSERT(tx_node->op == RSTX_SIM_OP_TX && tx_pkt != NULL);
 	RSTX_SIM_ASSERT(pta == tx_node->op_tx_at);
 	/*
-	 * Which octets go on air. A seal writes none of the caller's, so
-	 * a protected transmission airs the frame this port composed and
-	 * every other one airs the PacketBuffer itself. The partition is
-	 * what tells them apart rather than a flag the RAL passes down, on
-	 * the ground that a protected frame is whole where the port
-	 * transmits from by the time its PTA is delivered: one that is not
-	 * has ended at the cipher that could not run, or at this PTA, late
+	 * Which octets go on air. A seal writes none of the caller's, so a
+	 * protected transmission airs the frame this port composed and every
+	 * other one airs the PacketBuffer itself. The partition is what
+	 * tells them apart rather than a flag the RAL passes down, on the
+	 * ground that a protected frame is whole where the port transmits
+	 * from by the time its PTA is delivered: one that is not has ended
+	 * at the cipher that could not run, or at this PTA, late
 	 * (sim_tx_late).
 	 *
 	 * Where that ground does not hold this port airs NOTHING rather
@@ -523,9 +705,9 @@ static void sim_deliver_frame(struct rstx_sim_node *tx_node)
 	} else {
 		on_air = tx_pkt->psdu;
 	}
-	/* What the radio was ARMED under, not what the field says now:
-	 * a port with hardware-timed ramp-up reads the length once and
-	 * cannot be told afterwards (see armed_air_len). */
+	/* What the radio was ARMED under: a port with hardware-timed
+	 * ramp-up reads the length once and cannot be told afterwards
+	 * (see armed_air_len). */
 	len = tx_node->armed_air_len;
 	/*
 	 * Where the PSDU counts the check field, the field is the frame's
@@ -553,7 +735,7 @@ static void sim_deliver_frame(struct rstx_sim_node *tx_node)
 					     covered);
 	if (fcs != 0u) {
 		tx_node->air_composed[covered] =
-			(uint8_t)(tx_node->air_check >> 8);
+			(uint8_t)(tx_node->air_check >> 8); /* bare: shift 8 */
 		tx_node->air_composed[covered + 1u] =
 			(uint8_t)tx_node->air_check;
 	}
@@ -597,16 +779,15 @@ static void sim_deliver_frame(struct rstx_sim_node *tx_node)
 		/* The window is judged at the lock, with scan set or not,
 		 * and what it judges is the RAL's own determination of the
 		 * PTA - the instant the report will carry - so a stored
-		 * phyRxRmarkerOffset moves the judgement together with t_rx
-		 * (one determination of the PTA serves both); on a skewed
-		 * node the two differ only by the ether-to-radio rounding
-		 * of the offset, below one tick at any calibration a suite
-		 * drives. op_rx.rx_min_at/rx_max_at hold unmasked
-		 * absolutes, and the determination is the arrival less the
-		 * offset, so each edge is compared with the offset moved to
-		 * the other side: a determination the calibration would put
-		 * before this ether's epoch then precedes every window
-		 * rather than wrapping past it.
+		 * phyRxRmarkerOffset moves the judgement together with
+		 * t_rx; on a skewed node the two differ only by the
+		 * ether-to-radio rounding of the offset, below one tick at
+		 * any calibration a suite drives. op_rx.rx_min_at/rx_max_at
+		 * hold unmasked absolutes, and the determination is the
+		 * arrival less the offset, so each edge is compared with
+		 * the offset moved to the other side: a determination the
+		 * calibration would put before this ether's epoch then
+		 * precedes every window rather than wrapping past it.
 		 *
 		 * A PTA ahead of rx_min_at is not a detected frame of this
 		 * command: the frame is not delivered, no event is emitted
@@ -635,23 +816,23 @@ static void sim_deliver_frame(struct rstx_sim_node *tx_node)
 		rx_pkt = rx_node->op_packet;
 		RSTX_SIM_ASSERT(rx_pkt != NULL && rx_pkt->buffer_data != NULL);
 		/*
-		 * What this reception can store is what the buffer
-		 * affords behind `psdu_offset`, and the two PacketBuffers
-		 * of one ether are sized independently - so a frame
-		 * longer than the receiver's buffer is one this ether can
-		 * be asked to carry. It is truncated rather than written
-		 * past the PacketBuffer the command named, and the port
-		 * reports it as a frame whose check could not be taken,
-		 * with the length it had on air, which the RAL refuses as
-		 * longer than the reception accepts unless an earlier
-		 * condition concludes the reception.
+		 * What this reception can store is what the buffer affords
+		 * behind `psdu_offset`, and the two PacketBuffers of one
+		 * ether are sized independently - so a frame longer than
+		 * the receiver's buffer is one this ether can be asked to
+		 * carry. It is truncated rather than written past the
+		 * PacketBuffer the command named, and the port reports it
+		 * as a frame whose check could not be taken, with the
+		 * length it had on air, which the RAL refuses as longer
+		 * than the reception accepts unless an earlier condition
+		 * concludes the reception.
 		 *
 		 * The AIRTIME is the transmitter's throughout: a receiver
 		 * that can store fewer octets does not shorten the frame
-		 * on air, so `len` still sizes the frame's physical end while
-		 * `stored` sizes everything that reaches RAM - the copy,
-		 * the reported length and the trigger positions, which is
-		 * the capacity conjunct of a delivered position.
+		 * on air, so `len` still sizes the frame's physical end
+		 * while `stored` sizes everything that reaches RAM - the
+		 * copy, the reported length and the trigger positions,
+		 * which is the capacity conjunct of a delivered position.
 		 */
 		stored = ((uint16_t)(rx_pkt->psdu - rx_pkt->buffer_data) < rx_pkt->buffer_size)
 				 ? (uint16_t)(rx_pkt->buffer_size -
@@ -786,16 +967,18 @@ static void sim_deliver_frame(struct rstx_sim_node *tx_node)
 		 * concluding it and cutting it short is made once, at the
 		 * lock, instead of being re-derived at every event.
 		 *
-		 * The anchor is rx_max_at, with scan set or not.
+		 * The anchor is rx_max_at, with scan set or not, and a
+		 * deadline at the frame's end is no timeout, the interval
+		 * being closed at its end.
 		 *
 		 * It can name an instant already gone when the frame locks,
 		 * and a stored phyRxRmarkerOffset is what puts it there: the
 		 * raw PTA of an admitted frame may exceed rx_max_at by up to
 		 * that offset. A frame_timeout smaller than the excess then
-		 * names a deadline already past, and the reception
-		 * concludes AT the lock rather than before it: the deadline
-		 * applies after successful frame detection, the same
-		 * never-early rule the hardware port keeps at its own lock
+		 * names a deadline already past, and the reception concludes
+		 * AT the lock rather than before it: the deadline applies
+		 * after successful frame detection, the same never-early
+		 * rule the hardware port keeps at its own lock
 		 * (rstx_nrf52_phy_frame_dt).
 		 */
 		end_at = pta + (uint64_t)sim_air_octets(ether, len) *
@@ -849,7 +1032,9 @@ static void sim_deliver_frame(struct rstx_sim_node *tx_node)
 	}
 }
 
-/*
+/**
+ * @brief Raise a deferred PSDU trigger that is owed and due.
+ *
  * A trigger held back by rstx_sim_node_defer_trigger_to_outcome(),
  * raised from the context that has decided this reception's outcome and
  * before that outcome is reported: the order a port produces whose
@@ -863,6 +1048,9 @@ static void sim_deliver_frame(struct rstx_sim_node *tx_node)
  * Returns false when raising the trigger ended the operation: op_abort
  * has returned by then, and nothing more of the aborted operation may
  * be reported (the op_abort contract in ral_port.h).
+ *
+ * @param node The node.
+ * @return False where raising the trigger ended the operation, true otherwise.
  */
 static bool sim_rx_deliver_deferred_trigger(struct rstx_sim_node *node)
 {
@@ -878,6 +1066,11 @@ static bool sim_rx_deliver_deferred_trigger(struct rstx_sim_node *node)
 	return node->op == RSTX_SIM_OP_RX && node->rx_in_frame;
 }
 
+/**
+ * @brief Conclude a reception at the end of its frame.
+ *
+ * @param node The node.
+ */
 static void sim_rx_end(struct rstx_sim_node *node)
 {
 	struct rstx_ral *ral = node->ral;
@@ -909,19 +1102,19 @@ static void sim_rx_end(struct rstx_sim_node *node)
 	/*
 	 * A corrupted frame reports the PTA the radio captured, which is
 	 * what hardware does: the timestamp is latched at the address
-	 * match, long before the checksum has a verdict. The port
-	 * contract leaves t_rx undefined for a failing status,
-	 * so this is a conforming port that does not hand back zero. Both
-	 * report the frame's on-air length, which the RAL measures against
-	 * the declaration ahead of either.
+	 * match, long before the checksum has a verdict. The port contract
+	 * leaves t_rx undefined for a failing status, so this is a
+	 * conforming port that does not hand back zero. Both report the
+	 * frame's on-air length, which the RAL measures against the
+	 * declaration ahead of either.
 	 */
 	rstx_ral_port_on_rx_done(ral, status, t_rx, len);
 
 	/*
 	 * Fault injection: a PSDU trigger the radio raises after its own
 	 * operation ended - on hardware, a bit-counter match that escapes
-	 * into the next context. A trigger event may not come after the
-	 * end event, so the RAL must drop it; the oracle otherwise cannot
+	 * into the next context. A trigger event may not come after the end
+	 * event, so the RAL must drop it; the oracle otherwise cannot
 	 * produce a late trigger at all, because its event engine removes
 	 * the pending ones at the end event.
 	 */
@@ -931,6 +1124,13 @@ static void sim_rx_end(struct rstx_sim_node *node)
 	}
 }
 
+/**
+ * @brief Dispatch one due event.
+ *
+ * @param node The node the event belongs to.
+ * @param kind The event's kind, an enum sim_event_kind value.
+ * @param psdu_index The PSDU index of a SIM_EV_RX_TRIGGER.
+ */
 static void sim_dispatch(struct rstx_sim_node *node, uint8_t kind,
 			 uint16_t psdu_index)
 {
@@ -1026,7 +1226,15 @@ uint64_t rstx_sim_now(const struct rstx_sim_ether *ether)
 	return ether->now;
 }
 
-/* The earliest armed Core wake alarm due by `limit`, or NULL. */
+/**
+ * @brief Find the earliest armed Core wake alarm due by a limit.
+ *
+ * The earliest armed Core wake alarm due by `limit`, or NULL.
+ *
+ * @param ether The ether.
+ * @param limit The latest due instant considered, unmasked ticks.
+ * @return The alarm, or NULL where none is due.
+ */
 static struct rstx_sim_core_alarm *sim_alarm_next_due(struct rstx_sim_ether *ether,
 						      uint64_t limit)
 {
@@ -1112,6 +1320,14 @@ void rstx_sim_advance(struct rstx_sim_ether *ether, uint64_t ticks)
 /* RAL port ops                                                        */
 /* ------------------------------------------------------------------ */
 
+/**
+ * @brief The port's init op: bind the node to a RAL instance with the radio
+ *        asleep.
+ *
+ * @param port The RAL port descriptor, whose context is the node.
+ * @param ral The RAL instance.
+ * @return 0.
+ */
 static int sim_port_init(const struct rstx_ral_port *port, struct rstx_ral *ral)
 {
 	struct rstx_sim_node *node = sim_node(port);
@@ -1124,6 +1340,7 @@ static int sim_port_init(const struct rstx_ral_port *port, struct rstx_ral *ral)
 	node->start_next_abort = false;
 	node->latch_next_abort = false;
 	node->complete_next_abort = false;
+	node->report_next_abort = (uint8_t)RSTX_SIM_ABORT_REPORT_NONE;
 	node->ral = ral;
 	node->radio_awake = false; /* hardware starts in SLEEP */
 	/* The ledger starts here, at zero. Under
@@ -1137,6 +1354,12 @@ static int sim_port_init(const struct rstx_ral_port *port, struct rstx_ral *ral)
 	return 0;
 }
 
+/**
+ * @brief The port's time_now op.
+ *
+ * @param port The RAL port descriptor, whose context is the node.
+ * @return The node's counter reading, masked to the counter width.
+ */
 static rstx_ral_instant_t sim_port_time_now(const struct rstx_ral_port *port)
 {
 	struct rstx_sim_node *node = sim_node(port);
@@ -1146,11 +1369,17 @@ static rstx_ral_instant_t sim_port_time_now(const struct rstx_ral_port *port)
 	return sim_radio_now(node) & sim_time_mask(node->ether);
 }
 
-/*
+/**
+ * @brief Whether an injected arm failure refuses this arm, spending one of its
+ *        count.
+ *
  * Fault injection: refuse this arm and leave the node untouched, so the
  * RAL sees the failure its own contract describes (arm failure is a
  * rejection at intake, no lifecycle opened). Checked before anything
  * else an arm does.
+ *
+ * @param node The node.
+ * @return True where the arm is refused.
  */
 static bool sim_arm_refused(struct rstx_sim_node *node)
 {
@@ -1179,6 +1408,15 @@ static bool sim_arm_refused(struct rstx_sim_node *node)
 	return true;
 }
 
+/**
+ * @brief The port's tx_arm op: schedule a transmission's ramp-up, PTA and end.
+ *
+ * @param port The RAL port descriptor, whose context is the node.
+ * @param packet The RAL's record of the PacketBuffer transmitted.
+ * @param tx_at The masked radio instant the PTA is due at.
+ * @return 0 when armed, -1 when refused: an injected arm failure, or a ramp-up
+ *         already behind the ether's clock.
+ */
 static int sim_port_tx_arm(const struct rstx_ral_port *port,
 			   const struct rstx_ral_packet_buffer *packet,
 			   rstx_ral_instant_t tx_at)
@@ -1213,20 +1451,27 @@ static int sim_port_tx_arm(const struct rstx_ral_port *port,
 	 */
 	pta = at - node->conf[RSTX_RAL_ATTR_PHY_TX_RMARKER_OFFSET];
 	/*
-	 * The RAL only arms validated future targets, and what it
-	 * validated is this CORRECTED instant: the intake bound carries
-	 * the same offset the arm subtracts, so `at` lay at least the
-	 * nominal lead plus the offset ahead when the intake looked and the
-	 * guarantee holds for every stored value. The one thing that can
-	 * have moved the clock since is a seal this command ran ahead of
-	 * the arm (rstx_sim_node_set_seal_ticks), and a target that has
-	 * left the lead that way is refused as a radio's own late check
-	 * refuses one - a late transmission is dropped, never clamped.
-	 * Behind the lead any other way, the RAL asked for a ramp-up that
-	 * is already behind it, which no ideal radio can start.
+	 * The RAL only arms validated future targets, and what it validated
+	 * is this CORRECTED instant: the intake bound carries the same
+	 * offset the arm subtracts, so `at` lay at least the nominal lead
+	 * plus the offset ahead when the intake looked and the guarantee
+	 * holds for every stored value. The one thing that can have moved
+	 * the clock since is a seal this command ran ahead of the arm
+	 * (rstx_sim_node_set_seal_ticks), and a target that has left the
+	 * lead that way is refused as a radio's own late check refuses
+	 * one - a late transmission is dropped, never clamped. So is a
+	 * target on a node whose counter runs fast enough to gain a tick or
+	 * more over the lead: the RAL judged the lead on that counter, and
+	 * the lead it admitted is shorter on the ether's clock by that
+	 * gain. Behind the lead by more than the seal's ticks and that gain
+	 * together, the RAL asked for a ramp-up that is already behind it,
+	 * which no ideal radio can start.
 	 */
 	if (pta < ether->now + ether->cfg.min_schedule_lead) {
-		RSTX_SIM_ASSERT(pta + node->seal_spent >=
+		RSTX_SIM_ASSERT(pta + node->seal_spent +
+				sim_skew_gain(node,
+					      (uint64_t)ether->cfg.min_schedule_lead +
+					      node->conf[RSTX_RAL_ATTR_PHY_TX_RMARKER_OFFSET]) >=
 				ether->now + ether->cfg.min_schedule_lead);
 		return -1;
 	}
@@ -1252,6 +1497,16 @@ static int sim_port_tx_arm(const struct rstx_ral_port *port,
 	return 0;
 }
 
+/**
+ * @brief The port's rx_arm op: schedule a reception's listening start and
+ *        detection deadline.
+ *
+ * @param port The RAL port descriptor, whose context is the node.
+ * @param packet The PacketBuffer received into.
+ * @param params The reception's window and scan setting.
+ * @return 0 when armed, -1 when refused: an injected arm failure, or a
+ *         listening start already behind the ether's clock.
+ */
 static int sim_port_rx_arm(const struct rstx_ral_port *port,
 			   struct rstx_ral_packet_buffer *packet,
 			   const struct rstx_ral_rx_params *params)
@@ -1259,8 +1514,8 @@ static int sim_port_rx_arm(const struct rstx_ral_port *port,
 	struct rstx_sim_node *node = sim_node(port);
 	struct rstx_sim_ether *ether = node->ether;
 	uint64_t umin = sim_unmask_from_now(node, params->rx_min_at);
-	/* The window's end is the first instant at or after rx_min_at
-	 * whose counter reading is rx_max_at: the span is the two readings'
+	/* The window's end is the first instant at or after rx_min_at whose
+	 * counter reading is rx_max_at: the span is the two readings'
 	 * difference modulo the counter's width, so every span is a window,
 	 * the zero span included. */
 	uint64_t umax = sim_ticks_add(umin,
@@ -1277,6 +1532,21 @@ static int sim_port_rx_arm(const struct rstx_ral_port *port,
 	 * verifies the field its own PHY specifies, so it receives a
 	 * PPDU only for a binding declaring that PHY. */
 	RSTX_SIM_ASSERT(port->phy_standard == sim_phy.standard);
+	/* A target its scheduling lead no longer covers on the ether's
+	 * clock is refused as the transmit arm refuses one: the RAL
+	 * judged the lead on this node's own counter, and where that
+	 * counter runs fast enough to gain a tick or more over the lead,
+	 * the lead it admitted is shorter on the ether by that gain. A
+	 * late reception is rejected at intake, never started late.
+	 * Short of the lead by more than that gain, the RAL asked for a
+	 * listening start already behind it, which no ideal radio can
+	 * begin. */
+	if (umin < ether->now + ether->cfg.min_schedule_lead) {
+		RSTX_SIM_ASSERT(umin + sim_skew_gain(node,
+						     ether->cfg.min_schedule_lead) >=
+				ether->now + ether->cfg.min_schedule_lead);
+		return -1;
+	}
 
 	node->op = RSTX_SIM_OP_RX;
 	node->op_started = false;
@@ -1292,13 +1562,9 @@ static int sim_port_rx_arm(const struct rstx_ral_port *port,
 	node->rx_corrupt = false;
 	node->rx_bound = rstx_ral_port_rx_bound(node->ral, packet);
 
-	if (params->scan) {
-		listen = ether->now;
-	} else if (umin >= ether->now + ether->cfg.min_schedule_lead) {
-		listen = umin - ether->cfg.min_schedule_lead;
-	} else {
-		listen = ether->now;
-	}
+	/* A lead ahead of rx_min_at, with scan set or not: what scan
+	 * removes is the detection deadline below. */
+	listen = umin - ether->cfg.min_schedule_lead;
 	node->last_listen_start = listen;
 
 	sim_event_add(node, SIM_EV_RX_LISTEN_START, listen, 0);
@@ -1306,8 +1572,8 @@ static int sim_port_rx_arm(const struct rstx_ral_port *port,
 		/* The spec's detection interval - the PHY-characteristic
 		 * part increased by the window span - measured from
 		 * rx_min_at, i.e. umin + (P + (umax - umin)). The window
-		 * span is already in umax, so it must not be added a
-		 * second time. */
+		 * span is already in umax, so it must not be added a second
+		 * time. */
 		sim_event_add(node, SIM_EV_RX_DETECTION_DEADLINE,
 			      sim_ticks_add(umax, ether->cfg.detect_interval),
 			      0);
@@ -1315,9 +1581,20 @@ static int sim_port_rx_arm(const struct rstx_ral_port *port,
 	return 0;
 }
 
-/* A completion injected into the cancellation barrier, in the order
+/**
+ * @brief Report an operation's outcome from inside an abort.
+ *
+ * A completion injected into the cancellation barrier, in the order
  * the port-to-RAL callbacks take it. Shared by the abort-race injection
- * and its delayed twin; it is not the ordinary END decision. */
+ * and its delayed twin; it is not the ordinary END decision.
+ *
+ * @param node The node.
+ * @param op The operation reported.
+ * @param in_frame Whether a reception had locked a frame.
+ * @param spoiled Whether that frame was truncated or corrupted.
+ * @param t_rx The PTA the reception reports.
+ * @param len The frame's aired length.
+ */
 static void sim_report_outcome(struct rstx_sim_node *node, enum rstx_sim_op op,
 			       bool in_frame, bool spoiled, uint64_t t_rx,
 			       uint16_t len)
@@ -1327,11 +1604,11 @@ static void sim_report_outcome(struct rstx_sim_node *node, enum rstx_sim_op op,
 	if (op == RSTX_SIM_OP_TX) {
 		rstx_ral_port_on_tx_done(ral, RSTX_RAL_SUCCESS);
 	} else if (in_frame) {
-		/* The injected completion preserves the storage bound:
-		 * a frame the buffer could not hold is reported as the
-		 * truncated frame it is, with its on-air length.
-		 * A held outcome that dropped the verdict would deliver
-		 * octets the radio never wrote as a complete frame. */
+		/* The injected completion preserves the storage bound: a
+		 * frame the buffer could not hold is reported as the
+		 * truncated frame it is, with its on-air length. A held
+		 * outcome that dropped the verdict would deliver octets the
+		 * radio never wrote as a complete frame. */
 		rstx_ral_port_on_rx_done(ral,
 					 spoiled ?
 					 RSTX_RAL_ERROR_FRAME_CORRUPTED :
@@ -1343,18 +1620,22 @@ static void sim_report_outcome(struct rstx_sim_node *node, enum rstx_sim_op op,
 	}
 }
 
-/*
+/**
+ * @brief The port's op_abort op.
+ *
  * Fault injection, three shapes of the same race: the radio moved
  * between the upper layer's decision to cancel and the abort reaching
  * it. Only a real radio can lose that race.
  *
- * Ramp-up and completion reported from INSIDE op_abort() are what the
- * cancel barrier exists for (ral-executor.md cancel note):
- * both are dropped and only the CANCELLED terminal event closes the
- * lifecycle. Latching the outcome for a later replay is the shape the
- * port contract forbids instead of the RAL defending against it
- * (ral_port.h op_abort), because by then the callback would be
- * attributed to whatever lifecycle is open.
+ * Ramp-up, a PSDU trigger, a deadline stop and completion reported from
+ * INSIDE op_abort() are what the cancel barrier exists for
+ * (ral-execution-service.md cancel note): each is dropped and only the
+ * CANCELLED terminal event closes the lifecycle. Latching the outcome
+ * for a later replay is the shape the port contract forbids instead of
+ * the RAL defending against it (ral_port.h op_abort), because by then
+ * the callback would be attributed to whatever lifecycle is open.
+ *
+ * @param port The RAL port descriptor, whose context is the node.
  */
 static void sim_port_op_abort(const struct rstx_ral_port *port)
 {
@@ -1365,6 +1646,34 @@ static void sim_port_op_abort(const struct rstx_ral_port *port)
 	bool in_frame = node->rx_in_frame;
 	bool spoiled = node->rx_truncated || node->rx_corrupt;
 	bool started = node->op_started;
+	bool trigger_due = false;
+	uint16_t trigger_index = 0u;
+	uint16_t late_from = 0u;
+	uint16_t late_to = 0u;
+	uint16_t late_commit = 0u;
+
+	/* What a report the injection makes reads of the operation, taken
+	 * before the abort clears it: the reception's next PSDU trigger
+	 * still to come, and the transmission's first octet not committed
+	 * with every octet after it due. */
+	for (unsigned int i = 0; i < RSTX_SIM_MAX_EVENTS; i++) {
+		const struct sim_event *e = &sim_events[i];
+
+		if (e->used && e->node == node &&
+		    e->kind == (uint8_t)SIM_EV_RX_TRIGGER &&
+		    (!trigger_due || e->at < sim_events[trigger_index].at)) {
+			trigger_due = true;
+			trigger_index = (uint16_t)i;
+		}
+	}
+	trigger_index = trigger_due ? sim_events[trigger_index].psdu_index :
+				      0u;
+	if (op == RSTX_SIM_OP_TX && node->ral != NULL) {
+		late_commit = rstx_ral_port_tx_commit_position(node->ral);
+		late_from = late_commit;
+		late_to = (uint16_t)(node->armed_air_len -
+				     node->port.psdu_fcs_octets);
+	}
 
 	sim_events_remove_node(node);
 	sim_op_clear(node);
@@ -1377,16 +1686,34 @@ static void sim_port_op_abort(const struct rstx_ral_port *port)
 	bool start = node->start_next_abort;
 	bool latch = node->latch_next_abort;
 	bool complete = node->complete_next_abort;
+	enum rstx_sim_abort_report report =
+		(enum rstx_sim_abort_report)node->report_next_abort;
 
 	node->start_next_abort = false;
 	node->latch_next_abort = false;
 	node->complete_next_abort = false;
+	node->report_next_abort = (uint8_t)RSTX_SIM_ABORT_REPORT_NONE;
 
 	if (op == RSTX_SIM_OP_NONE) {
 		return;
 	}
 	if (start && !started) {
+		node->abort_reports++;
 		rstx_ral_port_on_op_started(node->ral);
+	}
+	if (report == RSTX_SIM_ABORT_REPORT_TRIGGER && op == RSTX_SIM_OP_RX &&
+	    in_frame && trigger_due) {
+		node->abort_reports++;
+		rstx_ral_port_on_rx_data(node->ral, trigger_index, len);
+	} else if (report == RSTX_SIM_ABORT_REPORT_LATE &&
+		   op == RSTX_SIM_OP_TX) {
+		node->abort_reports++;
+		rstx_ral_port_on_tx_late(node->ral, late_from, late_to,
+					 late_commit);
+	} else if (report == RSTX_SIM_ABORT_REPORT_UNSTARTED &&
+		   op == RSTX_SIM_OP_TX) {
+		node->abort_reports++;
+		rstx_ral_port_on_tx_unstarted(node->ral);
 	}
 	if (latch) {
 		/* Held for rstx_sim_node_replay_latched(); a completion
@@ -1400,10 +1727,17 @@ static void sim_port_op_abort(const struct rstx_ral_port *port)
 		return;
 	}
 	if (complete) {
+		node->abort_reports++;
 		sim_report_outcome(node, op, in_frame, spoiled, t_rx, len);
 	}
 }
 
+/**
+ * @brief The port's sleep op.
+ *
+ * @param port The RAL port descriptor, whose context is the node.
+ * @return 0.
+ */
 static int sim_port_sleep(const struct rstx_ral_port *port)
 {
 	struct rstx_sim_node *node = sim_node(port);
@@ -1416,6 +1750,12 @@ static int sim_port_sleep(const struct rstx_ral_port *port)
 	return 0;
 }
 
+/**
+ * @brief The port's wakeup op.
+ *
+ * @param port The RAL port descriptor, whose context is the node.
+ * @return 0 when the radio is awake, -1 for an injected wake failure.
+ */
 static int sim_port_wakeup(const struct rstx_ral_port *port)
 {
 	struct rstx_sim_node *node = sim_node(port);
@@ -1483,11 +1823,19 @@ static int sim_port_wakeup(const struct rstx_ral_port *port)
 	return 0;
 }
 
-/*
+/**
+ * @brief The port's conf_apply op.
+ *
  * The oracle answers exactly the attributes it models, and nothing
  * else. A port that stored whatever it was handed would accept on the
  * host what the nRF52 port rejects on hardware, which is a divergence
  * no host suite could see.
+ *
+ * @param port The RAL port descriptor, whose context is the node.
+ * @param attribute The attribute written.
+ * @param value The value written.
+ * @return 0 on success, -1 for an attribute this port does not model, -2 for a
+ *         value out of range.
  */
 static int sim_port_conf_apply(const struct rstx_ral_port *port,
 			       enum rstx_ral_conf_attr attribute,
@@ -1501,8 +1849,8 @@ static int sim_port_conf_apply(const struct rstx_ral_port *port,
 		break;
 	case RSTX_RAL_ATTR_PHY_BLE_CRC_INIT:
 		/* Any 24-bit value is valid; wider is not. */
-		if (value > 0xffffffUL) {
-			return -2;
+		if (value > RSTX_SIM_BLE_CRC_INIT_MAX) {
+			return RSTX_RAL_PORT_CONF_INVALID_VALUE;
 		}
 		break;
 	case RSTX_RAL_ATTR_PHY_TX_POWER:
@@ -1511,7 +1859,7 @@ static int sim_port_conf_apply(const struct rstx_ral_port *port,
 		 * negative power is not a huge unsigned one. */
 		if ((int32_t)value >
 		    (int32_t)node->conf[RSTX_RAL_ATTR_PHY_MAX_TX_POWER]) {
-			return -2;
+			return RSTX_RAL_PORT_CONF_INVALID_VALUE;
 		}
 		break;
 	case RSTX_RAL_ATTR_PHY_CURRENT_CHANNEL_INFO:
@@ -1523,13 +1871,13 @@ static int sim_port_conf_apply(const struct rstx_ral_port *port,
 		 * arm and decides who hears the frame, so this port
 		 * APPLIES the attribute as much as a radio does. */
 		if (node->channel_limit != 0u && value > node->channel_limit) {
-			return -2;
+			return RSTX_RAL_PORT_CONF_INVALID_VALUE;
 		}
 		break;
 	case RSTX_RAL_ATTR_PHY_RX_RMARKER_OFFSET:
 	case RSTX_RAL_ATTR_PHY_TX_RMARKER_OFFSET:
-		/* Every unsigned tick count is a legal calibration,
-		 * so there is nothing to refuse here. Both are applied
+		/* Every unsigned tick count is a legal calibration, so
+		 * there is nothing to refuse here. Both are applied
 		 * where the port schedules, timestamps or judges an
 		 * edge and not at the write, so what a value does is in
 		 * sim_port_tx_arm, sim_rx_report_instant and the
@@ -1544,6 +1892,14 @@ static int sim_port_conf_apply(const struct rstx_ral_port *port,
 	return 0;
 }
 
+/**
+ * @brief The port's conf_read op.
+ *
+ * @param port The RAL port descriptor, whose context is the node.
+ * @param attribute The attribute read.
+ * @param value Set to the attribute's value on success.
+ * @return 0 on success, -1 for an attribute this port does not model.
+ */
 static int sim_port_conf_read(const struct rstx_ral_port *port,
 			      enum rstx_ral_conf_attr attribute,
 			      rstx_ral_conf_value_t *value)
@@ -1587,6 +1943,13 @@ static int sim_port_conf_read(const struct rstx_ral_port *port,
  */
 #ifdef CONFIG_READYSTX_SECURITY
 
+/**
+ * @brief The cipher backend's set_key op.
+ *
+ * @param port The RAL port descriptor, whose context is the node.
+ * @param key The network key's octets.
+ * @return 0 when installed, -1 for an injected failure or a key already held.
+ */
 static int sim_crypto_set_key(const struct rstx_ral_port *port,
 			      const uint8_t *key)
 {
@@ -1609,6 +1972,13 @@ static int sim_crypto_set_key(const struct rstx_ral_port *port,
 	return 0;
 }
 
+/**
+ * @brief The cipher backend's self_test op.
+ *
+ * @param port The RAL port descriptor, whose context is the node.
+ * @return 0 when the cipher passed, nonzero for an injected failure or a failed
+ *         test.
+ */
 static int sim_crypto_self_test(const struct rstx_ral_port *port)
 {
 	struct rstx_sim_node *node = port->ctx;
@@ -1616,11 +1986,16 @@ static int sim_crypto_self_test(const struct rstx_ral_port *port)
 	if (node->crypto_faults & RSTX_SIM_CRYPTO_FAIL_SELF_TEST) {
 		return -1;
 	}
-	/* The self-test the RAL runs under every key it installs,
-	 * on whatever compiler and part this suite was built for. */
+	/* The self-test the RAL runs under every key it installs, on
+	 * whatever compiler and part the image was built for. */
 	return rstx_sw_ccm_selftest(&node->ccm);
 }
 
+/**
+ * @brief The cipher backend's clear_key op.
+ *
+ * @param port The RAL port descriptor, whose context is the node.
+ */
 static void sim_crypto_clear_key(const struct rstx_ral_port *port)
 {
 	struct rstx_sim_node *node = port->ctx;
@@ -1628,12 +2003,43 @@ static void sim_crypto_clear_key(const struct rstx_ral_port *port)
 	rstx_sw_ccm_clear_key(&node->ccm);
 }
 
+/**
+ * @brief Whether an injected refusal refuses this issue of a command.
+ *
+ * Fault injection: whether this issue of `command` is one a test asked
+ * the node's RAL to refuse (rstx_sim_node_refuse_commands), spending one
+ * of the count where it is. The one command it refuses is the IV seed
+ * draw, which a RAL without a cipher never issues to the platform.
+ *
+ * @param node The node.
+ * @param command The command issued.
+ * @return True where the command is refused.
+ */
+static bool sim_command_refused(struct rstx_sim_node *node,
+				enum rstx_sim_refusal command)
+{
+	if (node->refuse_left[command] == 0u) {
+		return false;
+	}
+	node->refuse_left[command]--;
+	return true;
+}
+
+/**
+ * @brief The cipher backend's random op.
+ *
+ * @param port The RAL port descriptor, whose context is the node.
+ * @param out Set to the drawn octets on success.
+ * @param len The number of octets drawn.
+ * @return 0 on success, -1 for an injected failure, with @p out untouched.
+ */
 static int sim_crypto_random(const struct rstx_ral_port *port, uint8_t *out,
 			     uint8_t len)
 {
 	struct rstx_sim_node *node = port->ctx;
 
-	if (node->crypto_faults & RSTX_SIM_CRYPTO_FAIL_RANDOM) {
+	if ((node->crypto_faults & RSTX_SIM_CRYPTO_FAIL_RANDOM) ||
+	    sim_command_refused(node, RSTX_SIM_REFUSE_CRYPTO_IV_SEED)) {
 		/* Fail-closed: the destination is left as it was, so a
 		 * caller cannot mistake a refusal for a drawn seed. */
 		return -1;
@@ -1645,14 +2051,16 @@ static int sim_crypto_random(const struct rstx_ral_port *port, uint8_t *out,
 	 * collide by construction.
 	 */
 	for (uint8_t i = 0; i < len; i++) {
-		node->random_counter = node->random_counter * 1664525u +
-				       1013904223u;
-		out[i] = (uint8_t)(node->random_counter >> 24);
+		node->random_counter = node->random_counter * RSTX_SIM_RANDOM_MUL +
+				       RSTX_SIM_RANDOM_INC;
+		out[i] = (uint8_t)(node->random_counter >> 24); /* bare: shift 24 */
 	}
 	return 0;
 }
 
-/*
+/**
+ * @brief The cipher backend's seal op.
+ *
  * Run the cipher into this port's own storage, which is what the
  * contract asks of every backend: the caller's octets are read and never
  * written, and the frame the ether reads is `tx_frame`. Each run takes
@@ -1664,6 +2072,19 @@ static int sim_crypto_random(const struct rstx_ral_port *port, uint8_t *out,
  * the PTA leaves what it produced short of final when the ether composes
  * the frame; a cost moves the clock as it runs, as far as the next event
  * due on the ether allows (rstx_sim_node_set_seal_ticks).
+ *
+ * @param port The RAL port descriptor, whose context is the node.
+ * @param nonce The nonce.
+ * @param aad The authenticated-only octets, which end where the body begins.
+ * @param aad_len Octets at @p aad.
+ * @param body The caller's plaintext body.
+ * @param body_len Octets of the body.
+ * @param body_off Where the body sits in the frame.
+ * @param mic_len The integrity code's width in octets.
+ * @param committed The commit position.
+ * @param progress Where the last run stopped, updated to where this one stops.
+ * @return 0 on success, -1 for a failure of the cipher, -2 for an injected
+ *         engine failure or a frame the storage cannot hold.
  */
 static int sim_crypto_seal(const struct rstx_ral_port *port,
 			   const uint8_t *nonce, const uint8_t *aad,
@@ -1683,16 +2104,16 @@ static int sim_crypto_seal(const struct rstx_ral_port *port,
 
 	RSTX_SIM_ASSERT(aad_len <= body_off);
 	if (node->crypto_faults & RSTX_SIM_CRYPTO_FAIL_CIPHER) {
-		return -2;
+		return RSTX_RAL_PORT_CIPHER_FAILED;
 	}
 	if ((uint32_t)body_off + body_len + mic_len > sizeof(node->tx_frame)) {
 		/* A frame this port cannot compose: the storage holds the
 		 * widest PSDU a test may configure with the widest MIC
-		 * behind it, and a client that lengthened its PSDU past
-		 * the intake that measured it reaches past that. Reported
-		 * as an engine that could not run rather than written past
-		 * the storage. */
-		return -2;
+		 * behind it, and the seal is handed the record of the packet
+		 * the intake measured, so no frame reaches past that. The
+		 * storage's own bound all the same, reported as an engine
+		 * that could not run rather than written past the storage. */
+		return RSTX_RAL_PORT_CIPHER_FAILED;
 	}
 	/* What of the authenticated input - the `aad` octets, which end
 	 * where the body begins, then the body - the commit position
@@ -1758,11 +2179,18 @@ static int sim_crypto_seal(const struct rstx_ral_port *port,
 	return 0;
 }
 
-/*
+/**
+ * @brief The cipher backend's seal_clear op.
+ *
  * The frame's clear octets the commits made available, the half of the
- * frame the cipher does not produce, put in place and final as they come.
- * The RAL hands them over in order from the region's first, so what is
- * final grows from the frame's start.
+ * frame the cipher does not produce, put in place and final as they
+ * come. The RAL hands them over in order from the region's first, so
+ * what is final grows from the frame's start.
+ *
+ * @param port The RAL port descriptor, whose context is the node.
+ * @param clear The frame's clear region.
+ * @param from The first octet copied.
+ * @param to One past the last octet copied.
  */
 static void sim_crypto_seal_clear(const struct rstx_ral_port *port,
 				  const uint8_t *clear, uint16_t from,
@@ -1777,6 +2205,21 @@ static void sim_crypto_seal_clear(const struct rstx_ral_port *port,
 	}
 }
 
+/**
+ * @brief The cipher backend's unseal op.
+ *
+ * @param port The RAL port descriptor, whose context is the node.
+ * @param nonce The nonce.
+ * @param aad The authenticated-only octets.
+ * @param aad_len Octets at @p aad.
+ * @param body The body, decrypted in place.
+ * @param body_len Octets of the body.
+ * @param body_plain Leading octets of the body already plaintext.
+ * @param mic The received integrity code.
+ * @param mic_len The integrity code's width in octets.
+ * @return 0 when the tag verified, -1 when it did not, -2 for an injected
+ *         engine failure.
+ */
 static int sim_crypto_unseal(const struct rstx_ral_port *port,
 			     const uint8_t *nonce, const uint8_t *aad,
 			     uint16_t aad_len, uint8_t *body,
@@ -1786,7 +2229,7 @@ static int sim_crypto_unseal(const struct rstx_ral_port *port,
 	struct rstx_sim_node *node = port->ctx;
 
 	if (node->crypto_faults & RSTX_SIM_CRYPTO_FAIL_CIPHER) {
-		return -2;
+		return RSTX_RAL_PORT_CIPHER_FAILED;
 	}
 	/* Refuses once and clears itself, so the next call is answered - a
 	 * shape the standing bit above cannot produce, since it stands
@@ -1794,17 +2237,28 @@ static int sim_crypto_unseal(const struct rstx_ral_port *port,
 	 * backend's refusal always is. */
 	if (node->crypto_faults & RSTX_SIM_CRYPTO_FAIL_UNSEAL_ONCE) {
 		node->crypto_faults &= ~RSTX_SIM_CRYPTO_FAIL_UNSEAL_ONCE;
-		return -2;
+		return RSTX_RAL_PORT_CIPHER_FAILED;
 	}
 	return rstx_sw_ccm_open_from(&node->ccm, nonce, aad, aad_len, body,
 				     body_len, body_plain, mic_len, mic);
 }
 
-/*
+/**
+ * @brief The cipher backend's decipher op.
+ *
  * The counter stage over the run of a body a data event reports, in
  * place. This oracle's ether delivers the whole frame before it raises
  * a trigger, so it could decipher past the reported octet as readily
  * as up to it; the RAL asks for none past it.
+ *
+ * @param port The RAL port descriptor, whose context is the node.
+ * @param nonce The nonce.
+ * @param body The body, deciphered in place.
+ * @param from The first octet deciphered.
+ * @param to One past the last octet deciphered.
+ * @param carry The keystream block carried between calls.
+ * @return 0 on success, nonzero for a failure of the engine, -2 for an injected
+ *         one.
  */
 static int sim_crypto_decipher(const struct rstx_ral_port *port,
 			       const uint8_t *nonce, uint8_t *body,
@@ -1814,12 +2268,13 @@ static int sim_crypto_decipher(const struct rstx_ral_port *port,
 	struct rstx_sim_node *node = port->ctx;
 
 	if (node->crypto_faults & RSTX_SIM_CRYPTO_FAIL_CIPHER) {
-		return -2;
+		return RSTX_RAL_PORT_CIPHER_FAILED;
 	}
 	return rstx_sw_ccm_decipher(&node->ccm, nonce, body, from, to,
 				    carry->block, &carry->counter);
 }
 
+/** @brief The cipher backend every node binds by default. */
 static const struct rstx_ral_crypto_backend sim_crypto_default = {
 	.set_key = sim_crypto_set_key,
 	.self_test = sim_crypto_self_test,
@@ -1833,6 +2288,7 @@ static const struct rstx_ral_crypto_backend sim_crypto_default = {
 
 #endif /* CONFIG_READYSTX_SECURITY */
 
+/** @brief The RAL port operations every node's descriptor carries. */
 static const struct rstx_ral_port_ops sim_port_ops = {
 	.init = sim_port_init,
 	.time_now = sim_port_time_now,
@@ -1851,34 +2307,37 @@ static const struct rstx_ral_port_ops sim_port_ops = {
 
 void rstx_sim_config_default(struct rstx_sim_config *cfg)
 {
-	cfg->tick_freq_hz = 16000000;
+	cfg->tick_freq_hz = RSTX_SIM_DEFAULT_TICK_FREQ_HZ;
 	/* The width the nRF52 port declares too: a counter no schedule
 	 * wraps, so the default oracle is the shipped one and a
 	 * wraparound test narrows it on purpose. */
-	cfg->tick_counter_width = 64;
-	cfg->min_schedule_lead = 640;
-	/* The figure the project bench's boards carry for one device
-	 * (50 ppm), so a host run exercises the receive window's drift
-	 * term at a deployment's width rather than at zero. The
-	 * simulator's own edges are exact, so this is a number the
-	 * oracle is TOLD rather than one it has. */
-	cfg->system_time_accuracy_ppb = 50000u;
+	cfg->tick_counter_width = RSTX_SIM_DEFAULT_TICK_COUNTER_WIDTH;
+	cfg->min_schedule_lead = RSTX_SIM_DEFAULT_MIN_SCHEDULE_LEAD;
+	/* 50 ppm for one device, half the 100 ppm pair the Bluetooth LE
+	 * standard allows, so a host run exercises the receive window's
+	 * drift term at a deployment's width rather than at zero. The
+	 * simulator's own edges are exact, so this is a number the oracle
+	 * is TOLD rather than one it has. */
+	cfg->system_time_accuracy_ppb = RSTX_SIM_DEFAULT_SYSTEM_TIME_ACCURACY_PPB;
 	/* Nothing precedes a simulated PTA on air, so the honest value
-	 * is zero and a test that wants a PHY with a sync header says so. */
+	 * is zero and a test that wants a PHY with a sync header says
+	 * so. */
 	cfg->pta_air_lead = 0;
+	cfg->rx_rmarker_offset = 0;
+	cfg->tx_rmarker_offset = 0;
 	cfg->psdu_offset = 0;
 	cfg->buffer_space_margin = 0;
-	cfg->phy_max_psdu_length = 255;
+	cfg->phy_max_psdu_length = RSTX_SIM_DEFAULT_PHY_MAX_PSDU_LENGTH;
 	cfg->psdu_fcs_octets = 0;
-	cfg->ticks_per_octet = 128;
+	cfg->ticks_per_octet = RSTX_SIM_DEFAULT_TICKS_PER_OCTET;
 	cfg->crc_octets = sim_phy.crc_len;
-	cfg->detect_interval = 1600;
+	cfg->detect_interval = RSTX_SIM_DEFAULT_DETECT_INTERVAL;
 	/* Zero in both directions is this model's truth rather than an
 	 * omission: the ether places and timestamps exact PTAs, so the
 	 * declared bounds are genuinely zero. */
 	cfg->tx_placement_accuracy = 0;
 	cfg->trx_measurement_accuracy = 0;
-	cfg->radio_ticks_per_system_tick = 488;
+	cfg->radio_ticks_per_system_tick = RSTX_SIM_DEFAULT_RADIO_TICKS_PER_SYSTEM_TICK;
 	cfg->wake_latency = 0;
 	cfg->sleep_clock = RSTX_SIM_SLEEP_CLOCK_RUNS;
 }
@@ -1897,8 +2356,8 @@ void rstx_sim_ether_init(struct rstx_sim_ether *ether,
 	 * configuration the oracle accepts is never one rstx_ral_init
 	 * would refuse; the floor is the oracle's own, where its
 	 * wraparound tests live. */
-	RSTX_SIM_ASSERT(ether->cfg.tick_counter_width >= 8 &&
-			ether->cfg.tick_counter_width <= 64);
+	RSTX_SIM_ASSERT(ether->cfg.tick_counter_width >= RSTX_SIM_COUNTER_WIDTH_MIN &&
+			ether->cfg.tick_counter_width <= RSTX_SIM_COUNTER_WIDTH_MAX);
 	RSTX_SIM_ASSERT(ether->cfg.ticks_per_octet > 0);
 	/* The extent a frame's duration charges for the check field is
 	 * the width of the field this model carries, so no
@@ -1971,12 +2430,25 @@ const struct rstx_ral_port *rstx_sim_node_init(struct rstx_sim_node *node,
 	node->port.air_trailer_octets =
 		(uint8_t)(cfg->psdu_fcs_octets != 0u ? 0u : cfg->crc_octets);
 
+	/* +8 dBm, the nRF52840's highest level, and a start at 0 dBm, as
+	 * the nRF52 port starts on both parts. */
 	node->conf[RSTX_RAL_ATTR_PHY_TX_POWER] = 0;
-	node->conf[RSTX_RAL_ATTR_PHY_MAX_TX_POWER] = 8;
+	node->conf[RSTX_RAL_ATTR_PHY_MAX_TX_POWER] = RSTX_SIM_MAX_TX_POWER_DBM;
+	/* The calibration the binding gives the node, carried from the
+	 * RAL instance's initialisation. */
+	node->conf[RSTX_RAL_ATTR_PHY_RX_RMARKER_OFFSET] = cfg->rx_rmarker_offset;
+	node->conf[RSTX_RAL_ATTR_PHY_TX_RMARKER_OFFSET] = cfg->tx_rmarker_offset;
+	/* The Bluetooth pair reads its stated values until written, on a
+	 * descriptor a test declares Bluetooth on, which is the only one
+	 * the service serves the pair through. */
+	node->conf[RSTX_RAL_ATTR_PHY_BLE_ACCESS_ADDRESS] =
+		RSTX_RAL_BLE_ACCESS_ADDRESS_INITIAL;
+	node->conf[RSTX_RAL_ATTR_PHY_BLE_CRC_INIT] =
+		RSTX_RAL_BLE_CRC_INIT_INITIAL;
 
 	for (uint8_t i = 0; i < ether->node_count; i++) {
 		if (ether->nodes[i] == node) {
-			node->random_counter = 0x5eed0000u + i;
+			node->random_counter = RSTX_SIM_RANDOM_SEED + i;
 			return &node->port; /* re-init, already attached */
 		}
 	}
@@ -1984,7 +2456,7 @@ const struct rstx_ral_port *rstx_sim_node_init(struct rstx_sim_node *node,
 	/* Seeding the simulated random source by ether index separates
 	 * two nodes' draws by construction, so the IV seeds of one run
 	 * cannot collide, and keeps every run identical. */
-	node->random_counter = 0x5eed0000u + ether->node_count;
+	node->random_counter = RSTX_SIM_RANDOM_SEED + ether->node_count;
 	ether->nodes[ether->node_count++] = node;
 	return &node->port;
 }
@@ -1993,6 +2465,12 @@ const struct rstx_ral_port *rstx_sim_node_init(struct rstx_sim_node *node,
 /* Core system-time port                                               */
 /* ------------------------------------------------------------------ */
 
+/**
+ * @brief The Core port's system time.
+ *
+ * @param port The Core port, whose context is the ether.
+ * @return The ether's clock in system ticks.
+ */
 static rstx_system_instant_t sim_system_time_now(const struct rstx_core_port *port)
 {
 	const struct rstx_sim_ether *ether = port->ctx;
@@ -2000,9 +2478,19 @@ static rstx_system_instant_t sim_system_time_now(const struct rstx_core_port *po
 	return ether->now / ether->cfg.radio_ticks_per_system_tick;
 }
 
-/* The Core port's wake alarm: an entry of the ether's table, placed
+/**
+ * @brief Arm the Core port's wake alarm.
+ *
+ * The Core port's wake alarm: an entry of the ether's table, placed
  * at the radio tick the system instant begins at. An instant
- * already passed fires at the next advance. */
+ * already passed fires at the next advance.
+ *
+ * @param port The Core port, whose context is the ether.
+ * @param at The system instant the alarm fires at.
+ * @param fn The function the alarm calls.
+ * @param arg The argument @p fn is called with.
+ * @return 0.
+ */
 static int sim_core_alarm_set(const struct rstx_core_port *port,
 			      rstx_system_instant_t at, void (*fn)(void *arg),
 			      void *arg)
@@ -2033,6 +2521,11 @@ static int sim_core_alarm_set(const struct rstx_core_port *port,
 	return 0;
 }
 
+/**
+ * @brief Disarm the Core port's wake alarm.
+ *
+ * @param port The Core port, whose context is the ether.
+ */
 static void sim_core_alarm_cancel(const struct rstx_core_port *port)
 {
 	struct rstx_sim_ether *ether = port->ctx;
@@ -2050,10 +2543,11 @@ void rstx_sim_core_port_init(struct rstx_core_port *port,
 	RSTX_SIM_ASSERT(ether->cfg.radio_ticks_per_system_tick > 0);
 
 	/* Truncating division: the default 488 does not divide 16 MHz
-	 * exactly (16000000 / 488 = 32786.88...); the served frequency
-	 * is the floor, consistent with the ~32.768 kHz intent. The
-	 * exact epoch-aligned ratio travels alongside so Core time
-	 * conversions are exact (both virtual clocks start at 0). */
+	 * exactly (16000000 / 488 = 32786.88...), and the served
+	 * frequency is the floor, inside the per-device bound
+	 * declared below. The exact epoch-aligned ratio travels
+	 * alongside so Core time conversions are exact (both virtual
+	 * clocks start at 0). */
 	port->system_time_freq_hz = ether->cfg.tick_freq_hz /
 				    ether->cfg.radio_ticks_per_system_tick;
 	/* The ratio is declared exact only while the radio counter stays
@@ -2071,6 +2565,19 @@ void rstx_sim_core_port_init(struct rstx_core_port *port,
 	/* The alarm is called at its instant; a delivery a test injects
 	 * with rstx_sim_set_core_alarm_delay() is the test's to declare. */
 	port->alarm_delivery_ticks = 0u;
+	/* Both readings of a pair are answered from one virtual instant,
+	 * system time is the ether's tick divided by the ratio, and a
+	 * counter that counts a sleep counts it at the ether's rate, its
+	 * own rate's drift over the sleep taken back at the wake: so the
+	 * two readings a sleep is measured by stand from such a counter
+	 * by nothing beyond their places inside their system ticks. On
+	 * the arm whose counter stops in SLEEP the figure bounds
+	 * nothing, what that counter did not count being what Core's
+	 * comparison measures. */
+	port->sleep_reading_error_ticks = 0u;
+	/* No simulated time passes in code, so a conclusion and the RAL's
+	 * sample at the next command's intake are one instant. */
+	port->issue_path_ticks = 0u;
 	port->ctx = ether;
 }
 
@@ -2200,7 +2707,7 @@ uint64_t rstx_sim_node_counter_now(const struct rstx_sim_node *node)
 
 void rstx_sim_node_set_clock_skew(struct rstx_sim_node *node, int32_t ppm)
 {
-	RSTX_SIM_ASSERT(ppm > -1000000 && ppm < 1000000);
+	RSTX_SIM_ASSERT(ppm > -RSTX_SIM_SKEW_PPM_BOUND && ppm < RSTX_SIM_SKEW_PPM_BOUND);
 	node->clock_skew_ppm = ppm;
 }
 
@@ -2213,6 +2720,15 @@ void rstx_sim_node_set_fail_arm_advance(struct rstx_sim_node *node,
 					uint32_t ticks)
 {
 	node->fail_arm_advance = ticks;
+}
+
+void rstx_sim_node_refuse_commands(struct rstx_sim_node *node,
+				   enum rstx_sim_refusal command,
+				   uint32_t count)
+{
+	RSTX_SIM_ASSERT((unsigned int)command <
+			sizeof(node->refuse_left) / sizeof(node->refuse_left[0]));
+	node->refuse_left[command] = count;
 }
 
 void rstx_sim_node_complete_next_abort(struct rstx_sim_node *node)
@@ -2228,6 +2744,12 @@ void rstx_sim_node_start_next_abort(struct rstx_sim_node *node)
 void rstx_sim_node_latch_next_abort(struct rstx_sim_node *node)
 {
 	node->latch_next_abort = true;
+}
+
+void rstx_sim_node_report_next_abort(struct rstx_sim_node *node,
+				     enum rstx_sim_abort_report report)
+{
+	node->report_next_abort = (uint8_t)report;
 }
 
 bool rstx_sim_node_replay_latched(struct rstx_sim_node *node)

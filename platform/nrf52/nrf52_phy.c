@@ -1,5 +1,12 @@
 /*
- * ReadySTX - nRF52 PHY parameters.
+ * Copyright (c) 2026 OpenSTX Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/**
+ * @file
+ * @brief ReadySTX - nRF52 PHY parameters.
  *
  * The PHYs this platform can run, each programmed exactly as its own
  * standard defines it. ReadySTX deliberately carries NO framing of its
@@ -13,8 +20,8 @@
  * are the profile's rather than the register field's. It is not a Link
  * Layer or a MAC: nothing here selects a PDU kind from framing state,
  * sequences a connection, or fills a standard's own address fields.
- * The payload is a ReadySTX PSDU (the Core header, on both PHYs) and
- * no receiver of either standard is meant to interpret it.
+ * The payload is a ReadySTX PSDU (the Core header, on both PHYs) and no
+ * receiver of either standard is meant to interpret it.
  *
  * Bluetooth LE 1M: every register value is the one Zephyr's Bluetooth
  * controller programs
@@ -28,11 +35,12 @@
  * and channel_set()): no S0, PLEN 32bitZero, CRCINC Include, CRC length
  * two with the IEEE address mode, poly 0x011021, init 0, and
  * 2405 + 5(k-11) MHz. The one is the length field. That driver programs
- * the PHR as an 8-bit LENGTH; this port programs it as the standard
- * draws it, a 7-bit Frame Length (LFLEN 7) and the Reserved bit as a
- * 1-bit S1, so a receiver ignores the Reserved bit as IEEE
- * 802.15.4-2024 4.6 requires. The PHR on air is the same octet either
- * way.
+ * the PHR as an 8-bit LENGTH; this port programs it as the standard draws
+ * it, a 7-bit Frame Length (LFLEN 7) and the Reserved bit as a 1-bit S1,
+ * and reads the length through the LFLEN mask, which keeps the Reserved
+ * bit out of it wherever the RADIO stores that bit, so a receiver ignores
+ * the bit as IEEE 802.15.4-2024 4.6 requires. The PHR on air is the same
+ * octet either way.
  *
  * Timing values: the receive CC fires the nominal ramp-up + sync-header
  * air + PHY-header air before rx_min_at, and the transmit CC fires the
@@ -44,10 +52,6 @@
  * IEEE PHY the receive chain's latency runs several times the Bluetooth
  * one's, so a PHY without its own measurement is a PHY nothing
  * concurrent should run on.
- *
- * Copyright (c) 2026 OpenSTX Foundation
- *
- * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <zephyr/toolchain.h>
@@ -56,7 +60,7 @@
 
 #include "nrf52_phy.h"
 
-/*
+/**
  * The packet shell is counted twice, and the two counts differ. ON AIR,
  * hdr_octets are the octets between the bit-counter anchor and the PSDU
  * (rstx_nrf52_phy_trigger_bcc(), hdr_air_ticks): S0LEN octets plus
@@ -71,9 +75,19 @@
  * the RADIO does not. Each descriptor states its shell through these
  * macros so the assertions below can hold it to both counts it claims.
  */
+/**
+ * @param name The PHY's name, a string literal, for the assertion messages.
+ * @param s0len The descriptor's S0 field width, in octets.
+ * @param lflen The descriptor's LENGTH field width, in bits.
+ * @param s1len The descriptor's S1 field width, in bits.
+ * @param hdr_octets The descriptor's PHY header octets on air.
+ * @param ram_hdr_octets The descriptor's PacketBuffer head reservation,
+ *                       in octets.
+ */
 #define RSTX_NRF52_PHY_SHELL_ASSERT(name, s0len, lflen, s1len, hdr_octets, \
 				    ram_hdr_octets)                       \
-	BUILD_ASSERT((hdr_octets) * 8U == (s0len) * 8U + (lflen) + (s1len), \
+	BUILD_ASSERT((hdr_octets) * RSTX_NRF52_OCTET_BITS ==                \
+		     (s0len) * RSTX_NRF52_OCTET_BITS + (lflen) + (s1len), \
 		     name " PHY header must be whole octets on air, or "  \
 			  "its PSDU trigger bit counts are wrong");        \
 	BUILD_ASSERT((ram_hdr_octets) == (s0len) + ((lflen) > 0U ? 1U : 0U) + \
@@ -81,7 +95,7 @@
 		     name " head reservation must be the octets the RADIO " \
 			  "stores the PHY header in")
 
-/*
+/**
  * Access address 0x13DD3B6B. Three things decide it, and legality is
  * only the first.
  *
@@ -119,7 +133,7 @@
  * Any address meeting the rules works; all nodes of a network must
  * simply agree on it.
  */
-#define BLE_ACCESS_ADDRESS     0x13DD3B6BUL
+#define BLE_ACCESS_ADDRESS     ((uint32_t)RSTX_RAL_BLE_ACCESS_ADDRESS_INITIAL)
 
 /*
  * The packet profile. A fixed-header binding picks one PDU kind and is
@@ -129,19 +143,24 @@
  * carrier the standard reserves to another PDU kind.
  *
  * The kind this binding airs is a Data Physical Channel PDU on a data
- * channel, the MIC in the Payload field's bound in a secured image. LLID 0b10 is
+ * channel: the PSDU is its Payload field, followed in a secured image by
+ * the MIC field, the two within the 251 octets the Length field counts,
+ * and every Header field but the LLID and the Length is zero. LLID 0b10 is
  * the start of an L2CAP message or a complete one, the LL Data PDU a
- * Bluetooth receiver expects to carry payload, and it may not have
- * Length 0 and should not have one below 4 - so a shorter frame airs
- * under LLID 0b01, whose Length 0 case is the Empty PDU.
+ * Bluetooth receiver expects to carry payload, and it may not have Length
+ * 0 and should not have one below 4 - so a shorter frame airs under LLID
+ * 0b01, whose Length 0 case is the Empty PDU.
  */
 
-/* The Bluetooth LL PDU header as PCNF0 spells it: the LLID octet (S0)
+/** The Bluetooth LL PDU header as PCNF0 spells it: the LLID octet (S0)
  * and an 8-bit LENGTH field, with no S1. */
 #define BLE_S0LEN 1U
+/** @brief Bluetooth LENGTH field width, in bits. */
 #define BLE_LFLEN 8U
+/** @brief Bluetooth S1 field width: none. */
 #define BLE_S1LEN 0U
 
+/** The Bluetooth LE 1M PHY descriptor. */
 static const struct rstx_nrf52_phy nrf52_phy_ble_1m = {
 	.mode = NRF_RADIO_MODE_BLE_1MBIT,
 	.lflen = BLE_LFLEN,
@@ -170,7 +189,7 @@ static const struct rstx_nrf52_phy nrf52_phy_ble_1m = {
 	 * implicit in the 24-bit CRCPOLY field, so only the low
 	 * coefficients are written (as Zephyr does). */
 	.crc_poly = 0x65BUL,
-	.crc_init = 0x555555UL,
+	.crc_init = RSTX_RAL_BLE_CRC_INIT_INITIAL,
 	.base0 = (BLE_ACCESS_ADDRESS << 8) & 0xFFFFFF00UL,
 	.prefix0 = (uint8_t)(BLE_ACCESS_ADDRESS >> 24),
 	/* The SFD register has no meaning outside 802.15.4 mode. */
@@ -206,15 +225,20 @@ const struct rstx_nrf52_phy *rstx_nrf52_phy_ble(void)
 
 #if defined(CONFIG_HAS_HW_NRF_RADIO_IEEE802154)
 
-/* The 802.15.4 PHR: one octet, which the standard draws as a seven-bit
+/** The 802.15.4 PHR: one octet, which the standard draws as a seven-bit
  * Frame Length and a Reserved bit (IEEE 802.15.4-2024 13.1.3.1, Figure
  * 13-4), programmed here the same way: a seven-bit LENGTH and a one-bit
- * S1, so the Reserved bit is aired as zero and never read into the
- * length; and no S0 at all. */
+ * S1 the port writes zero, so the Reserved bit is aired as zero; on
+ * reception the LFLEN mask keeps it out of the length wherever the RADIO
+ * stores it; and no S0 at all.
+ */
 #define IEEE_S0LEN 0U
+/** @brief IEEE 802.15.4 LENGTH field width, the Frame Length, in bits. */
 #define IEEE_LFLEN 7U
+/** @brief IEEE 802.15.4 S1 field width, the Reserved bit, in bits. */
 #define IEEE_S1LEN 1U
 
+/** The IEEE 802.15.4 250K PHY descriptor. */
 static const struct rstx_nrf52_phy nrf52_phy_ieee_250k = {
 	.mode = NRF_RADIO_MODE_IEEE802154_250KBIT,
 	/* The PHR is one octet on air, its Frame Length and its Reserved
@@ -232,8 +256,8 @@ static const struct rstx_nrf52_phy nrf52_phy_ieee_250k = {
 	.big_endian = false,
 	.whiteen = false,
 	.hdr_octets = RSTX_NRF52_IEEE_HDR_OCTETS,
-	/* The PHR as the RADIO stores it: the Frame Length octet and the
-	 * Reserved bit's octet. */
+	/* The PHR as the RADIO stores it: the LENGTH octet and the S1
+	 * octet. */
 	.ram_hdr_octets = RSTX_NRF52_IEEE_PSDU_OFFSET,
 	/* The PHR is the whole header: s0len is 0 and neither S0 value
 	 * ever reaches the air. */

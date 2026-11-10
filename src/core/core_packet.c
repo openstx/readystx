@@ -1,21 +1,32 @@
 /*
- * ReadySTX - Core Packet Manager Service (core-packet-manager-service.md)
+ * Copyright (c) 2026 OpenSTX Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/**
+ * @file
+ * @brief ReadySTX - Core Packet Manager Service (core-packet-manager-service.md)
  *
  * Static pool of CorePackets. A create associates a pool slot with a
  * RAL GeneralPurposePacketBuffer made over the start of the slot's
  * octet region, sized for the `max_data_len` it was given; a successful
  * delete releases the associated PacketBuffer back to the RAL pool (the
  * spec MUST), and the next create of the slot allocates a fresh one.
- *
- * Copyright (c) 2026 OpenSTX Foundation
- *
- * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <string.h>
 
 #include "core_private.h"
 
+/**
+ * @brief Create the RAL PacketBuffer of a CorePacket slot.
+ *
+ * @param core The Core instance.
+ * @param data The slot's octet region.
+ * @param size Octets of the buffer created over @p data.
+ * @return The PacketBuffer, or NULL where the RAL created none.
+ */
 static struct rstx_ral_packet_buffer *slot_buffer_create(struct rstx_core *core,
 							 uint8_t *data,
 							 uint16_t size)
@@ -33,7 +44,9 @@ static struct rstx_ral_packet_buffer *slot_buffer_create(struct rstx_core *core,
 	return evt.buffer_create_end.packet_buffer;
 }
 
-/*
+/**
+ * @brief Declare the region partition of a slot's PacketBuffer.
+ *
  * Declare the region partition of a slot's PacketBuffer.
  *
  * While `coreSecurityEnabled` is FALSE the frame is unprotected and its
@@ -56,6 +69,13 @@ static struct rstx_ral_packet_buffer *slot_buffer_create(struct rstx_core *core,
  * discovers: only the third region's END moves with it, and nothing
  * addresses that region by an offset from its end, so the declaration
  * is exact for whatever arrives.
+ *
+ * @param core The Core instance.
+ * @param pb The slot's PacketBuffer.
+ * @param psdu_length The PSDU length declared.
+ * @param hdr `H`, the octets of the Core header.
+ * @return The status the RAL's declaration ended with, FAILURE where it emitted
+ *         none.
  */
 static enum rstx_ral_status slot_regions_try(struct rstx_core *core,
 					     struct rstx_ral_packet_buffer *pb,
@@ -186,11 +206,20 @@ _Static_assert(RSTX_CORE_HDR_AUX_SEC_LEN + RSTX_CORE_HDR_SHORT_ADDR_LEN +
 	       RSTX_RAL_CRYPTO_NONCE_LEN,
 	       "the nonce layout does not fill the nonce");
 
-/* Little-endian store of `len` octets of `value`. */
+/**
+ * @brief Store a value little-endian.
+ *
+ * Little-endian store of `len` octets of `value`.
+ *
+ * @param at Where the octets go.
+ * @param value The value stored.
+ * @param len Octets of @p value stored.
+ * @return The octet after the last one stored.
+ */
 static uint8_t *nonce_put_le(uint8_t *at, uint32_t value, size_t len)
 {
 	for (size_t i = 0; i < len; i++) {
-		at[i] = (uint8_t)(value >> (8u * i));
+		at[i] = (uint8_t)(value >> (8u * i)); /* bare: shift 8u */
 	}
 	return at + len;
 }
@@ -201,8 +230,8 @@ void rstx_core_nonce_build(const uint8_t seed[RSTX_CORE_HDR_AUX_SEC_LEN],
 {
 	/*
 	 * The IV seed as its four octets in order, then the short source
-	 * address, the TFC and the TUC, each least significant octet first
-	 * - the table of the snapshot's Nonce section. The three counters
+	 * address, the TFC and the TUC, each least significant octet first -
+	 * the table of the snapshot's Nonce section. The three counters
 	 * enter whole, so every value the header's time fields can carry is
 	 * one the nonce separates; one function serves both directions, so a
 	 * transmission and a reception cannot disagree about which octets
@@ -233,6 +262,17 @@ bool rstx_core_packet_in_use(struct rstx_core *core,
 	return false;
 }
 
+bool rstx_core_packet_of(const struct rstx_core *core,
+			 const struct rstx_core_packet *packet)
+{
+	for (uint8_t i = 0; i < RSTX_CORE_PACKET_POOL; i++) {
+		if (packet == &core->packets[i]) {
+			return true;
+		}
+	}
+	return false;
+}
+
 int rstx_core_packet_create(struct rstx_core *core, uint16_t max_data_len)
 {
 	struct rstx_core_event evt = { .id = RSTX_CORE_EVT_PACKET_CREATE_END };
@@ -256,8 +296,8 @@ int rstx_core_packet_create(struct rstx_core *core, uint16_t max_data_len)
 	if (max_data_len == 0U || fixed >= core->phy_max_psdu ||
 	    max_data_len > core->phy_max_psdu - fixed) {
 		/* Outside the Valid Range: greater than 0 and at most
-		 * `PHY_MAX_PSDU_LENGTH - L - M - F`, judged before anything
-		 * is allocated, the order the Description states. */
+		 * `PHY_MAX_PSDU_LENGTH - L - M - F`, judged before
+		 * anything is allocated. */
 		status = RSTX_CORE_ERROR_INVALID_VALUE;
 	} else {
 		for (i = 0; i < RSTX_CORE_PACKET_POOL; i++) {
@@ -306,15 +346,8 @@ int rstx_core_packet_delete(struct rstx_core *core,
 {
 	struct rstx_core_event evt = { .id = RSTX_CORE_EVT_PACKET_DELETE_END };
 	enum rstx_core_status status;
-	bool pool_member = false;
 
-	for (uint8_t i = 0; i < RSTX_CORE_PACKET_POOL; i++) {
-		if (core_packet == &core->packets[i]) {
-			pool_member = true;
-			break;
-		}
-	}
-	if (core_packet == NULL || !pool_member ||
+	if (!rstx_core_packet_of(core, core_packet) ||
 	    (core_packet->flags & RSTX_CORE_PACKET_F_LIVE) == 0) {
 		status = RSTX_CORE_ERROR_PACKET_NOT_FOUND;
 	} else if (rstx_core_packet_in_use(core, core_packet)) {
@@ -331,7 +364,6 @@ int rstx_core_packet_delete(struct rstx_core *core,
 		 */
 		(void)rstx_ral_buffer_delete(core->ral, core_packet->pb);
 		core_packet->flags &= (uint8_t)~RSTX_CORE_PACKET_F_LIVE;
-		core_packet->data_len = 0;
 		core_packet->pb = NULL;
 		core_packet->data = NULL;
 		status = RSTX_CORE_SUCCESS;

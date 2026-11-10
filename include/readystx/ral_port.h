@@ -18,7 +18,7 @@
  * primitive surface: the specification describes RAL behavior, not
  * how a RAL binds to hardware. The contract carries the
  * hardware-dependent slice of the spec's normative requirements
- * (window and timeout semantics of ral-executor.md, the tick counter
+ * (window and timeout semantics of ral-execution-service.md, the tick counter
  * of ral-overview.md "Radio Time").
  *
  * Context contract: the RAL emits upper-layer events synchronously from
@@ -40,6 +40,42 @@ extern "C" {
 struct rstx_ral_port;
 
 /**
+ * @brief What a port's conf_apply returns for a value its attribute does
+ *        not take, which the service reports as ERROR_INVALID_VALUE.
+ *
+ * Implementation-level, not an OpenSTX primitive: a result of the
+ * hardware binding beneath the RAL primitives.
+ */
+#define RSTX_RAL_PORT_CONF_INVALID_VALUE (-2)
+
+/**
+ * @brief What a port's seal, unseal or decipher returns where its engine
+ *        could not run: nonzero, and for unseal neither the 0 of a tag
+ *        that verified nor the -1 of one that did not.
+ *
+ * Implementation-level, not an OpenSTX primitive: a result of the
+ * hardware binding beneath the RAL primitives.
+ */
+#define RSTX_RAL_PORT_CIPHER_FAILED (-2)
+
+/**
+ * @brief Octets of one block of the cipher a backend runs, which the
+ *        keystream and integrity-code state a port carries are.
+ *
+ * Implementation-level, not an OpenSTX primitive: the width of state
+ * the hardware binding keeps beneath the RAL primitives.
+ */
+#define RSTX_RAL_PORT_CIPHER_BLOCK_LEN 16
+
+/**
+ * @brief PSDU positions per octet of a trigger map, one bit each.
+ *
+ * Implementation-level, not an OpenSTX primitive: the layout of the
+ * record the RAL keeps of a reception's trigger indexes for its port.
+ */
+#define RSTX_RAL_TRIGGER_MAP_BITS 8U
+
+/**
  * @brief Operations a radio platform implements for the RAL.
  *
  * Implementation-level, not an OpenSTX primitive: this is the
@@ -58,18 +94,30 @@ struct rstx_ral_port_ops {
 	 * Arm a TX whose PTA must appear on air at tx_at (absolute radio
 	 * time). Only called with a validated future tx_at. The port calls
 	 * rstx_ral_port_on_op_started() at ramp-up and
-	 * rstx_ral_port_on_tx_done() at completion.
+	 * rstx_ral_port_on_tx_done() at completion -
+	 * rstx_ral_port_on_tx_late() for a transmission it stopped at an
+	 * octet's deadline, rstx_ral_port_on_tx_unstarted() for one it
+	 * found it could not start at tx_at - and never from inside this
+	 * call or rx_arm: an arm only arms, so the RAL's ACCEPTED precedes
+	 * every report of the operation it accepts, and a layer above that
+	 * commits its next action from an end event relies on no outcome
+	 * arriving before the arm has returned.
 	 *
-	 * `packet->psdu_length` is the final PSDU length here: the client
-	 * set it before issuing the command and nothing changes it while
-	 * the command is PENDING or RUNNING. It does not count the MIC, and
-	 * it does count the frame check sequence a PHY carries inside its
-	 * PSDU (`psdu_fcs_octets`), whose octets the port computes rather
-	 * than reads. A transmission the RAL secures - one whose partition
-	 * is protected (rstx_ral_port_secured) - airs the MIC after the
-	 * third region, which is after the PSDU or ahead of such a frame
-	 * check sequence, so the port programs the PHY length as
-	 * `psdu_length` plus the RAL's `micSize` for it and as
+	 * `packet` is the RAL's own record of the client's PacketBuffer,
+	 * taken when the transmission was accepted, its references pointing
+	 * into the client's `buffer_data`, and it stays valid and unchanged
+	 * until the operation's terminal outcome: a declaration accepted
+	 * for the client's instance meanwhile, or a `psdu_length` written
+	 * into it, does not reach it. So `packet->psdu_length` is the final
+	 * PSDU length here and at every later instant a port reads it: the
+	 * client set it before issuing the command. It does not count the
+	 * MIC, and it does count the frame check sequence a PHY carries
+	 * inside its PSDU (`psdu_fcs_octets`), whose octets the port
+	 * computes rather than reads. A transmission the RAL secures - one
+	 * whose partition is protected (rstx_ral_port_secured) - airs the
+	 * MIC after the third region, which is after the PSDU or ahead of
+	 * such a frame check sequence, so the port programs the PHY length
+	 * as `psdu_length` plus the RAL's `micSize` for it and as
 	 * `psdu_length` for every other transmission
 	 * (rstx_ral_port_tx_air_len) - the same predicate that decides
 	 * whether the port airs the sealed frame from its own storage. The
@@ -97,29 +145,35 @@ struct rstx_ral_port_ops {
 	 * The port evaluates each frame-content octet's commit deadline
 	 * itself, at the latest instant its radio can still place that
 	 * octet on air, and ends a transmission holding an uncommitted
-	 * octet at its deadline through rstx_ral_port_on_tx_done() with
-	 * `ERROR_TX_DATA_LATE`; rstx_ral_port_tx_first_uncommitted() names
-	 * the octet. The frame check sequence a PHY counts inside its PSDU
-	 * is no frame-content octet and needs no commit: the port computes
-	 * it. A protected transmission airs the sealed frame from the
-	 * port's own storage, where the cipher puts each octet as the
-	 * commits make it available (`seal_clear`, `seal`), so the port
-	 * judges each of its octets the same way, at its own deadline,
-	 * against what it holds final there: an octet not committed, or
-	 * committed and not yet produced by the cipher, is not final, and
-	 * the transmission is stopped at its deadline and reported through
-	 * rstx_ral_port_on_tx_late(). NULL for a port that reads the
-	 * position where it evaluates rather than being told when it moves.
+	 * octet at its deadline through rstx_ral_port_on_tx_late(), which
+	 * the RAL concludes `ERROR_TX_DATA_LATE`;
+	 * rstx_ral_port_tx_first_uncommitted() names the octet. The frame
+	 * check sequence a PHY counts inside its PSDU is no frame-content
+	 * octet and needs no commit: the port computes it. A protected
+	 * transmission airs the sealed frame from the port's own storage,
+	 * where the cipher puts each octet as the commits make it available
+	 * (`seal_clear`, `seal`), so the port judges each of its octets the
+	 * same way, at its own deadline, against what it holds final there:
+	 * an octet not committed, or committed and not yet produced by the
+	 * cipher, is not final, and the transmission is stopped at its
+	 * deadline and reported through rstx_ral_port_on_tx_late(). NULL
+	 * for a port that reads the position where it evaluates rather than
+	 * being told when it moves.
 	 */
 	void (*tx_commit)(const struct rstx_ral_port *port,
 			  uint16_t commit_pos);
 
 	/**
 	 * Arm an RX listening from rx_min_at (minus PHY lead) with the
-	 * spec's window semantics (ral-executor.md
+	 * spec's window semantics (ral-execution-service.md
 	 * `RAL_Rx_Schedule_Command`). The port reports completion through
 	 * rstx_ral_port_on_rx_done() with the PTA timestamp on success,
 	 * and rstx_ral_port_on_rx_data() for trigger indexes it supports.
+	 * A reception the port finds it cannot start listening for ahead
+	 * of rx_min_at, once armed, is reported through
+	 * rstx_ral_port_on_rx_done() with ERROR_DETECTION_TIMEOUT: the
+	 * radio never listened, and it does not listen late (the nRF52
+	 * port's deferral).
 	 *
 	 * A protected frame carries its MIC after the PSDU, and the length
 	 * the port reports counts it; the RAL takes it off. The length
@@ -176,7 +230,9 @@ struct rstx_ral_port_ops {
 	/**
 	 * Apply a PHY configuration attribute. Return 0 on success, -1 if
 	 * the attribute is unsupported by this platform, -2 if the value
-	 * is invalid. Only called while no operation is active.
+	 * is invalid. Only called while no operation is active. NULL for a
+	 * port that supports none of the PHY attributes it owns: a Set of
+	 * one then ends NOT_ALLOWED, as an unsupported attribute's does.
 	 */
 	int (*conf_apply)(const struct rstx_ral_port *port,
 			  enum rstx_ral_conf_attr attribute,
@@ -186,10 +242,13 @@ struct rstx_ral_port_ops {
 	 * conf_apply, with one narrowing: a read carries no value to
 	 * validate, so -2 says nothing a reader can mean and the service
 	 * reports every nonzero answer as NOT_ALLOWED, which is the only
-	 * refusal a Get end event's status range carries.
-	 * Only called while no operation is active. A Get end event
-	 * carries a value only for SUCCESS, and the service carries none
-	 * for any other answer.
+	 * refusal a Get end event's status range carries. Only called
+	 * while no operation is active, rstx_ral_tx_schedule_lead()
+	 * included. A Get end event carries a value only for SUCCESS,
+	 * and the service carries none for any other answer. NULL for a
+	 * port that supports none of the PHY attributes it owns: a Get
+	 * of one then ends NOT_ALLOWED, as an unsupported attribute's
+	 * does.
 	 */
 	int (*conf_read)(const struct rstx_ral_port *port,
 			 enum rstx_ral_conf_attr attribute,
@@ -213,7 +272,7 @@ struct rstx_ral_port_ops {
  */
 struct rstx_ral_keystream {
 	/** The keystream block. */
-	uint8_t block[16];
+	uint8_t block[RSTX_RAL_PORT_CIPHER_BLOCK_LEN];
 	/** The counter the block was computed for; 0 holds none, the
 	 *  body's keystream counting from 1. */
 	uint16_t counter;
@@ -238,7 +297,7 @@ struct rstx_ral_keystream {
  */
 struct rstx_ral_seal_progress {
 	/** The CBC-MAC chain over what has been absorbed. */
-	uint8_t mac[16];
+	uint8_t mac[RSTX_RAL_PORT_CIPHER_BLOCK_LEN];
 	/** Octets of the formatted authenticated input after its first
 	 *  block absorbed into `mac`. */
 	uint32_t mac_fed;
@@ -281,15 +340,33 @@ struct rstx_ral_seal_progress {
  * for it in software or is not the backend the port binds, which is
  * what keeps a frame on air identical to every peer's.
  *
- * No operation of a bound backend issues a RAL command. The RAL calls
- * the backend from inside its own commands and port reports - `seal`
- * and `seal_clear` while a transmission is PENDING or RUNNING,
- * `decipher` before a data event is emitted, and `unseal` once a
- * reception's lifecycle is released, with the RAL already IDLE and the
- * reception's nonce still in use - and is not re-entered from there:
- * what a run covers is what was committed when it started, and the
- * instant between a reception's release and its end event is no
- * command's.
+ * No operation of a bound backend issues a RAL command, the key and
+ * random-source entries included. The RAL calls the backend from
+ * inside its own commands and port reports - `seal` and `seal_clear`
+ * while a transmission is PENDING or RUNNING, `decipher` before a data
+ * event is emitted, and `unseal` once a reception's lifecycle is
+ * released, with the RAL already IDLE and the reception's nonce still
+ * in use - and is not re-entered from there: what a run covers is what
+ * was committed when it started, and the instant between a reception's
+ * release and its end event is no command's. A cancel from inside
+ * `decipher` would close a reception between its decipher and the
+ * event that decipher made plain. This is a precondition of this
+ * contract and not a rule of the specification, which has no backend
+ * to constrain.
+ *
+ * Nor does a port start an engine ahead of the octets it reads.
+ * `decipher` reads only octets a data event reports and `unseal` only
+ * a frame that has ended, so a backend computing inside those calls
+ * meets this as it stands. A port binding an engine that reads octets
+ * the radio is still writing starts it after the nonce commit and no
+ * earlier than T >= t_body + max over k of [A*(k + 1) - F - R*k], for
+ * body octet k arriving at t_body + A*(k + 1) and read at T + F + R*k,
+ * k running over the cipher region with the tag last, so only its last
+ * octet binds; F and R are declared at or below the engine's measured
+ * offset and rate, so the start errs late. An engine that reads an
+ * octet before the radio writes it fails the tag on a sound frame. The
+ * nRF52 CCM peripheral is such an engine, reading one octet at a time
+ * in arrival order with the tag last; no port of this tree binds it.
  */
 struct rstx_ral_crypto_backend {
 	/**
@@ -297,7 +374,8 @@ struct rstx_ral_crypto_backend {
 	 * backend clear_key has just set to zero, keeping a copy: the
 	 * caller's storage is not referenced afterwards. Nonzero is a
 	 * key the backend cannot install, which the RAL reports as
-	 * ERROR_KEY_INSTALL_FAILED after clearing it again.
+	 * ERROR_KEY_INSTALL_FAILED after clearing it again, whatever
+	 * the backend took of it before refusing.
 	 */
 	int (*set_key)(const struct rstx_ral_port *port,
 		       const uint8_t *key);
@@ -317,19 +395,22 @@ struct rstx_ral_crypto_backend {
 	 * Set to zero every copy of the network key this backend holds -
 	 * the key, its expanded schedule and any copy an engine keeps of
 	 * its own - which is what the RAL calls whenever it removes,
-	 * replaces or withdraws a key, before it reports the change, and
-	 * at instance bring-up. Cannot fail.
+	 * replaces or withdraws a key, before it reports the change,
+	 * after an install that failed, before it reports the failure,
+	 * and at instance bring-up. Cannot fail.
 	 */
 	void (*clear_key)(const struct rstx_ral_port *port);
 
 	/**
 	 * Draw `len` octets from the platform's cryptographic random
 	 * source, at most RSTX_RAL_CRYPTO_IV_LEN, which is the one width
-	 * the RAL draws through this op. Nonzero reports
-	 * ERROR_CSPRNG_UNAVAILABLE, and must leave `out` untouched: a
-	 * partially filled seed that looks drawn is the fixed value the
-	 * RAL may not return instead. A port that has to stage the draw
-	 * in order to keep that half may bound itself by the same width.
+	 * the RAL draws through this op. It returns no octets a random
+	 * number generator produced before it had gathered the entropy it
+	 * requires, waiting for that entropy or answering nonzero. Nonzero
+	 * reports ERROR_CSPRNG_UNAVAILABLE and must leave `out` untouched:
+	 * a partially filled seed that looks drawn is the fixed value the
+	 * RAL may not return instead. A port that has to stage the draw in
+	 * order to keep that half may bound itself by the same width.
 	 */
 	int (*random)(const struct rstx_ral_port *port, uint8_t *out,
 		      uint8_t len);
@@ -348,28 +429,28 @@ struct rstx_ral_crypto_backend {
 	 * construction, and a backend computing its own tag agrees with
 	 * it or it is a second frame format.
 	 *
-	 * `committed` is the commit position: the frame's first
-	 * `committed` octets - its clear region's, then its body's - are
-	 * committed, and no octet at or past it is. Of what it covers, the
-	 * run enciphers every body octet `progress` does not count
-	 * enciphered yet, counter mode, from the caller's octets straight
-	 * into where the port transmits from, each final for the radio as
-	 * soon as it is written; it then absorbs into the integrity code
-	 * every block of the authenticated input - the `aad` octets, then
-	 * the body - whose octets are all committed, the first block, which
-	 * needs only the nonce and the lengths, on the first run; and where
-	 * the whole frame content is committed it takes the tag and makes
-	 * it final behind the body. It reads no octet at or past
-	 * `committed`: those are the caller's to write until they are
-	 * committed, and a cipher that read one early would put on air the
-	 * value it found rather than the one committed. The RAL calls it
-	 * once the nonce is committed, at every command that moves the
-	 * commit position after that and at the nonce commit itself, so a
-	 * frame committed in parts is enciphered in parts and the tag is
-	 * left only the blocks committed last; the runs together compute
-	 * what one seal over the whole frame computes.
-	 * `rstx_sw_ccm_encipher` and the `rstx_sw_ccm_mac_` entries in
-	 * `crypto/rstx_sw_ccm.h` are those pieces.
+	 * `committed` is the commit position: the frame's first `committed`
+	 * octets - its clear region's, then its body's - are committed, and
+	 * no octet at or past it is. Of what it covers, the run enciphers
+	 * every body octet `progress` does not count enciphered yet,
+	 * counter mode, from the caller's octets straight into where the
+	 * port transmits from, each final for the radio as soon as it is
+	 * written; it then absorbs into the integrity code every block of
+	 * the authenticated input - the `aad` octets, then the body - whose
+	 * octets are all committed, the first block, which needs only the
+	 * nonce and the lengths, on the first run; and where the whole
+	 * frame content is committed it takes the tag and makes it final
+	 * behind the body. It reads no octet at or past `committed`: those
+	 * are the caller's to write until they are committed, and a cipher
+	 * that read one early would put on air the value it found rather
+	 * than the one committed. The RAL calls it once the nonce is
+	 * committed, at every command that moves the commit position after
+	 * that and at the nonce commit itself, so a frame committed in
+	 * parts is enciphered in parts and the tag is left only the blocks
+	 * committed last; the runs together compute what one seal over the
+	 * whole frame computes. `rstx_sw_ccm_encipher` and the
+	 * `rstx_sw_ccm_mac_` entries in `crypto/rstx_sw_ccm.h` are those
+	 * pieces.
 	 *
 	 * The seal WRITES NO OCTET of the caller's buffer. `body` and
 	 * `aad` are inputs: a backend reads them and puts its output
@@ -381,20 +462,20 @@ struct rstx_ral_crypto_backend {
 	 * plaintext for their whole observable lifetime and what the
 	 * RAL restores nothing to achieve.
 	 *
-	 * Nor does it ever put a PLAINTEXT octet of the body where the
-	 * port transmits from: it writes the body's ciphertext there,
-	 * counter mode first from the caller's octets, and takes the
-	 * integrity code over the caller's plaintext, so at every instant
-	 * that storage holds the clear region, ciphertext, the tag and
-	 * whatever it held before - and what it held before is nothing of
-	 * an earlier operation's, since a port invalidates it at every
-	 * operation's end. That is what a frame the radio reads while the
-	 * cipher is still running depends on: the RAL arms a transmission
-	 * before its intake runs the cipher, and a commit may run it while
-	 * the frame is on air, so a port puts on air only octets it holds
-	 * final there, stopping the transmission where the radio would
-	 * reach one it does not. A construction writes nothing outside the
-	 * body's place in the frame and the tag's.
+	 * Nor does it ever put a PLAINTEXT octet of the body where the port
+	 * transmits from: it writes the body's ciphertext there, counter
+	 * mode first from the caller's octets, and takes the integrity code
+	 * over the caller's plaintext, so at every instant that storage
+	 * holds the clear region, ciphertext, the tag and whatever it held
+	 * before - and what it held before is nothing of an earlier
+	 * operation's, since a port invalidates it at every operation's
+	 * end. That is what a frame the radio reads while the cipher is
+	 * still running depends on: the RAL arms a transmission before its
+	 * intake runs the cipher, and a commit may run it while the frame
+	 * is on air, so a port puts on air only octets it holds final
+	 * there, stopping the transmission where the radio would reach one
+	 * it does not. A construction writes nothing outside the body's
+	 * place in the frame and the tag's.
 	 *
 	 * `body_off` is where the body sits in the frame - the clear
 	 * region's width - and it is what a port needs to lay the
@@ -415,19 +496,21 @@ struct rstx_ral_crypto_backend {
 	 * covering the whole frame content returns 0.
 	 *
 	 * `body_len` may be 0: a partition protecting its authenticated
-	 * region alone has an encrypted region of no octets and is one
-	 * this RAL supports and seals, so a tag over an empty body is a
-	 * width a backend is asked for rather than an input it may assume
-	 * away. `body` is a valid address either way: what a zero length
-	 * means is that a backend reads none of the body, not that there
-	 * is no body to point at. An engine that cannot compute over that
-	 * width returns nonzero, and the transmission then ends
+	 * region alone has an encrypted region of no octets and is one this
+	 * RAL supports and seals, so a tag over an empty body is a width a
+	 * backend is asked for rather than an input it may assume away.
+	 * `body` is a valid address either way: what a zero length means is
+	 * that a backend reads none of the body, not that there is no body
+	 * to point at. An engine that cannot compute over that width
+	 * returns nonzero, and the transmission then ends
 	 * ERROR_ENCRYPTION_FAILED: the frame is refused rather than sent
-	 * with a tag nothing produced. The engine a port binds whose radio
-	 * may already be reading the frame is one with no failure left to
-	 * report once its key has passed the self-test, and its one
-	 * refusal of its own - a frame its storage cannot hold - is one no
-	 * frame the intake measured reaches.
+	 * with a tag nothing produced, and where a run a commit issues
+	 * while the frame airs fails, the transmission is aborted with the
+	 * octets already sent on air and nothing after them. A backend
+	 * whose key has passed the self-test has no failure of its cipher
+	 * left to report but its engine's own - the nRF52 ECB engine's spin
+	 * bound - and its one refusal of its own, a frame its storage
+	 * cannot hold, is one no frame the intake measured reaches.
 	 */
 	int (*seal)(const struct rstx_ral_port *port, const uint8_t *nonce,
 		    const uint8_t *aad, uint16_t aad_len,
@@ -464,10 +547,10 @@ struct rstx_ral_crypto_backend {
 	 *
 	 * The first `body_plain` octets of the body are plaintext already:
 	 * `decipher` below recovered them at the reception's data events,
-	 * so this runs the counter stage over the rest alone and then
-	 * takes the integrity code over the whole plaintext. Returns 0 when
-	 * the tag verified, -1 when it did not, and any other nonzero value
-	 * for a failure of the engine itself - which the RAL reports as
+	 * so this runs the counter stage over the rest alone and then takes
+	 * the integrity code over the whole plaintext. Returns 0 when the
+	 * tag verified, -1 when it did not, and any other nonzero value for
+	 * a failure of the engine itself - which the RAL reports as
 	 * ERROR_DECRYPTION_FAILED rather than as ERROR_NOT_AUTHENTICATED.
 	 * `body_len` may be 0 here for the same reason it may at the seal,
 	 * and the engine that cannot verify over that width reports the
@@ -509,9 +592,9 @@ struct rstx_ral_crypto_backend {
 	 * to the next (struct rstx_ral_keystream): a backend whose cipher
 	 * has a counter stage takes a block it holds from there and leaves
 	 * the last block it computed in it, so data events a few octets
-	 * apart cost one block between them rather than one each.
-	 * The RAL owns it and sets it to zero; a backend only reads and
-	 * writes it inside this call.
+	 * apart cost one block between them rather than one each. The RAL
+	 * owns it and sets it to zero; a backend only reads and writes it
+	 * inside this call.
 	 *
 	 * Mandatory with the rest: a backend without it could not make an
 	 * early range of the encrypted region plain at its event, which
@@ -525,35 +608,33 @@ struct rstx_ral_crypto_backend {
 /**
  * @brief The radio standard that defines a port's PHY.
  *
- * Implementation-level, not an OpenSTX primitive: the specification
- * has no PHY selector in its normative text, and this binding fixes
- * the PHY at the port rather than at a runtime attribute. What the
- * declaration is FOR is narrow: this RAL serves the Bluetooth pair
+ * Implementation-level, not an OpenSTX primitive: the specification has
+ * no PHY selector in its normative text, and this binding fixes the PHY
+ * at the port rather than at a runtime attribute. What the declaration
+ * is FOR is narrow: this RAL serves the Bluetooth pair
  * `phyBleAccessAddress` and `phyBleCrcInit` only where the bound PHY is
  * a Bluetooth LE one, and does not support them anywhere else, which
  * the service can only decide from the port's own declaration. That
- * gate is what the service reads the declaration for, and it is what
- * `rstx_ral_init()` refuses a port for leaving unset. It gates no
- * generic attribute. `ral-config-service.md` defines those by importing
- * the IEEE 802.15.4-2024 PHY PIB attributes of the same name, and one
- * of those definitions - `phyCurrentCode`'s - supplies a value only for
- * the PHYs that standard describes; this binding answers the same zero
- * outside its reach, and the service does not consult the declaration
- * to do it. What the declaration settles for that attribute is whether
- * the zero is that standard's own value or the answer outside its
- * reach, not whether it is served.
+ * gate is what the service reads the declaration for; a port leaving it
+ * unset is bound, and serves no such group. It gates no generic
+ * attribute. `ral-config-service.md` defines those by importing the
+ * IEEE 802.15.4-2024 PHY PIB attributes of the same name, and one of
+ * those definitions - `phyCurrentCode`'s - fixes the value at zero for
+ * every PHY but the HRP UWB and CSS PHYs, which no port here binds, so
+ * the service answers it without consulting the declaration.
  *
  * It says which standard's definitions reach the PHY, not what the PHY
  * is: framing, channel plan and every timing constant stay where they
  * already are, in this descriptor and in the platform's own PHY
  * descriptor. The named standards are the ones this tree binds, which
  * is a subset of the working group's own model, whose `PhyMode`
- * enumeration reads `IEEE_802_15_4, BLE, UWB`
- * (the model has no normative text yet). The model's third literal is
+ * enumeration reads `IEEE_802_15_4, BLE, UWB`; the binding that model
+ * draws, one PHY per instance fixed when the instance is initialized,
+ * is proposed upstream as normative text. The model's third literal is
  * missing here for a reason worth stating: the two IEEE PHYs that HAVE
  * a preamble code, HRP UWB and CSS, would each need a literal of their
- * own, since the value the service serves an IEEE-defined PHY is the
- * one IEEE fixes for the PHYs that do not.
+ * own, since the value the service serves is the one IEEE fixes for
+ * every PHY that does not.
  */
 enum rstx_ral_phy_standard {
 	/** Nothing declared: a port leaving the field unset. The service
@@ -561,8 +642,7 @@ enum rstx_ral_phy_standard {
 	 *  Bluetooth pair being the one. */
 	RSTX_RAL_PHY_STANDARD_UNSPECIFIED = 0,
 	/** No radio standard defines this PHY: an invented or idealized
-	 *  radio, such as the simulator's (platform/sim). An imported PHY
-	 *  PIB definition reaches nothing here. */
+	 *  radio, such as the simulator's (platform/sim). */
 	RSTX_RAL_PHY_STANDARD_NONE,
 	/** IEEE 802.15.4-2024 defines this PHY - the O-QPSK 250 kb/s PHY
 	 *  of the nRF52840 port, for instance - so the definitions
@@ -578,6 +658,28 @@ enum rstx_ral_phy_standard {
 	 *  it. */
 	RSTX_RAL_PHY_STANDARD_BLUETOOTH,
 };
+
+/**
+ * @brief The value `phyBleAccessAddress` reads until written.
+ *
+ * Implementation-level, not an OpenSTX primitive: the value a port
+ * declaring `RSTX_RAL_PHY_STANDARD_BLUETOOTH` holds the attribute at
+ * from its initialisation until the first write. The specification
+ * states no initial value yet; ReadySTX fixes one so that two RALs no
+ * layer above writes the pair on still exchange frames. Every port that
+ * serves the pair starts it here.
+ */
+#define RSTX_RAL_BLE_ACCESS_ADDRESS_INITIAL 0x13DD3B6BU
+
+/**
+ * @brief The value `phyBleCrcInit` reads until written.
+ *
+ * Implementation-level, not an OpenSTX primitive: the CRC
+ * initialization value a port declaring
+ * `RSTX_RAL_PHY_STANDARD_BLUETOOTH` holds until the first write; the
+ * specification states no initial value yet, and ReadySTX fixes this one.
+ */
+#define RSTX_RAL_BLE_CRC_INIT_INITIAL 0x555555U
 
 /**
  * @brief Platform port descriptor: operations plus the platform
@@ -608,9 +710,9 @@ struct rstx_ral_port {
 	 *  guaranteed to advance across `SLEEP`. */
 	uint32_t wakeup_ticks;
 	/** `RAL_TICK_FREQ_HZ` (ral-overview.md "Radio Time"): radio tick
-	 *  frequency, also served as the radioTimeFrequency
-	 *  configuration attribute (PR 82) - an identity this project
-	 *  proposes and this binding runs. */
+	 *  frequency, also served as the radioTimeFrequency configuration
+	 *  attribute (PR 82) - one quantity under two names in the
+	 *  snapshot, which this binding serves as one. */
 	uint32_t tick_freq_hz;
 	/** The port's part of `bufferSpaceMargin` (ral-config-service.md):
 	 *  octets a caller must add to the PSDU when sizing buffer_data
@@ -631,30 +733,28 @@ struct rstx_ral_port {
 	/** `PHY_MAX_PSDU_LENGTH` (ral-overview.md "PSDULength") for the
 	 *  configured PHY. It bounds the complete on-air PSDU,
 	 *  `psdu_length` plus the `micSize` of a protected frame's MIC, on
-	 *  every PHY: the schedule commands reject a transmission or
-	 *  reception past it and the partition declaration refuses a
-	 *  protected partition past it, so the longest length field a
-	 *  frame of this binding states is this value. */
+	 *  every PHY: the schedule commands reject a transmission past it
+	 *  or a reception declared past it, and the partition declaration
+	 *  refuses a protected partition past it, so the longest length
+	 *  field a frame of this binding states is this value. */
 	uint16_t phy_max_psdu_length;
 	/** Octets of frame check sequence the bound PHY's standard counts
 	 *  inside its PSDU, as the PSDU's last octets: 2 on the IEEE
 	 *  802.15.4 O-QPSK PHY, whose PSDU ends with the MAC Footer
 	 *  carrying the FCS (the PSDU entry of the RAL Services
-	 *  terminology points at that standard, and
-	 *  ral-security-specification-rationale.md draws the MFR inside the
-	 *  PSDU), and 0 where the checksum follows the PSDU instead - the
-	 *  Bluetooth LE CRC follows the PDU - or the binding carries a field
-	 *  of its own outside it.
+	 *  terminology points at that standard), and 0 where the checksum
+	 *  follows the PSDU instead - the Bluetooth LE CRC follows the PDU -
+	 *  or the binding carries a field of its own outside it.
 	 *
 	 *  The RAL computes those octets and a client never supplies their
 	 *  content. `psdu_length` counts them, and so does
 	 *  `phy_max_psdu_length`; the three regions end that many octets
-	 *  short of `psdu_length` and a transmission shorter than them is
-	 *  rejected. A protected frame airs its MIC between the third
-	 *  region and them, and a reception delivers them as the PSDU's
-	 *  last octets with the MIC behind the PSDU. Zero is what a port
-	 *  leaving the field unset gets, which is a PHY whose PSDU carries
-	 *  no check field. */
+	 *  short of `psdu_length`, and the transmit intake rejects a PSDU
+	 *  shorter than them. A protected frame airs its MIC between the
+	 *  third region and them, and a reception delivers them as the
+	 *  PSDU's last octets with the MIC behind the PSDU. Zero is what a
+	 *  port leaving the field unset gets, which is a PHY whose PSDU
+	 *  carries no check field. */
 	uint8_t psdu_fcs_octets;
 	/** The standard that defines this port's PHY: what the
 	 *  Configuration Service consults before serving an attribute
@@ -663,16 +763,19 @@ struct rstx_ral_port {
 	enum rstx_ral_phy_standard phy_standard;
 	/** PHY-characteristic scheduling lead (ramp-up + sync header) in
 	 *  ticks: commands targeting instants closer than now + lead are
-	 *  rejected per ral-executor.md ("too close in the future").
-	 *  Served to the layer above as `radioSchedulingLead`, from this
-	 *  field rather than through the port's reader, so the bound a
-	 *  client reads is the one the intake compares against. */
+	 *  rejected per ral-execution-service.md ("too close in the
+	 *  future"). Served to the layer above as
+	 *  `radioSchedulingLead`, from this field rather than through the
+	 *  port's reader, so the bound a client reads is the one the
+	 *  intake compares against, the transmit intake adding the stored
+	 *  `phyTxRmarkerOffset` to it. */
 	uint32_t min_schedule_lead;
 	/** `TX_PLACEMENT_ACCURACY` for this RAL instance: the bound this
 	 *  platform declares on the absolute error between `tx_at` and the
 	 *  instant the transmitted PPDU's PTA is on air, in ticks,
-	 *  calibration in effect, random term included; the provenance of
-	 *  each platform's value is stated at the value. A declared
+	 *  calibration in effect, random term included, and held under the
+	 *  `phyTxRmarkerOffset` and `phyRxRmarkerOffset` values each
+	 *  platform states at the value with its provenance. A declared
 	 *  promise the platform must keep, not a measured property the RAL
 	 *  checks: nothing in the RAL compares an operation against it. */
 	uint32_t tx_placement_accuracy;
@@ -696,14 +799,15 @@ struct rstx_ral_port {
 	 *  since a simulated PTA appears on air with nothing ahead of it.
 	 *  Zero is the honest value for such a port, and it is the
 	 *  default a port that leaves the field unset gets. Served to the
-	 *  layer above as `phyPtaLead`, from this field. */
+	 *  layer above as `phyPrePtaDuration`, which Core reads to answer
+	 *  rstx_core_tx_offset_floor_tu(). */
 	uint32_t pta_air_lead;
-	/** Ticks one octet occupies on air after the PTA: the rate at
-	 *  which the PSDU, the MIC behind it and any trailer go out on
-	 *  this PHY. With `air_trailer_octets` it is what the on-air
-	 *  duration of the part of a PPDU that follows the PTA is
-	 *  computed from for a PSDU of a given length, which neither
-	 *  service publishes: Core arms every reception's `frame_timeout`
+	/** Ticks one octet occupies on air after the PTA: the rate at which
+	 *  the PSDU, the MIC behind it and any trailer go out on this PHY.
+	 *  With `air_trailer_octets` it is what the on-air duration of the
+	 *  part of a PPDU that follows the PTA is computed from for a PSDU
+	 *  of a given length. Served to the layer above as
+	 *  `phyOctetDuration`: Core arms every reception's `frame_timeout`
 	 *  with it for the largest PSDU its buffer accepts, and a discovery
 	 *  window holds it past its late edge. Zero is the honest value for
 	 *  a port that states no rate; a Core bound to one passes the RAL's
@@ -712,21 +816,24 @@ struct rstx_ral_port {
 	uint32_t octet_air_ticks;
 	/** Octets this PHY airs after the PSDU and any MIC that
 	 *  `psdu_length` does not count - a checksum appended outside the
-	 *  PSDU, where a PHY counts none inside it (`psdu_fcs_octets`). */
+	 *  PSDU, where a PHY counts none inside it (`psdu_fcs_octets`).
+	 *  Served to the layer above, at `octet_air_ticks` each, as
+	 *  `phyTrailerDuration`. */
 	uint8_t air_trailer_octets;
 	/** Detection deadline of a `scan = false` RX, in ticks past
-	 *  `rx_max_at` (ral-executor.md). With no frame detected, the
-	 *  port concludes the reception with ERROR_DETECTION_TIMEOUT NO
-	 *  LATER than `rx_max_at` plus this value; the spec's detection
-	 *  interval is that same instant measured from `rx_min_at`, hence
-	 *  increased by `rx_max_at - rx_min_at`. It is a worst case, not
-	 *  a nominal: a platform whose deadline timer is quantized, or
-	 *  whose conclusion is deferred out of interrupt context, adds
-	 *  that slack to its PHY-characteristic interval here. Served
-	 *  rather than kept inside the port because a timer-free Core
-	 *  places the next slot's action after this deadline, and the
-	 *  nominal value would place it exactly one scheduling lead too
-	 *  early. Served to the layer above as `phyDetectionInterval`. */
+	 *  `rx_max_at` (ral-execution-service.md).
+	 *  With no frame detected, the port concludes the reception with
+	 *  ERROR_DETECTION_TIMEOUT NO LATER than `rx_max_at` plus this
+	 *  value; the spec's detection interval is that same instant
+	 *  measured from `rx_min_at`, hence increased by
+	 *  `rx_max_at - rx_min_at`. It is a worst case, not a nominal: a
+	 *  platform whose deadline timer is quantized, or whose
+	 *  conclusion is deferred out of interrupt context, adds that
+	 *  slack to its PHY-characteristic interval here. Served rather
+	 *  than kept inside the port because a timer-free Core places
+	 *  the next slot's action after this deadline, and the nominal
+	 *  value would place it exactly one scheduling lead too early.
+	 *  Served to the layer above as `phyDetectionInterval`. */
 	uint32_t rx_detect_ticks;
 	/** The cipher this platform offers, or NULL for a platform that
 	 *  offers none - which is what makes a RAL that has no cipher,
@@ -744,22 +851,26 @@ struct rstx_ral_port {
  * Implementation-level, not an OpenSTX primitive: whether the partition
  * declared for the buffer is a protected one, its
  * `BUFFER_REGION_AUTHENTICATED` or `BUFFER_REGION_ENCRYPTED` of a
- * non-zero size (ral-executor.md, both schedule commands). That is the
- * one reading of "a protected partition" every rule of this binding
- * takes - the key the schedules require, the MIC the complete on-air
- * PSDU counts, the declaration's bound and the cipher itself - so a
- * partition whose protected regions are both empty is an unsecured
+ * non-zero size (ral-execution-service.md, both schedule commands).
+ * That is the one reading of "a protected partition" every rule of this
+ * binding takes - the key the schedules require, the MIC the complete
+ * on-air PSDU counts, the declaration's bound and the cipher itself -
+ * so a partition whose protected regions are both empty is an unsecured
  * buffer on every RAL, carries no MIC and is sealed and verified by
  * nothing. The region sizes are zero until a partition is declared, and
  * a RAL that has no cipher accepts no protected partition, so only a
  * port that binds a cipher ever answers true. An operation reaches a
  * port only with a partition declared and, where it is protected, a key
- * installed, since the schedules reject any other at intake, so this is
- * the predicate that decides whether the port airs the sealed frame
- * from its own storage. It reads the partition as DECLARED: a
- * successful reception ends the last non-empty region at the frame it
- * delivered, which can leave the public size of an encrypted region at
- * zero, and the partition stays the protected one it was declared as.
+ * installed, since the schedules reject any other at intake, and the
+ * partition a port reads is the one the intake judged: a transmission's
+ * `packet` is the record the RAL took at its acceptance, which no later
+ * declaration reaches, and a reception's buffer cannot be declared
+ * again while the reception owns all of it. So this is the predicate
+ * that decides whether the port airs the sealed frame from its own
+ * storage. It reads the partition as DECLARED: a successful reception
+ * ends the last non-empty region at the frame it delivered, which can
+ * leave the public size of an encrypted region at zero, and the
+ * partition stays the protected one it was declared as.
  *
  * @param packet The PacketBuffer the operation names.
  * @return Whether the operation's frame carries an integrity value.
@@ -813,14 +924,45 @@ static inline uint16_t rstx_ral_port_tx_first_uncommitted(
  */
 struct rstx_ral {
 	const struct rstx_ral_port *port;	/**< Bound platform port. @note internal */
-	rstx_ral_event_cb_t event_cb;	/**< Registered event callback. @note internal */
+	rstx_ral_event_cb_t event_cb;	/**< Registered event callback. @note internal
+	 */
 	void *user_data;	/**< Opaque pointer for event_cb. @note internal */
 
 	enum rstx_ral_state state;	/**< Current RAL state. @note internal */
 	enum rstx_ral_cmd_id active_cmd;	/**< Active command while PENDING/RUNNING. @note internal */
+	/** The stored `phyTxRmarkerOffset` as the port's reader answered it
+	 *  at the last scheduling command's intake, 0 where the reader
+	 *  refused it: what rstx_ral_tx_schedule_lead() serves while an
+	 *  operation is active, the port's reader being called only while
+	 *  none is. @note internal */
+	uint32_t tx_calibration;
 
 	/** Active TX/RX PacketBuffer. @note internal */
 	struct rstx_ral_packet_buffer *active_packet;
+	/** The active transmission's PacketBuffer as it stood when the
+	 *  transmission was accepted: a copy of the client's instance, taken
+	 *  at the intake once the rejection list has judged it, whose
+	 *  references still point into the client's `buffer_data`. It is the
+	 *  `packet` `tx_arm` is handed, and what the cipher, the data
+	 *  commit's translation and the late status read, so the partition
+	 *  and the `psdu_length` the intake judged are the ones the
+	 *  transmission runs under, whatever a declaration accepted after
+	 *  it, or a write of the client's own fields, does to the instance.
+	 *  Read only while a transmission is active. @note internal */
+	struct rstx_ral_packet_buffer tx_packet;
+	/** The active reception's PacketBuffer as the partition it is
+	 *  measured against and delivered into declares it: a copy of the
+	 *  client's instance, taken when the reception is accepted, whose
+	 *  `psdu_length` and three region sizes are the ones
+	 *  `Buffer_Configure_Regions` declared rather than whatever a client
+	 *  or an earlier reception has written into those fields since. The
+	 *  two range commands read it for that buffer while the reception is
+	 *  active, for the absolute bound and for a region-relative
+	 *  translation and bound alike, so a prefix a data event reports is
+	 *  one they serve. No declaration reaches the buffer while the
+	 *  reception owns it, so the copy stays the partition in effect.
+	 *  Read only while a reception is active. @note internal */
+	struct rstx_ral_packet_buffer rx_packet;
 	/** The active transmission's commit position `c`: an offset into
 	 *  its PSDU, every frame-content octet before it committed and none
 	 *  at or after it, between 0 and `C = psdu_length - F`. Set at the
@@ -834,7 +976,7 @@ struct rstx_ral {
 	 *  PSDU, exclusive, no further than the octets `buffer_data` holds
 	 *  from the `psdu` reference on; 0 while nothing has been reported.
 	 *  It is what lets a caller read a prefix of a frame the RAL still
-	 *  owns (ral-buffer-manager.md "Ownership of Buffer Data").
+	 *  owns (ral-buffer-manager-service.md "Ownership of Buffer Data").
 	 *  @note internal */
 	uint16_t rx_available_until;
 
@@ -845,23 +987,25 @@ struct rstx_ral {
 	/** The octet positions the active reception lists in
 	 *  `psdu_trigger_indexes`, one bit per position below
 	 *  RSTX_RAL_PSDU_POSITIONS, recorded at intake; a port reads it
-	 *  through rstx_ral_port_rx_trigger_next(). @note internal */
-	uint8_t rx_trigger_map[RSTX_RAL_PSDU_POSITIONS / 8U];
+	 *  through rstx_ral_port_rx_trigger_next().
+	 *  @note internal */
+	uint8_t rx_trigger_map[RSTX_RAL_PSDU_POSITIONS / RSTX_RAL_TRIGGER_MAP_BITS];
 	/** Stored `micSize`: 4 from `rstx_ral_init()` until a Set writes 4,
-	 *  8 or 16, and served only where a cipher backend is
-	 *  bound. @note internal */
+	 *  8 or 16, and served only where a cipher backend is bound.
+	 *  @note internal */
 	uint8_t mic_size;
 
-	/** Cancellation barrier (see ral-executor.md cancel note).
+	/** Cancellation barrier (see ral-execution-service.md cancel note).
 	 *  @note internal */
 	bool cancel_pending;
 	/** The status the active operation closes with because it may not
 	 *  run - `ERROR_NONCE_REQUIRED` for a transmission or a reception,
 	 *  or `ERROR_ENCRYPTION_FAILED` from a seal that could not run -
-	 *  once the end event of the command that decided it has been
-	 *  emitted, or `SUCCESS` where it carries none. An operation
-	 *  carrying one has nothing armed, so a cancel of it asks the port
-	 *  to abort nothing. @note internal */
+	 *  once the event with which the command that decided it reports
+	 *  its outcome has been delivered, or `SUCCESS` where it carries
+	 *  none. An operation carrying one has nothing armed, so a cancel
+	 *  of it asks the port to abort nothing.
+	 *  @note internal */
 	enum rstx_ral_status refusal;
 
 	/** Whether a network key is installed: from a successful
@@ -879,10 +1023,12 @@ struct rstx_ral {
 	 *  `nonce` parameter referenced, read at the commit. @note internal */
 	bool nonce_valid;
 	/** The active scheduling command's `nonce` parameter, read at the
-	 *  nonce's commit and not before. @note internal */
+	 *  nonce's commit and not before.
+	 *  @note internal */
 	const uint8_t *nonce_ref;
 	/** The operation's nonce, as read at its commit and held until the
-	 *  operation's last cipher use. @note internal */
+	 *  operation's last cipher use.
+	 *  @note internal */
 	uint8_t op_nonce[RSTX_RAL_CRYPTO_NONCE_LEN];
 	/** The active reception's frame has arrived and is held, with the
 	 *  lifecycle open, for the nonce commit it needs before the cipher
@@ -913,18 +1059,36 @@ struct rstx_ral {
 	 *  deadline a transmission the cipher could not keep ahead of its
 	 *  radio missed. @note internal */
 	uint16_t tx_nonce_pos;
+	/** Whether the active transmission's nonce was committed by
+	 *  `RAL_Nonce_Commit_Command` rather than with the command. A frame
+	 *  of no content is committed in full at its acceptance, so its
+	 *  `tx_nonce_pos` is 0 either way, and its integrity code's pair is
+	 *  completed by the nonce only where the nonce came after that
+	 *  acceptance. @note internal */
+	bool tx_nonce_explicit;
 	/** How far the active protected transmission's cipher has got,
 	 *  zero outside one. @note internal */
 	struct rstx_ral_seal_progress tx_seal;
+	/** Whether the active transmission's return of `buffer_data` is
+	 *  due: set by the run of the cipher that composed the whole
+	 *  protected frame where the port transmits from, and cleared where
+	 *  the command that ran it emits
+	 *  `RAL_Tx_Buffer_Released_CommandEvent` after its own event, or
+	 *  where the transmission closes first. @note internal */
+	bool tx_release_due;
+	/** Whether the active transmission has returned `buffer_data` to the
+	 *  caller ahead of its end event: set where
+	 *  `RAL_Tx_Buffer_Released_CommandEvent` is emitted, after which the
+	 *  transmission owns no octet of the buffer. @note internal */
+	bool tx_released;
 	/** Octets of the active reception's encrypted region the RAL has
 	 *  deciphered in place so far, from the region's first octet: at
-	 *  the data events that report them, and at the conclusion.
-	 *  What a reception that does not end SUCCESS erases.
-	 *  @note internal */
+	 *  the data events that report them, and at the conclusion. What
+	 *  a reception that does not end SUCCESS erases. @note internal */
 	uint16_t rx_deciphered;
 	/** The active reception's keystream block carried from one data
-	 *  event's decipher to the next, zero outside a
-	 *  reception. @note internal */
+	 *  event's decipher to the next, zero outside a reception.
+	 *  @note internal */
 	struct rstx_ral_keystream rx_keystream;
 	/** The active reception holds data events back, the range of the
 	 *  first reaching an encrypted octet its nonce, not committed yet,
@@ -943,7 +1107,7 @@ struct rstx_ral {
 /** @brief Capacity of the per-instance PacketBuffer metadata pool. */
 #define RSTX_RAL_BUFFER_POOL_SIZE 6
 	/** PacketBuffer instance pool (metadata only; the octet regions
-	 *  are caller-provided per ral-buffer-manager.md).
+	 *  are caller-provided per ral-buffer-manager-service.md).
 	 *  @note internal */
 	struct rstx_ral_packet_buffer buffer_pool[RSTX_RAL_BUFFER_POOL_SIZE];
 };
@@ -955,8 +1119,11 @@ struct rstx_ral {
  * where the RAL secures the operation (rstx_ral_port_secured) and 0
  * where it does not. The width is the instance's current `micSize`
  * (ral-config-service.md), which a Set cannot change while an operation
- * is active, so a port reads the same value at the arm, while the frame
- * is on air and at its conclusion.
+ * is active, and whether the operation is secured is read off a
+ * partition no declaration changes while it is active - a
+ * transmission's record, taken at its acceptance, or a buffer its
+ * reception owns - so a port reads the same value at the arm, while the
+ * frame is on air and at its conclusion.
  *
  * @param ral    The RAL instance the operation belongs to.
  * @param packet The PacketBuffer the operation names.
@@ -978,8 +1145,8 @@ static inline uint16_t rstx_ral_port_mic_len(
  * partition was declared at, the longest PSDU the reception accepts,
  * and behind it the MIC of `micSize` octets a protected frame carries
  * (rstx_ral_port_mic_len): a frame longer than that is refused whatever
- * its octets hold, so no octet of it past the bound is one a client is
- * owed.
+ * its octets hold and its content is undefined, and no trigger position
+ * past the bound names an octet a client can read.
  *
  * @param ral    The receiving RAL instance; its `micSize` decides the
  *               MIC's width.
@@ -1000,15 +1167,15 @@ static inline uint16_t rstx_ral_port_rx_bound(
  * Implementation-level, not an OpenSTX primitive: the length every port
  * programs into the PHY header at `tx_arm`. It is the PSDU, a frame
  * check sequence the PHY counts inside it included (`psdu_fcs_octets`),
- * and the MIC of `micSize` octets where the RAL secures the transmission
- * (rstx_ral_port_mic_len): the MIC is not one of the three regions and
- * `psdu_length` does not count it, so the port adds it and airs it after
- * the third region. This is the complete on-air PSDU ral-overview.md
- * bounds by `PHY_MAX_PSDU_LENGTH`, which the transmit intake has held it
- * to. The predicate is the one that decides whether a port airs the
- * sealed frame from its own storage rather than the caller's buffer,
- * which is what keeps the header and the octets it describes one
- * decision.
+ * and the MIC of `micSize` octets where the RAL secures the
+ * transmission (rstx_ral_port_mic_len): the MIC is not one of the three
+ * regions and `psdu_length` does not count it, so the port adds it and
+ * airs it after the third region. This is the complete on-air PSDU
+ * ral-overview.md bounds by `PHY_MAX_PSDU_LENGTH`, which the transmit
+ * intake has held it to. The predicate is the one that decides whether
+ * a port airs the sealed frame from its own storage rather than the
+ * caller's buffer, which is what keeps the header and the octets it
+ * describes one decision.
  *
  * @param ral    The transmitting RAL instance; its `micSize` decides
  *               the MIC's width.
@@ -1038,8 +1205,9 @@ static inline uint16_t rstx_ral_port_tx_air_len(
  *        operation.
  *
  * Implementation-level, not an OpenSTX primitive: part of the
- * platform port contract. Drives the spec's PENDING -> RUNNING
- * transition (ral-overview.md "State Transitions").
+ * platform port contract. Drives the spec's
+ * PENDING -> RUNNING transition (ral-overview.md "State
+ * Transitions").
  *
  * @param ral RAL instance bound to the reporting port.
  */
@@ -1050,10 +1218,14 @@ void rstx_ral_port_on_op_started(struct rstx_ral *ral);
  *
  * Implementation-level, not an OpenSTX primitive: part of the
  * platform port contract. Triggers the emission of
- * `RAL_Tx_Schedule_CommandEndEvent` (ral-executor.md) from the
- * calling context. A transmission the port stopped at an octet's
- * deadline is reported through rstx_ral_port_on_tx_late() instead,
- * which says what the RAL needs to name the deadline missed.
+ * `RAL_Tx_Schedule_CommandEndEvent` (ral-execution-service.md)
+ * from the calling context. A transmission the port stopped at an
+ * octet's deadline is reported through rstx_ral_port_on_tx_late()
+ * instead, which says what the RAL needs to name the deadline
+ * missed.
+ *
+ * A status the transmit end event's Valid Range does not carry ends the
+ * transmission ERROR_TX_DATA_LATE instead.
  *
  * @param ral    RAL instance bound to the reporting port.
  * @param status RSTX_RAL_SUCCESS: the frame was transmitted whole.
@@ -1100,21 +1272,40 @@ void rstx_ral_port_on_tx_late(struct rstx_ral *ral, uint16_t octet,
 			      uint16_t due_end, uint16_t commit_pos);
 
 /**
+ * @brief Report that the armed TX operation cannot be started at its
+ *        target.
+ *
+ * Implementation-level, not an OpenSTX primitive: part of the platform
+ * port contract. The port accepted the arm and then found it can no
+ * longer begin the ramp-up in time to transmit the PTA at `tx_at` - on
+ * the nRF52, a target deferred past the compare's range that the
+ * periodic reading finds due. Nothing of the frame has gone on air and
+ * nothing will: a late transmission is never started. Triggers the
+ * emission of `RAL_Tx_Schedule_CommandEndEvent` with
+ * `ERROR_TX_DATA_LATE` from the calling context.
+ *
+ * @param ral RAL instance bound to the reporting port.
+ */
+void rstx_ral_port_on_tx_unstarted(struct rstx_ral *ral);
+
+/**
  * @brief Report that the armed RX operation concluded.
  *
- * Implementation-level, not an OpenSTX primitive: part of the
- * platform port contract. Triggers the emission of
- * `RAL_Rx_Schedule_CommandEndEvent` (ral-executor.md) from the
+ * Implementation-level, not an OpenSTX primitive: part of the platform
+ * port contract. Triggers the emission of
+ * `RAL_Rx_Schedule_CommandEndEvent` (ral-execution-service.md) from the
  * calling context - or, for a protected frame the cipher has to check
  * and whose nonce is not committed yet, holds the frame in the buffer
  * the reception still owns, and the end event follows the nonce commit
  * that releases it. The port's operation is over either way.
  *
  * A frame that ended - reported SUCCESS, or ERROR_FRAME_CORRUPTED where
- * its check field failed - is measured against the declaration first:
- * a length the reception does not accept ends it ERROR_FRAME_REJECTED
+ * its check field failed - is measured against the declaration first: a
+ * length the reception does not accept ends it ERROR_FRAME_REJECTED
  * whatever the check field said, the MUST deciding where the SHOULD of
- * a data error would too.
+ * a data error would too. A status the receive end event's Valid Range
+ * does not carry ends the reception ERROR_FRAME_CORRUPTED instead,
+ * delivering no frame.
  *
  * @param ral         RAL instance bound to the reporting port.
  * @param status      RSTX_RAL_SUCCESS, ERROR_DETECTION_TIMEOUT,
@@ -1122,7 +1313,8 @@ void rstx_ral_port_on_tx_late(struct rstx_ral *ral, uint16_t octet,
  *                    ERROR_FRAME_CORRUPTED.
  * @param t_rx        PTA timestamp of a reception that succeeded,
  *                    which the RAL reports masked to the counter
- *                    width. Undefined for every other status.
+ *                    width. Undefined for every other
+ *                    status.
  * @param psdu_length `W`: the complete on-air PSDU length the frame's
  *                    PHY header announced, its MIC and FCS included,
  *                    for SUCCESS and ERROR_FRAME_CORRUPTED; 0 for the
@@ -1135,13 +1327,14 @@ void rstx_ral_port_on_rx_done(struct rstx_ral *ral, enum rstx_ral_status status,
  * @brief Report that a PSDU trigger index was delivered during an
  *        ongoing RX.
  *
- * Implementation-level, not an OpenSTX primitive: part of the
- * platform port contract. Triggers the emission of
- * `RAL_Rx_Data_Available_CommandEvent` (ral-executor.md) from the
- * calling context, once the range it reports is plain: where that range
- * reaches the encrypted region of a protected frame the RAL deciphers
- * it first, through the reported octet and no further, and where the
- * nonce that needs is not committed yet the event follows the commit.
+ * Implementation-level, not an OpenSTX primitive: part of the platform
+ * port contract. Triggers the emission of
+ * `RAL_Rx_Data_Available_CommandEvent` (ral-execution-service.md) from
+ * the calling context, once the range it reports is plain: where that
+ * range reaches the encrypted region of a protected frame the RAL
+ * deciphers it first, through the reported octet and no further, and
+ * where the nonce that needs is not committed yet the event follows the
+ * commit.
  *
  * @param ral         RAL instance bound to the reporting port.
  * @param psdu_index  Octet index whose delivery is reported.

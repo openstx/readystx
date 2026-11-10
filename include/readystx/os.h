@@ -28,7 +28,9 @@
  *
  * Implementation-level, not an OpenSTX primitive surface; the
  * pass-through (rather than an OSAL) is part of the event-context
- * design. The generated documentation shows the non-Zephyr view
+ * design.
+ *
+ * The generated documentation shows the non-Zephyr view
  * (__ZEPHYR__ undefined), where the logging aliases are inert and the
  * critical section is a no-op.
  */
@@ -65,13 +67,21 @@
 /** @brief IRQ critical section key (alias for the irq_lock() value). */
 typedef unsigned int rstx_os_irq_key_t;
 
-/** @brief Alias for Zephyr irq_lock(). */
+/**
+ * @brief Alias for Zephyr irq_lock().
+ *
+ * @return The key irq_unlock() takes to restore the interrupt state.
+ */
 static inline rstx_os_irq_key_t rstx_os_irq_lock(void)
 {
 	return irq_lock();
 }
 
-/** @brief Alias for Zephyr irq_unlock(). */
+/**
+ * @brief Alias for Zephyr irq_unlock().
+ *
+ * @param key The key the matching rstx_os_irq_lock() returned.
+ */
 static inline void rstx_os_irq_unlock(rstx_os_irq_key_t key)
 {
 	irq_unlock(key);
@@ -103,13 +113,21 @@ static inline void rstx_os_irq_unlock(rstx_os_irq_key_t key)
  *         host process, so lock/unlock are no-ops. */
 typedef unsigned int rstx_os_irq_key_t;
 
-/** @brief No-op critical section entry (non-Zephyr host). */
+/**
+ * @brief No-op critical section entry (non-Zephyr host).
+ *
+ * @return 0, a key rstx_os_irq_unlock() ignores.
+ */
 static inline rstx_os_irq_key_t rstx_os_irq_lock(void)
 {
 	return 0;
 }
 
-/** @brief No-op critical section exit (non-Zephyr host). */
+/**
+ * @brief No-op critical section exit (non-Zephyr host).
+ *
+ * @param key The key the matching rstx_os_irq_lock() returned; unused.
+ */
 static inline void rstx_os_irq_unlock(rstx_os_irq_key_t key)
 {
 	(void)key;

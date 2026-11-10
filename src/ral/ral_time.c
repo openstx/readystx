@@ -1,9 +1,12 @@
 /*
- * ReadySTX - RAL Time Service (ral-time-service.md)
- *
  * Copyright (c) 2026 OpenSTX Foundation
  *
  * SPDX-License-Identifier: Apache-2.0
+ */
+
+/**
+ * @file
+ * @brief ReadySTX - RAL Time Service (ral-time-service.md)
  */
 
 #include <readystx/ral.h>
@@ -27,7 +30,7 @@ rstx_ral_instant_diff_t rstx_ral_compute_diff(rstx_ral_instant_t t1,
 		return 0;
 	}
 
-	if (counter_width >= 64U) {
+	if (counter_width >= RSTX_RAL_INSTANT_BITS) {
 		u_diff = t2 - t1;
 	} else {
 		uint64_t mask = ((uint64_t)1U << counter_width) - 1U;
@@ -40,7 +43,7 @@ rstx_ral_instant_diff_t rstx_ral_compute_diff(rstx_ral_instant_t t1,
 
 	/* Reinterpret the two's complement pattern without relying on
 	 * implementation-defined unsigned-to-signed conversion. */
-	if ((u_diff & ((uint64_t)1U << 63U)) != 0U) {
+	if ((u_diff & ((uint64_t)1U << (RSTX_RAL_INSTANT_BITS - 1U))) != 0U) {
 		return -(rstx_ral_instant_diff_t)~u_diff - 1;
 	}
 	return (rstx_ral_instant_diff_t)u_diff;

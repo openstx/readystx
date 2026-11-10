@@ -6,12 +6,12 @@ description: |
   logic-analyzer capture (CONFIG_READYSTX_DEBUG_GPIO, snippet
   rstx-debug-pins).
 
-  Which pins those are is a property of the board and of the rig
+  Which pins those are is a property of the board and of the probes
   clipped to it, not of the port, so they come from devicetree.
 
   EVERY pin is optional and naming one is what turns its routing on:
-  a rig with four channels per board names four, a rig with two names
-  two, and the code for an unnamed pin is not built. Nothing has to be
+  an analyzer with four channels per board names four, one with two
+  names two, and the code for an unnamed pin is not built. Nothing has to be
   disabled - a pin that is not there is a capture nobody asked for. The
   routing is GPIOTE tasks fired over PPI: only the pin identity is
   taken from each specifier, since what a pin does - set, clear or
@@ -31,7 +31,8 @@ description: |
   A port that dropped the parking would put a BCMATCH edge on the
   ADDRESS edge of every transmit, and this pin would carry it.
 
-  Example, the four-channel bench convention on an nRF52840 DK:
+  Example, the four-channel convention the snippet ships for an
+  nRF52840 DK:
 
       / {
               rstx_debug_pins: rstx-debug-pins {
@@ -79,7 +80,7 @@ properties:
     type: phandle-array
     description: |
       Optional pin for RADIO EVENTS_BCMATCH, the PSDU trigger edge.
-      Omit it on a rig with four channels per board, where the event
+      Omit it with an analyzer of four channels per board, where the event
       shares txen-gpios; name it where a fifth channel exists and the
       two events should be told apart without reading rxen.
 
@@ -88,8 +89,9 @@ properties:
     description: |
       Optional pin toggled on RADIO EVENTS_DISABLED after transmit or
       receive ramp-down. This also marks an aborted reception that has
-      no END event, including configured early frame rejection. It has
-      its own GPIOTE task and PPI route; txrx-gpios retains its
+      no END event, including a reception the RAL cancels before its
+      frame ends.
+      It has its own GPIOTE task and PPI route; txrx-gpios retains its
       READY/END meaning.
 
   power-gpios:

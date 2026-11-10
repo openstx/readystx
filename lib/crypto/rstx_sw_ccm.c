@@ -1,24 +1,27 @@
 /*
- * ReadySTX - the CCM construction, over whichever AES-128 block the
- * platform provides.
+ * Copyright (c) 2026 OpenSTX Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/**
+ * @file
+ * @brief ReadySTX - the CCM construction, over whichever AES-128 block
+ *        the platform provides.
  *
  * CCM (NIST SP 800-38C, RFC 3610) with a 13-octet nonce, which leaves
  * two octets for the length field, and the tag width each call names -
- * the RAL's `micSize`, 4, 8 or 16 octets. Everything here is
- * arithmetic over a block cipher, so it is the same code on every
- * machine; the block itself comes through `crypto/rstx_aes.h`, whose
- * provider is chosen at build time. That is what lets a part with an
- * AES engine put the same octets on air as one without.
+ * the RAL's `micSize`, 4, 8 or 16 octets.
+ * Everything here is arithmetic over
+ * a block cipher, so it is the same code on every machine; the block
+ * itself comes through `crypto/rstx_aes.h`, whose provider is chosen
+ * at build time. That is what lets a part with an AES engine put the
+ * same octets on air as one without.
  *
  * The block cipher is used in one direction only. CCM authenticates
  * with CBC-MAC and encrypts with counter mode, and both call the
  * forward cipher, so no provider owes an inverse - which is also why
- * decrypting is the same keystream that encrypted, the property the
- * RAL uses to put a transmitted buffer's plaintext back.
- *
- * Copyright (c) 2026 OpenSTX Foundation
- *
- * SPDX-License-Identifier: Apache-2.0
+ * decrypting is the same keystream that encrypted.
  */
 
 #include <stdbool.h>
@@ -27,6 +30,7 @@
 #include <crypto/rstx_aes.h>
 #include <crypto/rstx_sw_ccm.h>
 
+/** @brief Octets of one AES block. */
 #define AES_BLOCK RSTX_AES_BLOCK_LEN
 
 /*
@@ -44,8 +48,8 @@ void rstx_sw_ccm_clear_key(struct rstx_sw_ccm *ctx)
 	rstx_aes_clear_key(&ctx->key);
 }
 
-/*
- * XOR src into the running CBC-MAC block and re-encrypt it.
+/**
+ * @brief XOR src into the running CBC-MAC block and re-encrypt it.
  *
  * Every function from here up to the two entry points returns the
  * block provider's verdict rather than swallowing it. A provider that
@@ -53,6 +57,12 @@ void rstx_sw_ccm_clear_key(struct rstx_sw_ccm *ctx)
  * so an operation that ignored the failure would carry a MAC over a
  * half-computed chain and a keystream of whatever the caller's buffer
  * already held - which under counter mode is the payload itself.
+ *
+ * @param ctx Context holding the installed key.
+ * @param mac The running chain, AES_BLOCK octets, updated.
+ * @param src Octets to absorb.
+ * @param len Octets of src, at most AES_BLOCK.
+ * @return The block provider's verdict: 0 when the block was computed.
  */
 static int mac_block(const struct rstx_sw_ccm *ctx, uint8_t mac[AES_BLOCK],
 		     const uint8_t *src, uint16_t len)
@@ -63,13 +73,18 @@ static int mac_block(const struct rstx_sw_ccm *ctx, uint8_t mac[AES_BLOCK],
 	return rstx_aes_encrypt(&ctx->key, mac);
 }
 
-/*
+/**
+ * @brief Whether a tag width is one the construction does not define.
+ *
  * The tag widths the construction defines: an even number of octets
  * from 4 to 16 (SP 800-38C Appendix A.1). B0 carries (t - 2) / 2 in
  * three bits, so a width outside them would format a flags octet that
  * names some other width, and the answer would be a tag of that width
  * truncated or padded - a value no implementation of the construction
  * computes. The RAL asks for 4, 8 or 16.
+ *
+ * @param mic_len Octets of tag asked for.
+ * @return true when the width is refused.
  */
 static bool mic_len_bad(uint8_t mic_len)
 {
@@ -88,14 +103,18 @@ static bool mic_len_bad(uint8_t mic_len)
  * It is taken a block at a time as the message's octets become
  * available, which is what lets a caller absorb a frame as it is
  * committed and be left only the blocks committed last when the frame is
- * whole: B0 by itself, then every block of the formatted message after
- * it whose octets are all present. The one-shot MAC below is the same
- * walk over a message present in full, so the published vectors grade
- * the walk a caller runs in pieces.
+ * whole: B0 by itself, then every block of the formatted message
+ * after it whose octets are all present. The one-shot MAC below is the
+ * same walk over a message present in full, so the published vectors
+ * grade the walk a caller runs in pieces.
  */
 
-/*
- * Octets of the additional data's length prefix: none where there is no
+/* bare-fixed: NIST SP 800-38C: ccm_aad_hdr, ccm_fmt_block, rstx_sw_ccm_mac_start, ccm_ctr_block; RFC 3610: rstx_sw_ccm_selftest */
+
+/**
+ * @brief Octets of the additional data's length prefix.
+ *
+ * None where there is no
  * additional data, two for a length below 2^16 - 2^8 and six from that
  * bound upwards, the last four of which carry the value (SP 800-38C
  * section A.2.2). Both forms are written because both lie inside what
@@ -107,6 +126,9 @@ static bool mic_len_bad(uint8_t mic_len)
  * of the widest input the parameters express: a counter of the
  * parameters' own width cannot hold the offset that ENDS a message
  * within a block of that width's ceiling, and the walk would never end.
+ *
+ * @param ad_len Octets of additional data.
+ * @return Octets of its length prefix: 0, 2 or 6.
  */
 static uint32_t ccm_aad_hdr(uint32_t ad_len)
 {
@@ -115,17 +137,29 @@ static uint32_t ccm_aad_hdr(uint32_t ad_len)
 	return (ad_len == 0u) ? 0u : hdr;
 }
 
-/* A part of the formatted message padded to whole blocks. */
+/**
+ * @brief A part of the formatted message padded to whole blocks.
+ *
+ * @param len Octets of the part.
+ * @return len rounded up to a multiple of the block length.
+ */
 static uint32_t ccm_padded(uint32_t len)
 {
 	return (len + (AES_BLOCK - 1u)) & ~(uint32_t)(AES_BLOCK - 1u);
 }
 
-/*
+/**
+ * @brief Octets of the formatted message after B0 that can be absorbed.
+ *
  * Octets of the formatted message after B0 that can be absorbed when the
  * first `present` octets of the message - the additional data, then the
  * body - are: a part is padded only once it is whole, so a block whose
  * octets are not all present is never absorbed.
+ *
+ * @param ad_len   Octets of additional data.
+ * @param body_len Octets of body.
+ * @param present  Octets of the message available.
+ * @return Octets of the formatted message after B0 that may be absorbed.
  */
 static uint32_t ccm_fmt_present(uint32_t ad_len, uint32_t body_len,
 				uint32_t present)
@@ -140,8 +174,17 @@ static uint32_t ccm_fmt_present(uint32_t ad_len, uint32_t body_len,
 	       ((present < body_len) ? present : ccm_padded(body_len));
 }
 
-/* The block of the formatted message after B0 that starts at `f`, a
- * multiple of the block length. */
+/**
+ * @brief The block of the formatted message after B0 that starts at
+ *        `f`, a multiple of the block length.
+ *
+ * @param b        Written with the block.
+ * @param f        Its offset in the formatted message after B0.
+ * @param aad      Additional authenticated data.
+ * @param ad_len   Octets of aad.
+ * @param body     The plaintext body.
+ * @param body_len Octets of body.
+ */
 static void ccm_fmt_block(uint8_t b[AES_BLOCK], uint32_t f,
 			  const uint8_t *aad, uint32_t ad_len,
 			  const uint8_t *body, uint32_t body_len)
@@ -235,8 +278,21 @@ int rstx_sw_ccm_mac_feed(const struct rstx_sw_ccm *ctx,
 	return 0;
 }
 
-/* The CBC-MAC of a message present in full: the walk a caller runs in
- * pieces, run once. */
+/**
+ * @brief The CBC-MAC of a message present in full: the walk a caller
+ *        runs in pieces, run once.
+ *
+ * @param ctx      Context holding the installed key.
+ * @param nonce    13 octets, unique per frame under this key.
+ * @param aad      Additional authenticated data, or NULL when empty.
+ * @param aad_len  Octets of aad.
+ * @param body     The plaintext body.
+ * @param body_len Octets of body.
+ * @param mic_len  Octets of tag.
+ * @param mac      Written with the chain.
+ * @return 0 on success, -1 if a parameter is unusable or the block
+ *         provider failed.
+ */
 static int ccm_mac(const struct rstx_sw_ccm *ctx,
 		   const uint8_t nonce[RSTX_SW_CCM_NONCE_LEN],
 		   const uint8_t *aad, uint16_t aad_len,
@@ -253,9 +309,17 @@ static int ccm_mac(const struct rstx_sw_ccm *ctx,
 				    body_len, (uint32_t)aad_len + body_len);
 }
 
-/*
- * Counter-mode keystream. Block 0 masks the tag and blocks 1.. cover
+/**
+ * @brief One counter-mode keystream block.
+ *
+ * Block 0 masks the tag and blocks 1.. cover
  * the body, which is what makes encryption its own inverse here.
+ *
+ * @param ctx     Context holding the installed key.
+ * @param nonce   13 octets, unique per frame under this key.
+ * @param counter The block's counter.
+ * @param out     Written with the keystream block.
+ * @return The block provider's verdict: 0 when the block was computed.
  */
 static int ccm_ctr_block(const struct rstx_sw_ccm *ctx,
 			 const uint8_t nonce[RSTX_SW_CCM_NONCE_LEN],
@@ -268,7 +332,9 @@ static int ccm_ctr_block(const struct rstx_sw_ccm *ctx,
 	return rstx_aes_encrypt(&ctx->key, out);
 }
 
-/*
+/**
+ * @brief The counter stage over a run of a body's octets.
+ *
  * The counter stage over octets `from` up to `to` (exclusive) of a body,
  * read from `src` and written to `dst`, which are the same buffer for a
  * stage run in place. Octet `k` of the body takes octet `k mod 16` of
@@ -283,6 +349,16 @@ static int ccm_ctr_block(const struct rstx_sw_ccm *ctx,
  * holds takes it from there rather than computing it again, and every
  * block a run computes is left in it, so runs of a few octets each
  * through one block cost one block between them rather than one each.
+ *
+ * @param ctx           Context holding the installed key.
+ * @param nonce         13 octets, unique per frame under this key.
+ * @param src           The body the offsets index, read.
+ * @param dst           Where the result goes, at the same offsets.
+ * @param from          First octet of the run.
+ * @param to            One past its last octet.
+ * @param carry         The carried keystream block, or NULL.
+ * @param carry_counter Its counter, 0 for none, or NULL.
+ * @return 0 on success, -1 if the block provider failed.
  */
 static int ccm_ctr_crypt_range(const struct rstx_sw_ccm *ctx,
 			       const uint8_t nonce[RSTX_SW_CCM_NONCE_LEN],
@@ -323,6 +399,15 @@ static int ccm_ctr_crypt_range(const struct rstx_sw_ccm *ctx,
 	return 0;
 }
 
+/**
+ * @brief The counter stage over a whole body, in place.
+ *
+ * @param ctx      Context holding the installed key.
+ * @param nonce    13 octets, unique per frame under this key.
+ * @param body     The body, enciphered or deciphered in place.
+ * @param body_len Octets of body.
+ * @return 0 on success, -1 if the block provider failed.
+ */
 static int ccm_ctr_crypt(const struct rstx_sw_ccm *ctx,
 			 const uint8_t nonce[RSTX_SW_CCM_NONCE_LEN],
 			 uint8_t *body, uint16_t body_len)
@@ -331,7 +416,16 @@ static int ccm_ctr_crypt(const struct rstx_sw_ccm *ctx,
 				   NULL);
 }
 
-/* The tag: the CBC-MAC masked by keystream block 0, truncated. */
+/**
+ * @brief The tag: the CBC-MAC masked by keystream block 0, truncated.
+ *
+ * @param ctx     Context holding the installed key.
+ * @param nonce   13 octets, unique per frame under this key.
+ * @param mac     The chain, the whole message absorbed.
+ * @param mic_len Octets of tag.
+ * @param tag     Written with the `mic_len`-octet tag.
+ * @return 0 on success, -1 if the block provider failed.
+ */
 static int ccm_tag(const struct rstx_sw_ccm *ctx,
 		   const uint8_t nonce[RSTX_SW_CCM_NONCE_LEN],
 		   const uint8_t mac[AES_BLOCK], uint8_t mic_len,
@@ -360,6 +454,17 @@ int rstx_sw_ccm_mac_finish(const struct rstx_sw_ccm *ctx,
 	return (ccm_tag(ctx, nonce, mac, mic_len, mic) != 0) ? -1 : 0;
 }
 
+/**
+ * @brief Whether the message arguments are unusable: no nonce, or a
+ *        null pointer beside a non-zero length.
+ *
+ * @param nonce    The nonce.
+ * @param aad      Additional authenticated data.
+ * @param aad_len  Octets of aad.
+ * @param body     The body.
+ * @param body_len Octets of body.
+ * @return Nonzero when they are unusable.
+ */
 static int args_bad(const uint8_t *nonce, const uint8_t *aad,
 		    uint16_t aad_len, const uint8_t *body, uint16_t body_len)
 {
@@ -367,11 +472,18 @@ static int args_bad(const uint8_t *nonce, const uint8_t *aad,
 	       (body == NULL && body_len > 0);
 }
 
-/*
- * Whether two runs of `len` octets share one. The out-of-place seal
+/**
+ * @brief Whether two runs of `len` octets share one.
+ *
+ * The out-of-place seal
  * enciphers before it authenticates, so an output overlapping its input
  * would overwrite plaintext the MAC has yet to read; the result would be
  * a tag over a body nobody sent, and is refused rather than computed.
+ *
+ * @param a   One run.
+ * @param b   The other.
+ * @param len Octets of each.
+ * @return true when they overlap.
  */
 static bool overlap(const uint8_t *a, const uint8_t *b, uint16_t len)
 {
@@ -382,8 +494,22 @@ static bool overlap(const uint8_t *a, const uint8_t *b, uint16_t len)
 	       pb < pa + len;
 }
 
-/* Shared by seal and the known-answer test, which runs a published
- * vector at its own tag width through the same path. */
+/**
+ * @brief The in-place seal, shared by `rstx_sw_ccm_seal` and the
+ *        known-answer test, which runs a published vector at its own tag
+ *        width through the same path.
+ *
+ * @param ctx      Context holding the installed key.
+ * @param nonce    13 octets, unique per frame under this key.
+ * @param aad      Additional authenticated data, or NULL when empty.
+ * @param aad_len  Octets of aad.
+ * @param body     Body to encrypt in place.
+ * @param body_len Octets of body.
+ * @param mic_len  Octets of tag.
+ * @param mic      Destination for the tag.
+ * @return 0 on success, -1 if a parameter is unusable or the block
+ *         provider failed.
+ */
 static int ccm_seal_at(const struct rstx_sw_ccm *ctx, const uint8_t *nonce,
 		       const uint8_t *aad, uint16_t aad_len,
 		       uint8_t *body, uint16_t body_len,
@@ -403,9 +529,9 @@ static int ccm_seal_at(const struct rstx_sw_ccm *ctx, const uint8_t *nonce,
 	 * stage leaves the body partly enciphered, and that is the honest
 	 * cost of sealing in place: what the caller gets back is a refusal
 	 * and a buffer it has to rewrite before anything transmits it
-	 * again, rather than a frame - which is why every backend seals
-	 * out of place with rstx_sw_ccm_seal_to, into its port's own
-	 * storage and never the RAL client's buffer.
+	 * again, rather than a frame - which is why every port seals out
+	 * of place, through rstx_sw_ccm_encipher and the rstx_sw_ccm_mac_
+	 * entries, into its own storage and never the RAL client's buffer.
 	 */
 	if (ccm_mac(ctx, nonce, aad, aad_len, body, body_len, mic_len,
 		    mac) != 0 ||
@@ -500,10 +626,10 @@ int rstx_sw_ccm_decipher(const struct rstx_sw_ccm *ctx,
 	if (ctx == NULL || nonce == NULL || from > to ||
 	    (body == NULL && to > from) ||
 	    (carry == NULL && carry_counter != NULL)) {
-		return -2;
+		return RSTX_SW_CCM_ERR_PARAM;
 	}
 	return (ccm_ctr_crypt_range(ctx, nonce, body, body, from, to, carry,
-				    carry_counter) != 0) ? -2 : 0;
+				    carry_counter) != 0) ? RSTX_SW_CCM_ERR_PARAM : 0;
 }
 
 int rstx_sw_ccm_open(const struct rstx_sw_ccm *ctx,
@@ -528,7 +654,7 @@ int rstx_sw_ccm_open_from(const struct rstx_sw_ccm *ctx,
 
 	if (ctx == NULL || mic == NULL || mic_len_bad(mic_len) ||
 	    args_bad(nonce, aad, aad_len, body, body_len) || plain > body_len) {
-		return -2;
+		return RSTX_SW_CCM_ERR_PARAM;
 	}
 	/*
 	 * Decrypt first: the MAC is taken over the PLAINTEXT, so the order
@@ -544,26 +670,30 @@ int rstx_sw_ccm_open_from(const struct rstx_sw_ccm *ctx,
 	    ccm_mac(ctx, nonce, aad, aad_len, body, body_len,
 		    mic_len, mac) != 0 ||
 	    ccm_tag(ctx, nonce, mac, mic_len, want) != 0) {
-		return -2;
+		return RSTX_SW_CCM_ERR_PARAM;
 	}
 
 	/* Constant time in the tag, and over every octet of it: an early
-	 * exit tells an attacker how many octets it guessed right, and a
-	 * comparison over fewer octets than the width is a shorter tag
-	 * than the one the frame was sealed at. */
+	 * exit tells a sender who can time the refusal how many octets it
+	 * guessed right, and a comparison over fewer octets than the width
+	 * is a shorter tag than the one the frame was sealed at. */
 	for (uint8_t i = 0; i < mic_len; i++) {
 		diff |= (uint8_t)(want[i] ^ mic[i]);
 	}
 	return (diff == 0) ? 0 : -1;
 }
 
-/*
- * The second half of the self-test: a frame sealed and opened under the
- * key just installed. No answer is known for a key nobody published, so
+/**
+ * @brief The second half of the self-test: a frame sealed and opened
+ *        under the key just installed.
+ * No answer is known for a key nobody published, so
  * what is checked is what any working cipher under any key does - the
  * body changes, the frame comes back whole, and a tag with one bit
  * moved is refused - at the widest tag, which every narrower one is
  * formatted beside.
+ *
+ * @param installed The context the key was just installed into.
+ * @return 0 if every check passed, -1 otherwise.
  */
 static int ccm_selftest_installed(const struct rstx_sw_ccm *installed)
 {
@@ -583,7 +713,7 @@ static int ccm_selftest_installed(const struct rstx_sw_ccm *installed)
 	if (installed == NULL) {
 		return -1;
 	}
-	/* Sealed the way every backend seals, out of place. */
+	/* Sealed out of place, counter mode first, as every port seals. */
 	if (rstx_sw_ccm_seal_to(installed, nonce, aad, sizeof(aad), plain,
 				sealed, sizeof(sealed), sizeof(tag),
 				tag) != 0 ||
@@ -647,9 +777,8 @@ int rstx_sw_ccm_selftest(const struct rstx_sw_ccm *installed)
 	 * the whole MAC, so this is not a truncation of the answer above
 	 * and has to be checked in its own right; the ciphertext is
 	 * unchanged, since counter mode does not see the tag length. It is
-	 * produced by the out-of-place seal every backend runs, so the
-	 * published answer grades that order as well as the in-place one
-	 * above.
+	 * produced by the out-of-place seal, so the published answer
+	 * grades that order as well as the in-place one above.
 	 */
 	static const uint8_t want_tag4[4] = {
 		0x50, 0x19, 0x8b, 0xbc,

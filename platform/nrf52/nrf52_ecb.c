@@ -1,5 +1,12 @@
 /*
- * ReadySTX - the nRF52 AES block, from the part's ECB engine.
+ * Copyright (c) 2026 OpenSTX Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/**
+ * @file
+ * @brief ReadySTX - the nRF52 AES block, from the part's ECB engine.
  *
  * The provider side of `lib/crypto/rstx_aes.h` for this family: the
  * CCM construction above it is unchanged portable code, and this file
@@ -12,16 +19,14 @@
  * The engine is worth binding because the block is what costs: the
  * peripheral answers in a few microseconds where the portable provider
  * spends tens of them per block on this core, and the cipher runs at
- * the point of commit inside a slot.
+ * every commit inside a slot.
  *
  * The part's other cipher engine, CCM, is a whole construction rather
- * than a block, so what it computes is chosen apart from what this
- * file provides and this file answers for neither choice. The octet
- * it forces into every tag - the first of its input packet, whether
- * the caller declared additional data or not - is the construction's
- * own header, which every backend in this tree authenticates, so a
- * tag it computes and a tag computed over this block are one tag over
- * one frame.
+ * than a block, and it backs no port. It authenticates the first octet
+ * of its input packet whether or not the caller declared additional
+ * data, an octet outside the two regions a tag in this tree covers and
+ * nothing else beside them, so a tag it computed is one no node of
+ * this tree verifies.
  *
  * ReadySTX owns NRF_ECB for the life of the image. Nothing else in
  * this tree touches it, and no cipher call here can preempt another:
@@ -30,10 +35,6 @@
  * is also what makes a busy AES core a refusal below rather than
  * something to retry - on this family ECB, CCM and AAR share one
  * core, and this image drives only the first.
- *
- * Copyright (c) 2026 OpenSTX Foundation
- *
- * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <stddef.h>
@@ -45,7 +46,16 @@
 
 #include <crypto/rstx_aes.h>
 
-/*
+/** Octets of the ECB data structure ECBDATAPTR points at. */
+#define NRF52_ECB_DATA_LEN 48
+/** Offset of the cleartext in the ECB data structure. */
+#define NRF52_ECB_CLEARTEXT_AT 16
+/** Offset of the ciphertext in the ECB data structure. */
+#define NRF52_ECB_CIPHERTEXT_AT 32
+/** Alignment of the ECB data area: one 32-bit word. */
+#define NRF52_ECB_DATA_ALIGN 4
+
+/**
  * The engine's data area, addressed by ECBDATAPTR: the key, the block
  * going in and the block coming out, in that order and packed. The
  * nRF52 Product Specification fixes both the layout and the 48-octet
@@ -53,31 +63,37 @@
  * padding here would point the peripheral's DMA at the wrong octets.
  */
 struct nrf52_ecb_data {
+	/** The AES-128 key. */
 	uint8_t key[RSTX_AES_KEY_LEN];
+	/** The block going in. */
 	uint8_t cleartext[RSTX_AES_BLOCK_LEN];
+	/** The block coming out. */
 	uint8_t ciphertext[RSTX_AES_BLOCK_LEN];
 };
 
-BUILD_ASSERT(sizeof(struct nrf52_ecb_data) == 48,
+BUILD_ASSERT(sizeof(struct nrf52_ecb_data) == NRF52_ECB_DATA_LEN,
 	     "nRF52 ECB data area must pack to 48 octets");
 BUILD_ASSERT(offsetof(struct nrf52_ecb_data, key) == 0,
 	     "nRF52 ECB data area: the key is first");
-BUILD_ASSERT(offsetof(struct nrf52_ecb_data, cleartext) == 16,
+BUILD_ASSERT(offsetof(struct nrf52_ecb_data, cleartext) == NRF52_ECB_CLEARTEXT_AT,
 	     "nRF52 ECB data area: the input block follows the key");
-BUILD_ASSERT(offsetof(struct nrf52_ecb_data, ciphertext) == 32,
+BUILD_ASSERT(offsetof(struct nrf52_ecb_data, ciphertext) == NRF52_ECB_CIPHERTEXT_AT,
 	     "nRF52 ECB data area: the output block follows the input");
 
-/* EasyDMA addresses it, so it is word-aligned and in RAM. One area
+/** EasyDMA addresses it, so it is word-aligned and in RAM. One area
  * serves every key state, because the key travels with each call. */
-static struct nrf52_ecb_data ecb_data __aligned(4);
+static struct nrf52_ecb_data ecb_data __aligned(NRF52_ECB_DATA_ALIGN);
 
-/*
- * Iterations the completion spin is allowed. The block itself is a few
- * hundred core cycles and each iteration is several, so this is three
- * orders of magnitude past any legitimate wait: it can only be reached
- * by an engine that is not going to answer. Bounding it is what turns
- * a silent hang inside a slot into a command this stack can refuse,
- * which is the failure mode a timer-free layer can actually report.
+/**
+ * Iterations the completion spin is allowed. Each iteration reads two of
+ * the engine's event registers, at least four cycles of the 64 MHz core
+ * both parts run, so the bound is 12.5 ms or more: three orders of
+ * magnitude past the 8.3 us the nRF52840's engine was measured computing a
+ * block in and the 8.2 to 8.3 us the nRF52832's, the same peripheral, was.
+ * It can only be reached by an engine that is not going to answer.
+ * Bounding it is what turns a silent hang inside a slot into a command
+ * this stack can refuse, which is the failure mode a timer-free layer can
+ * actually report.
  */
 #define NRF52_ECB_SPIN_LIMIT 200000u
 

@@ -1,13 +1,16 @@
 /*
- * ReadySTX - RAL Execution Service (ral-executor.md)
+ * Copyright (c) 2026 OpenSTX Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/**
+ * @file
+ * @brief ReadySTX - RAL Execution Service (ral-execution-service.md)
  *
  * Portable command/event state machine; all radio access goes through
  * struct rstx_ral_port. Events are emitted synchronously from the
  * calling context.
- *
- * Copyright (c) 2026 OpenSTX Foundation
- *
- * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <string.h>
@@ -21,6 +24,13 @@ static void rx_conclude(struct rstx_ral *ral, enum rstx_ral_status status,
 			rstx_ral_instant_t t_rx, uint16_t psdu_length);
 static void rx_release_deferred(struct rstx_ral *ral);
 
+/**
+ * @brief Emit a command status event.
+ *
+ * @param ral The RAL instance.
+ * @param command_id The command the event reports on.
+ * @param status The status it carries.
+ */
 static void emit_command_status(struct rstx_ral *ral,
 				enum rstx_ral_cmd_id command_id,
 				enum rstx_ral_status status)
@@ -36,14 +46,19 @@ static void emit_command_status(struct rstx_ral *ral,
 	rstx_ral_emit(ral, &evt);
 }
 
-/*
+/**
+ * @brief Emit the transmission's end event.
+ *
  * The transmission's own outcome, and nothing beside it.
  *
- * The event carries one fact because there is only one: a seal writes
- * no octet of the caller's buffer, so no closing path leaves the client
+ * The event carries one fact because there is only one: a seal writes no
+ * octet of the caller's buffer, so no closing path leaves the client
  * anything it would have to be told about and none of them can fail.
  * Emitted after close_active(), so the lifecycle is closed when a client
  * receives it.
+ *
+ * @param ral The RAL instance.
+ * @param status The transmission's outcome.
  */
 static void emit_tx_end(struct rstx_ral *ral, enum rstx_ral_status status)
 {
@@ -57,10 +72,16 @@ static void emit_tx_end(struct rstx_ral *ral, enum rstx_ral_status status)
 	rstx_ral_emit(ral, &evt);
 }
 
-/*
+/**
+ * @brief Emit the reception's end event.
+ *
  * The reception's outcome and the PTA it locked on: the event carries
  * `command_status` and `t_rx` and nothing beside them, the cipher's
  * verdict being one of the statuses.
+ *
+ * @param ral The RAL instance.
+ * @param status The reception's outcome.
+ * @param t_rx The PTA the reception locked on.
  */
 static void emit_rx_end(struct rstx_ral *ral, enum rstx_ral_status status,
 			rstx_ral_instant_t t_rx)
@@ -76,12 +97,18 @@ static void emit_rx_end(struct rstx_ral *ral, enum rstx_ral_status status,
 	rstx_ral_emit(ral, &evt);
 }
 
-/*
+/**
+ * @brief Start a schedule's intake from IDLE with no nonce.
+ *
  * A schedule is taken into intake only from IDLE: one issued while a
  * command is active is rejected for the state, and so is one issued
  * while the instance sleeps. The operation starts with no nonce: nothing
  * of an earlier command's is carried into it. Nor with anything
  * deciphered or held back of an earlier reception's frame.
+ *
+ * @param ral The RAL instance.
+ * @return False where the RAL is not IDLE, and the schedule is rejected for the
+ *         state.
  */
 static bool nonce_begin(struct rstx_ral *ral)
 {
@@ -97,19 +124,25 @@ static bool nonce_begin(struct rstx_ral *ral)
 	return true;
 }
 
-/*
+/**
+ * @brief Release the operation's nonce.
+ *
  * The operation's nonce is released before its terminal event and after
- * its last cipher use, so it stays committed until that event;
- * what it committed is no command's after it, because every intake
- * starts from none (nonce_begin). The nonce's octets are not left behind
- * in the instance either.
+ * its last cipher use, so it stays committed until that event; what it
+ * committed is no command's after it, because every intake starts from
+ * none (nonce_begin). The nonce's octets are not left behind in the
+ * instance either.
+ *
+ * @param ral The RAL instance.
  */
 static void nonce_release(struct rstx_ral *ral)
 {
 	memset(ral->op_nonce, 0, sizeof(ral->op_nonce));
 }
 
-/*
+/**
+ * @brief Commit the active scheduling command's nonce.
+ *
  * Commit the active scheduling command's nonce, implicitly at its intake
  * or through `RAL_Nonce_Commit_Command`: the memory its `nonce`
  * parameter references is read here and not before, and what is read is
@@ -117,6 +150,8 @@ static void nonce_release(struct rstx_ral *ral)
  * A RAL that has no cipher has a `nonceSize` of zero and reads nothing,
  * and an operation given no nonce commits none - one whose partition is
  * protected ended ERROR_NONCE_REQUIRED at its acceptance.
+ *
+ * @param ral The RAL instance.
  */
 static void nonce_commit_read(struct rstx_ral *ral)
 {
@@ -127,7 +162,51 @@ static void nonce_commit_read(struct rstx_ral *ral)
 	}
 }
 
-/*
+/**
+ * @brief Return the active transmission's buffer where its frame is composed.
+ *
+ * Return the active transmission's buffer ahead of its end event where
+ * the octets are no longer required for it: a protected transmission
+ * whose cipher has run over the whole frame content with its nonce
+ * committed, so the frame and its integrity code are composed where the
+ * port transmits from and nothing of `buffer_data` is read again. A
+ * plain transmission airs from `buffer_data` to its last octet and has
+ * no such instant, and a run that failed composed nothing.
+ *
+ * Called once the event with which a command that ran the cipher
+ * reports its own outcome - the schedule's ACCEPTED, or the data
+ * commit's or the nonce commit's end event - has been delivered, a
+ * command issued from inside it answered first, with `composed` saying
+ * whether that command's own run completed the frame, so the return
+ * follows the command that composed it and no other: a command issued
+ * from inside that event runs no cipher over a frame already composed,
+ * and returns nothing. The return is due from that run until it is
+ * emitted or the transmission closes, so a cancel issued from inside
+ * the event ends it with the transmission, and a transmission scheduled
+ * there and composed by its own intake has emitted its own before this
+ * one is read. Emitted once; from it on the transmission owns no octet
+ * (rstx_ral_buffer_owned).
+ *
+ * @param ral The RAL instance.
+ * @param composed Whether the command just reported completed the frame.
+ */
+static void tx_release_if_composed(struct rstx_ral *ral, bool composed)
+{
+	struct rstx_ral_event evt = {
+		.id = RSTX_RAL_EVT_TX_BUFFER_RELEASED,
+	};
+
+	if (!composed || !ral->tx_release_due) {
+		return;
+	}
+	ral->tx_release_due = false;
+	ral->tx_released = true;
+	rstx_ral_emit(ral, &evt);
+}
+
+/**
+ * @brief Release the active command's internal state.
+ *
  * Release the active command's internal state: PENDING/RUNNING -> IDLE.
  * The lifecycle closes for a CLIENT at the terminal event this
  * precedes: the RAL emits nothing of its own from here, and the one
@@ -144,11 +223,15 @@ static void nonce_commit_read(struct rstx_ral *ral)
  * closing path reports anything about them. Nor is there a length to
  * put back: the seal never writes `psdu_length`, which holds the
  * length the client set for the whole lifecycle.
+ *
+ * @param ral The RAL instance.
  */
 static void close_active(struct rstx_ral *ral)
 {
 	ral->state = RSTX_RAL_STATE_IDLE;
 	ral->refusal = RSTX_RAL_SUCCESS;
+	ral->tx_release_due = false;
+	ral->tx_released = false;
 	ral->rx_awaiting = false;
 	/* Data events a reception held back for its nonce are not emitted
 	 * after it closes: their range was never made plain, and nothing
@@ -158,11 +241,15 @@ static void close_active(struct rstx_ral *ral)
 	ral->active_packet = NULL;
 }
 
-/*
+/**
+ * @brief Abort the armed or running radio operation.
+ *
  * Abort the armed or running radio operation. The barrier drops any
  * outcome callback the port raises synchronously from op_abort(): after
  * a decided abort, only the caller-chosen terminal event may close the
- * lifecycle (ral-executor.md cancel note).
+ * lifecycle (ral-execution-service.md cancel note).
+ *
+ * @param ral The RAL instance.
  */
 static void abort_op(struct rstx_ral *ral)
 {
@@ -171,12 +258,18 @@ static void abort_op(struct rstx_ral *ral)
 	ral->cancel_pending = false;
 }
 
-/*
+/**
+ * @brief The stored transmit calibration.
+ *
  * The stored transmit calibration, the unsigned term the transmit
  * intake bound carries: the port starts the transmission that much
  * earlier where it arms, so the bound that admits a target has to
  * account for it too. A port serving no such attribute applies none,
- * so the term is zero where the read is refused.
+ * so the term is zero where the read is refused, whatever the
+ * refusing reader wrote.
+ *
+ * @param ral The RAL instance.
+ * @return The port's transmit offset, or 0 where it serves none.
  */
 static uint32_t tx_calibration(const struct rstx_ral *ral)
 {
@@ -191,18 +284,25 @@ static uint32_t tx_calibration(const struct rstx_ral *ral)
 	return value;
 }
 
-/*
+/**
+ * @brief The lead a schedule's target must lie ahead of now.
+ *
  * Intake timing rule for both schedule commands: the target instant
- * must lie at or beyond now + min_schedule_lead, wraparound-safe, the
- * transmit lead increased by the calibration the port will apply at
- * the arm - a stored transmit offset starts the transmission earlier
- * and lengthens the lead a command must give by exactly its value -
- * and the receive command carries no such term. The bound never drops
- * below one tick, so a target not strictly ahead of this sample is
- * refused even where the port declares no lead: "in the past" is the
- * signed difference over the counter's width from this one sample of
- * now, so a target half a period or more ahead is computed as in the
- * past and refused with the rest (the far half of the bound).
+ * must lie at or beyond now + min_schedule_lead, wraparound-safe ("too
+ * close in the future" bound), the transmit lead increased by the
+ * calibration the port will apply at the arm - a stored transmit offset
+ * starts the transmission earlier and lengthens the lead a command must
+ * give by exactly its value - and the receive command carries no such
+ * term. The bound never drops below one tick, so a target not strictly
+ * ahead of this sample is refused even where the port declares no lead:
+ * "in the past" is the signed difference over the counter's width from
+ * this one sample of now, so a target half a period or more ahead is
+ * computed as in the past and refused with the rest (the far half of
+ * the bound).
+ *
+ * @param ral The RAL instance.
+ * @param calibration The transmit calibration, 0 for a reception.
+ * @return The lead in ticks, at least 1.
  */
 static rstx_ral_instant_diff_t intake_lead(const struct rstx_ral *ral,
 					   uint32_t calibration)
@@ -217,6 +317,14 @@ static rstx_ral_instant_diff_t intake_lead(const struct rstx_ral *ral,
 	return bound;
 }
 
+/**
+ * @brief Whether a schedule's target meets the intake timing rule.
+ *
+ * @param ral The RAL instance.
+ * @param target The target instant.
+ * @param calibration The transmit calibration, 0 for a reception.
+ * @return True where the target lies at least the intake lead ahead of now.
+ */
 static bool schedule_target_ok(const struct rstx_ral *ral,
 			       rstx_ral_instant_t target, uint32_t calibration)
 {
@@ -237,7 +345,14 @@ static bool schedule_target_ok(const struct rstx_ral *ral,
  */
 uint64_t rstx_ral_tx_schedule_lead(const struct rstx_ral *ral)
 {
-	rstx_ral_instant_diff_t lead = intake_lead(ral, tx_calibration(ral));
+	/* The port's reader is called while no operation is active, as its
+	 * contract states (`conf_read`, ral_port.h); while one is, the
+	 * calibration is the one read at that operation's intake, which no
+	 * Set can have changed since, a Set being refused while an
+	 * operation is active. */
+	uint32_t calibration = rstx_ral_has_active(ral) ?
+			       ral->tx_calibration : tx_calibration(ral);
+	rstx_ral_instant_diff_t lead = intake_lead(ral, calibration);
 
 	/* Both terms are 32-bit, so the whole sum fits the result: a
 	 * stored offset near the top of its range is served as the lead
@@ -256,35 +371,43 @@ uint64_t rstx_ral_tx_schedule_lead(const struct rstx_ral *ral)
  * deadlines in time extended over the operation rather than as signed
  * differences that half a period would invert.
  */
-/*
+/**
+ * @brief Record the positions a reception lists as a map.
+ *
  * The positions a reception lists, recorded as a map and held to the
  * parameter's Valid Range - "Unique non-negative octet indexes, lower
  * than `PHY_MAX_PSDU_LENGTH - F`": a position at or past that bound
  * names an octet of no frame content, the FCS a PSDU of the PHY ends
- * with or beyond, and a position listed twice is not a set. An index
- * of this binding is unsigned, so every one is non-negative. Any
- * number of positions is carried; the map is built in the caller's
- * frame so a refused set leaves the active reception's record alone.
+ * with or beyond, and a position listed twice is not a set; either is
+ * rejection item 5. An index of this binding is unsigned, so every one
+ * is non-negative. Any number of positions is carried; the map is built
+ * in the caller's frame so a refused set leaves the active reception's
+ * record alone.
+ *
+ * @param port The bound port.
+ * @param params The reception's parameters.
+ * @param map Set to the map of the listed positions.
+ * @return False where the list is outside the parameter's Valid Range.
  */
 static bool rx_triggers_take(const struct rstx_ral_port *port,
 			     const struct rstx_ral_rx_params *params,
-			     uint8_t map[RSTX_RAL_PSDU_POSITIONS / 8U])
+			     uint8_t map[RSTX_RAL_PSDU_POSITIONS / RSTX_RAL_TRIGGER_MAP_BITS])
 {
-	memset(map, 0, RSTX_RAL_PSDU_POSITIONS / 8U);
+	memset(map, 0, RSTX_RAL_PSDU_POSITIONS / RSTX_RAL_TRIGGER_MAP_BITS);
 	if (params->psdu_trigger_count != 0U &&
 	    params->psdu_trigger_indexes == NULL) {
 		return false;
 	}
 	for (uint16_t i = 0; i < params->psdu_trigger_count; i++) {
 		uint16_t idx = params->psdu_trigger_indexes[i];
-		uint8_t bit = (uint8_t)(1U << (idx % 8U));
+		uint8_t bit = (uint8_t)(1U << (idx % RSTX_RAL_TRIGGER_MAP_BITS));
 
 		if ((uint32_t)idx + port->psdu_fcs_octets >=
 			    port->phy_max_psdu_length ||
-		    (map[idx / 8U] & bit) != 0U) {
+		    (map[idx / RSTX_RAL_TRIGGER_MAP_BITS] & bit) != 0U) {
 			return false;
 		}
-		map[idx / 8U] |= bit;
+		map[idx / RSTX_RAL_TRIGGER_MAP_BITS] |= bit;
 	}
 	return true;
 }
@@ -298,8 +421,8 @@ uint16_t rstx_ral_port_rx_trigger_next(const struct rstx_ral *ral,
 	uint16_t idx = from;
 
 	while (idx < RSTX_RAL_PSDU_POSITIONS) {
-		uint8_t bits = (uint8_t)(ral->rx_trigger_map[idx / 8U] >>
-					 (idx % 8U));
+		uint8_t bits = (uint8_t)(ral->rx_trigger_map[idx / RSTX_RAL_TRIGGER_MAP_BITS] >>
+					 (idx % RSTX_RAL_TRIGGER_MAP_BITS));
 
 		if (bits != 0U) {
 			while ((bits & 1U) == 0U) {
@@ -308,7 +431,7 @@ uint16_t rstx_ral_port_rx_trigger_next(const struct rstx_ral *ral,
 			}
 			return idx;
 		}
-		idx = (uint16_t)((idx / 8U + 1U) * 8U);
+		idx = (uint16_t)((idx / RSTX_RAL_TRIGGER_MAP_BITS + 1U) * RSTX_RAL_TRIGGER_MAP_BITS);
 	}
 	return RSTX_RAL_PSDU_POSITIONS;
 }
@@ -328,7 +451,7 @@ int rstx_ral_init(struct rstx_ral *ral, const struct rstx_ral_port *port,
 	 * no difference there. Refusing here is what lets every layer
 	 * above take the width as given. */
 	if (port->tick_counter_width == 0U ||
-	    port->tick_counter_width > 64U) {
+	    port->tick_counter_width > RSTX_RAL_INSTANT_BITS) {
 		return -1;
 	}
 
@@ -386,12 +509,16 @@ int rstx_ral_rx_schedule(struct rstx_ral *ral,
 {
 	const struct rstx_ral_port *port = ral->port;
 	bool nonce_attempt = nonce_begin(ral);
-	uint8_t trig_map[RSTX_RAL_PSDU_POSITIONS / 8U];
+	uint8_t trig_map[RSTX_RAL_PSDU_POSITIONS / RSTX_RAL_TRIGGER_MAP_BITS];
 
 	if (!nonce_attempt || params == NULL ||
 	    params->packet == NULL || params->packet->buffer_data == NULL) {
 		goto reject;
 	}
+	/* The transmit calibration as the port holds it, read while no
+	 * operation is active, for the lead query to serve while this one
+	 * is. */
+	ral->tx_calibration = tx_calibration(ral);
 	/*
 	 * Rejection item 3: a reception names a buffer whose partition was
 	 * declared, on every RAL, an unsecured buffer included - the
@@ -403,11 +530,17 @@ int rstx_ral_rx_schedule(struct rstx_ral *ral,
 	}
 	/*
 	 * Rejection item 4, the receive twin of the transmit one: the
-	 * longest PSDU the reception is declared for, together with the
-	 * MIC of `micSize` octets a protected frame carries behind it, may
-	 * not exceed the PHY's maximum.
+	 * longest PSDU the reception is declared for, together with the MIC
+	 * of `micSize` octets a protected frame carries behind it, may not
+	 * exceed the PHY's maximum. The length is the one the partition was
+	 * declared at (`partition_psdu_len`), the record the reception is
+	 * measured against, stored against and delivered into, whatever the
+	 * caller or an earlier reception wrote into the field since. A
+	 * protected declaration was measured against the width `micSize`
+	 * held then, so for it this refuses a width written since; an
+	 * unprotected one is measured here alone.
 	 */
-	if ((uint32_t)params->packet->psdu_length +
+	if ((uint32_t)params->packet->partition_psdu_len +
 	    rstx_ral_port_mic_len(ral, params->packet) >
 	    port->phy_max_psdu_length) {
 		goto reject;
@@ -432,9 +565,13 @@ int rstx_ral_rx_schedule(struct rstx_ral *ral,
 	ral->state = RSTX_RAL_STATE_PENDING;
 	ral->active_cmd = RSTX_RAL_CMD_RX_SCHEDULE;
 	ral->active_packet = params->packet;
+	/* The partition the frame is measured against and delivered into,
+	 * which the range commands read for this buffer until the terminal
+	 * event. */
+	rstx_ral_buffer_rx_record(ral, params->packet);
 	/* All of buffer_data is the RAL's from here until the terminal
 	 * event, and nothing has been reported ready yet
-	 * (ral-buffer-manager.md "Ownership of Buffer Data"). */
+	 * (ral-buffer-manager-service.md "Ownership of Buffer Data"). */
 	ral->rx_available_until = 0U;
 	ral->rx_params = *params;
 	/* The set lives on as the RAL's map; the caller's list is read
@@ -447,15 +584,16 @@ int rstx_ral_rx_schedule(struct rstx_ral *ral,
 	ral->nonce_ref = params->nonce;
 
 	/*
-	 * The second item of the protected list: a protected reception
-	 * whose `nonce` is undefined - a null reference in this binding -
-	 * ends ERROR_NONCE_REQUIRED, and it ends at once, after ACCEPTED
-	 * and before the command returns, with nothing armed: no later
-	 * command can supply the parameter, so a frame received for it could
-	 * never be checked. A cancel from inside ACCEPTED closes it CANCELLED
-	 * and clears `refusal`, which is what the check after the emission
-	 * reads; a reception over the unsecured partition is not refused for
-	 * want of a nonce it does not use.
+	 * The second item of the protected list: a protected reception whose
+	 * `nonce` is undefined - a null reference in this binding - ends
+	 * ERROR_NONCE_REQUIRED, and it ends at once, after ACCEPTED and before
+	 * the command returns, with nothing armed: no later command can supply
+	 * the parameter, so a frame received for it could never be checked. A
+	 * cancel from inside ACCEPTED closes it CANCELLED and clears
+	 * `refusal`, which is what the check after the emission reads, so
+	 * ERROR_NONCE_REQUIRED is then not emitted; a reception over the
+	 * unsecured partition is not refused for want of a nonce it does not
+	 * use.
 	 */
 	if (rstx_ral_port_secured(params->packet) && params->nonce == NULL) {
 		ral->refusal = RSTX_RAL_ERROR_NONCE_REQUIRED;
@@ -480,15 +618,14 @@ int rstx_ral_rx_schedule(struct rstx_ral *ral,
 	}
 
 	/*
-	 * Arm the radio operation BEFORE emitting ACCEPTED: the
-	 * upper layer may issue rstx_ral_cancel() from inside the
-	 * synchronous ACCEPTED callback, and a cancel of a PENDING command
-	 * aborts its operation, so the operation has to be armed by then.
-	 * An arm failure (e.g. the target was missed between intake
-	 * validation and the arm on hardware) is the target too close to
-	 * arm, rejected at intake: no lifecycle was opened, so RxEnd's
-	 * closed status range (which has no FAILURE value) is never
-	 * violated.
+	 * Arm the radio operation BEFORE emitting ACCEPTED: the upper
+	 * layer may issue rstx_ral_cancel() from inside the synchronous
+	 * ACCEPTED callback, and a cancel of a PENDING command aborts its
+	 * operation, so the operation has to be armed by then. An arm
+	 * failure (e.g. the target was missed between intake validation
+	 * and the arm on hardware) is the target too close to arm,
+	 * rejected at intake: no lifecycle was opened, so RxEnd's closed
+	 * status range (which has no FAILURE value) is never violated.
 	 */
 	if (port->ops->rx_arm(port, params->packet, &ral->rx_params) != 0) {
 		close_active(ral);
@@ -511,12 +648,16 @@ int rstx_ral_tx_schedule(struct rstx_ral *ral,
 	const struct rstx_ral_port *port = ral->port;
 	const struct rstx_ral_packet_buffer *packet;
 	enum rstx_ral_status refusal;
+	bool composed = false;
 	bool nonce_attempt = nonce_begin(ral);
 
 	if (!nonce_attempt || params == NULL ||
 	    params->packet == NULL) {
 		goto reject;
 	}
+	/* The calibration the intake bound below applies, read while no
+	 * operation is active and kept for the lead query. */
+	ral->tx_calibration = tx_calibration(ral);
 	packet = params->packet;
 	/*
 	 * Rejection item 3: a transmission names a buffer whose partition
@@ -529,31 +670,36 @@ int rstx_ral_tx_schedule(struct rstx_ral *ral,
 	 * Rejection item 4: the complete on-air PSDU - `psdu_length` and,
 	 * for a protected partition, the MIC of `micSize` octets the port
 	 * airs after it - may not exceed the PHY's maximum, on every PHY.
-	 * `micSize` cannot change while the command is PENDING or
-	 * RUNNING, so this is the length the port arms for and the seal
-	 * produces. The buffer's extent is the PSDU's own: the MIC is not
-	 * one of the three regions and `psdu_length` does not count it,
-	 * and the seal writes it where the port transmits from rather
-	 * than into `buffer_data`.
+	 * `micSize` cannot change while the command is PENDING or RUNNING,
+	 * so this is the length the port arms for and the seal produces.
+	 * Rejection item 6 bounds the same length by the octets
+	 * `buffer_data` holds from the `psdu` reference on: the tailroom
+	 * is where a MIC can be accommodated, so a protected PSDU leaves
+	 * `micSize` octets of it, although this RAL's seal writes the MIC
+	 * where the port transmits from rather than into `buffer_data`.
 	 */
 	if (packet->buffer_data == NULL ||
 	    (uint32_t)packet->psdu_length +
 	    rstx_ral_port_mic_len(ral, packet) > port->phy_max_psdu_length ||
-	    packet->psdu_length > rstx_ral_psdu_room(packet)) {
+	    (uint32_t)packet->psdu_length + rstx_ral_port_mic_len(ral, packet) >
+	    rstx_ral_psdu_room(packet)) {
 		goto reject;
 	}
 	/*
-	 * The floor beside that ceiling. Where the bound PHY counts a frame
-	 * check sequence inside its PSDU, the PSDU's last octets ARE that
-	 * sequence, and the port computes them; a PSDU shorter than the
-	 * sequence has no place for it, so no frame of that length exists
-	 * on the PHY. Refused here, where the command can say so, as the
-	 * ceiling is.
+	 * Rejection item 5, the floor beside that ceiling: a `psdu_length`
+	 * less than `F`, on every partition. Where the bound PHY counts a
+	 * frame check sequence inside its PSDU, the PSDU's last octets ARE
+	 * that sequence, and the port computes them; a PSDU shorter than the
+	 * sequence has no place for it, so no frame of that length exists on
+	 * the PHY, and no port is armed for one, its frame content
+	 * `psdu_length - F` having no value. A protected partition's cipher
+	 * failure for a PSDU too short for its clear regions is reached from
+	 * `F` upward.
 	 */
 	if (packet->psdu_length < rstx_ral_psdu_fcs_len(ral)) {
 		goto reject;
 	}
-	if (!schedule_target_ok(ral, params->tx_at, tx_calibration(ral))) {
+	if (!schedule_target_ok(ral, params->tx_at, ral->tx_calibration)) {
 		goto reject;
 	}
 	/*
@@ -567,6 +713,23 @@ int rstx_ral_tx_schedule(struct rstx_ral *ral,
 
 	ral->active_cmd = RSTX_RAL_CMD_TX_SCHEDULE;
 	ral->active_packet = params->packet;
+	/*
+	 * The transmission's own record of its buffer, as the rejection list
+	 * just judged it. The Buffer Manager still accepts a declaration for
+	 * the buffer until its first commit, an operation owning only what it
+	 * has committed, and that declaration sets the client's fields; the
+	 * transmission is protected according to the partition declared
+	 * before the command was issued, so everything that serves it from
+	 * here on - the port, the cipher, the commit's translation, the late
+	 * status - reads this record and not the client's instance, and so
+	 * does a `psdu_length` the client writes into its instance meanwhile,
+	 * directly or by a declaration at another length, which leaves the
+	 * command unspecified and which this RAL answers with the length it
+	 * accepted. Ownership and the delete refusal still name the client's
+	 * instance through `active_packet`.
+	 */
+	ral->tx_packet = *packet;
+	packet = &ral->tx_packet;
 	/*
 	 * The commit position at acceptance: 0, or `C` - every
 	 * frame-content octet - where the packet is committed with the
@@ -587,8 +750,8 @@ int rstx_ral_tx_schedule(struct rstx_ral *ral,
 	 * command can supply the parameter. Otherwise a nonce committed
 	 * with the command is committed here.
 	 *
-	 * Then the transmission is armed - before emitting ACCEPTED, an
-	 * arm failure rejecting at intake (see rx_schedule above) - and only
+	 * Then the transmission is armed - before emitting ACCEPTED, an arm
+	 * failure rejecting at intake (see rx_schedule above) - and only
 	 * then does the intake run the cipher over what came with the
 	 * command: the clear octets of a frame content committed with it,
 	 * and, where the nonce is committed with it too, the cipher over
@@ -598,9 +761,10 @@ int rstx_ral_tx_schedule(struct rstx_ral *ral,
 	 * content is to be committed explicitly. Armed FIRST, because the
 	 * cipher takes time and the arm is due at the instant the target
 	 * leaves it: a cipher ahead of the arm would spend the lead the
-	 * schedule gave, and a transmission given exactly
+	 * schedule gave, and a transmission given exactly the lead the
+	 * transmit intake requires - with no transmit calibration stored,
 	 * `radioSchedulingLead`, the lead the attribute states for every
-	 * partition, would be refused for the size of its frame. The cipher
+	 * partition - would be refused for the size of its frame. The cipher
 	 * runs while the transmission is PENDING, and the port puts on air
 	 * only what it holds final where it transmits from, so the cipher
 	 * may still be running when the radio starts. What is still to be
@@ -619,7 +783,8 @@ int rstx_ral_tx_schedule(struct rstx_ral *ral,
 	 * one closing event every accepted command has. A cancel from
 	 * inside ACCEPTED closes it CANCELLED and clears `refusal`, and so
 	 * does a nested schedule's own closing, which is what the check
-	 * after the emission reads.
+	 * after the emission reads; the refusal's status is then not
+	 * emitted.
 	 */
 	if (rstx_ral_port_secured(packet) && params->nonce == NULL) {
 		refusal = RSTX_RAL_ERROR_NONCE_REQUIRED;
@@ -628,12 +793,12 @@ int rstx_ral_tx_schedule(struct rstx_ral *ral,
 			nonce_commit_read(ral);
 		}
 		ral->state = RSTX_RAL_STATE_PENDING;
-		if (port->ops->tx_arm(port, params->packet,
+		if (port->ops->tx_arm(port, packet,
 				      params->tx_at) != 0) {
 			close_active(ral);
 			goto reject;
 		}
-		refusal = rstx_ral_crypto_seal(ral);
+		refusal = rstx_ral_crypto_seal(ral, &composed);
 		if (refusal != RSTX_RAL_SUCCESS) {
 			abort_op(ral);
 		}
@@ -654,6 +819,10 @@ int rstx_ral_tx_schedule(struct rstx_ral *ral,
 	}
 
 	emit_command_status(ral, RSTX_RAL_CMD_TX_SCHEDULE, RSTX_RAL_ACCEPTED);
+	/* Both inputs came with the command: the intake's run of the cipher
+	 * composed the whole frame, and the buffer goes back once the
+	 * acceptance has been delivered. */
+	tx_release_if_composed(ral, composed);
 	return rstx_ral_status_ret(RSTX_RAL_ACCEPTED);
 
 reject:
@@ -664,21 +833,32 @@ reject:
 	return rstx_ral_status_ret(RSTX_RAL_REJECTED);
 }
 
-/*
+/**
+ * @brief Translate a data commit's target into an offset into the PSDU.
+ *
  * The target position `t` of a data commit, and whether `until` lies
  * inside its valid range. Under `ABSOLUTE` `t = until`, and `until`
  * ranges over `[0, psdu_length - F]`; under a region value it ranges over
  * `[0, S]`, `S` the configured size of the named region, and `t` is
- * `until` plus the sizes of the regions ahead of it, translated through
- * the same regions the range commands translate through. A value outside
- * the enumeration names no region and leaves `until` no valid range at
- * all.
+ * `until` plus the sizes of the regions ahead of it, translated through,
+ * and `S` read from, the same regions the range commands translate
+ * through, as they stood when the transmission was accepted: a
+ * declaration accepted since does not apply to it. A value outside the
+ * enumeration names no region and leaves `until` no valid range at all.
+ *
+ * @param ral The RAL instance.
+ * @param addressing_mode The region the target is relative to, or absolute
+ *                        addressing.
+ * @param until The target the command was given.
+ * @param target Set to the offset into the PSDU.
+ * @return False where @p until is outside its valid range or the mode names no
+ *         region.
  */
 static bool commit_target(const struct rstx_ral *ral,
 			  enum rstx_ral_buffer_region addressing_mode,
 			  uint16_t until, uint16_t *target)
 {
-	const struct rstx_ral_packet_buffer *pb = ral->active_packet;
+	const struct rstx_ral_packet_buffer *pb = &ral->tx_packet;
 	uint16_t base = 0U;
 	uint16_t size = 0U;
 	bool named = true;
@@ -699,6 +879,7 @@ int rstx_ral_tx_data_commit(struct rstx_ral *ral,
 {
 	enum rstx_ral_status status;
 	enum rstx_ral_status seal = RSTX_RAL_SUCCESS;
+	bool composed = false;
 	uint16_t target = 0U;
 	struct rstx_ral_event evt = {
 		.id = RSTX_RAL_EVT_TX_DATA_COMMIT_END,
@@ -735,19 +916,19 @@ int rstx_ral_tx_data_commit(struct rstx_ral *ral,
 		 * absorbed into the integrity code, the commit that brings
 		 * the position to `C` taking the tag; where it is not, the
 		 * nonce commit runs the cipher over them. So the window
-		 * between this command and the transmission is where the
-		 * RAL applies security to these octets
-		 * (ral-buffer-manager.md "Coherence and the point of
+		 * between this command and the transmission is where the RAL
+		 * applies security to these octets
+		 * (ral-buffer-manager-service.md "Coherence and the point of
 		 * commit"), and each is ready by the deadline it is judged
 		 * at.
 		 *
 		 * The commit marks its octets and reports SUCCESS whatever
-		 * the cipher decides, which is the whole of its range.
-		 * A cipher that could not run is the transmission's
-		 * outcome rather than the commit's: the radio is disarmed
-		 * here, the cipher's status is held in `refusal` as an
-		 * intake's is, and the transmission ends with it right
-		 * after this command's end event.
+		 * the cipher decides, which is the whole of its range. A
+		 * cipher that could not run is the transmission's outcome
+		 * rather than the commit's: the radio is disarmed here,
+		 * the cipher's status is held in `refusal` as an intake's
+		 * is, and the transmission ends with it once this
+		 * command's end event has been delivered.
 		 *
 		 * A transmission already holding a refusal - one whose end
 		 * event is still being reported, at its acceptance or at
@@ -758,7 +939,7 @@ int rstx_ral_tx_data_commit(struct rstx_ral *ral,
 		 * nothing to abort.
 		 */
 		if (ral->refusal == RSTX_RAL_SUCCESS) {
-			seal = rstx_ral_crypto_seal(ral);
+			seal = rstx_ral_crypto_seal(ral, &composed);
 			if (seal != RSTX_RAL_SUCCESS) {
 				abort_op(ral);
 				ral->refusal = seal;
@@ -774,6 +955,11 @@ int rstx_ral_tx_data_commit(struct rstx_ral *ral,
 
 	evt.tx_data_commit_end.command_status = status;
 	rstx_ral_emit(ral, &evt);
+	/* After the command's own end event, what its run of the cipher
+	 * caused: the buffer's return where the run completed the
+	 * frame, or the transmission's end where it failed - never
+	 * both, a failed run having composed nothing. */
+	tx_release_if_composed(ral, composed);
 	if (seal != RSTX_RAL_SUCCESS && ral->refusal == seal) {
 		close_active(ral);
 		nonce_release(ral);
@@ -786,23 +972,28 @@ int rstx_ral_nonce_commit(struct rstx_ral *ral)
 {
 	enum rstx_ral_status status;
 	enum rstx_ral_status seal = RSTX_RAL_SUCCESS;
+	bool composed = false;
 	bool release = false;
 	struct rstx_ral_event evt = {
 		.id = RSTX_RAL_EVT_NONCE_COMMIT_END,
 	};
 
 	/*
-	 * The command's paragraphs in their order: no scheduling command
-	 * active, then a nonce already committed - implicitly or by an
-	 * earlier commit - and SUCCESS otherwise. It fails for no other
-	 * reason: a protected partition is not a condition of it, nor is a
-	 * RAL that has a cipher, nor a nonce the operation was given.
+	 * The command's paragraphs in their order, the first that applies
+	 * deciding: a nonce already committed - implicitly or by an earlier
+	 * commit - then no scheduling command active, and SUCCESS otherwise.
+	 * A nonce is committed only for the operation of the command that is
+	 * active: it is not retained in committed state across commands, and
+	 * `nonce_committed` is cleared only when the next schedule is taken
+	 * in, so it is read only while a command is active. It fails for no
+	 * other reason: a protected partition is not a condition of it, nor
+	 * is a RAL that has a cipher, nor a nonce the operation was given.
 	 * "Active" is the state the data commit reads.
 	 */
-	if (!rstx_ral_has_active(ral)) {
-		status = RSTX_RAL_ERROR_NOT_ALLOWED;
-	} else if (ral->nonce_committed) {
+	if (rstx_ral_has_active(ral) && ral->nonce_committed) {
 		status = RSTX_RAL_ERROR_NONCE_ALREADY_COMMITTED;
+	} else if (!rstx_ral_has_active(ral)) {
+		status = RSTX_RAL_ERROR_NOT_ALLOWED;
 	} else {
 		status = RSTX_RAL_SUCCESS;
 		nonce_commit_read(ral);
@@ -817,11 +1008,12 @@ int rstx_ral_nonce_commit(struct rstx_ral *ral)
 			/*
 			 * The commit position at this instant: the octets
 			 * before it had their pair completed by this nonce,
-			 * and those after it will have theirs completed by the
-			 * commit of each - which decides whose deadline a
-			 * cipher outpaced by the radio has missed.
+			 * and those after it will have theirs completed by
+			 * the commit of each - which decides whose deadline
+			 * a cipher outpaced by the radio has missed.
 			 */
 			ral->tx_nonce_pos = ral->commit_pos;
+			ral->tx_nonce_explicit = true;
 			/*
 			 * The nonce's commit runs the cipher over everything
 			 * committed before it, taking the tag where the frame
@@ -829,13 +1021,13 @@ int rstx_ral_nonce_commit(struct rstx_ral *ral)
 			 * whatever the cipher decides, as a data commit does:
 			 * a cipher that could not run is the transmission's
 			 * outcome, held in `refusal` with the radio disarmed
-			 * and reported on the transmission's end event right
-			 * after this command's. A transmission already closing
-			 * with a refusal runs no cipher.
+			 * and reported on the transmission's end event once
+			 * this command's has been delivered. A transmission
+			 * already closing with a refusal runs no cipher.
 			 */
 			if (ral->refusal == RSTX_RAL_SUCCESS &&
 			    ral->active_packet != NULL) {
-				seal = rstx_ral_crypto_seal(ral);
+				seal = rstx_ral_crypto_seal(ral, &composed);
 				if (seal != RSTX_RAL_SUCCESS) {
 					abort_op(ral);
 					ral->refusal = seal;
@@ -846,6 +1038,11 @@ int rstx_ral_nonce_commit(struct rstx_ral *ral)
 
 	evt.nonce_commit_end.command_status = status;
 	rstx_ral_emit(ral, &evt);
+	/* The nonce completed a frame committed in full: the buffer goes
+	 * back once this command's end event has been delivered; a run
+	 * that failed composed nothing and ends the transmission
+	 * instead. */
+	tx_release_if_composed(ral, composed);
 	if (seal != RSTX_RAL_SUCCESS && ral->refusal == seal) {
 		close_active(ral);
 		nonce_release(ral);
@@ -854,12 +1051,13 @@ int rstx_ral_nonce_commit(struct rstx_ral *ral)
 	/*
 	 * What this commit lets a reception report comes after the commit's
 	 * own end event, the order the transmission's end keeps above: the
-	 * command is answered before anything it caused is reported.
-	 * First the data events held back for the nonce, their ranges
-	 * deciphered now, then the frame held for it, checked and
-	 * concluded. A client may have cancelled the reception from inside
-	 * any of those events, which closed it and cleared the hold, so the
-	 * hold is read again rather than assumed.
+	 * command is answered before anything it caused is reported. First
+	 * the data events held back for the nonce, their ranges deciphered
+	 * now, then the frame held for it, checked and concluded. A client
+	 * may have cancelled the reception from inside any of those events,
+	 * and the cipher may have failed on a range one of them reports,
+	 * which ends the reception there; either closed it and cleared the
+	 * hold, so the hold is read again rather than assumed.
 	 */
 	if (status == RSTX_RAL_SUCCESS &&
 	    ral->active_cmd == RSTX_RAL_CMD_RX_SCHEDULE) {
@@ -887,8 +1085,8 @@ int rstx_ral_preschedule(struct rstx_ral *ral, enum rstx_ral_cmd_id command_id,
 		status = RSTX_RAL_ERROR_INVALID_PARAMETER;
 	}
 
-	/* The hint itself is unused, whichever command it names; no
-	 * state transition. */
+	/* The hint itself is unused, whichever command it names, one
+	 * outside the parameter's range included; no state transition. */
 	(void)command_id;
 	evt.preschedule_end.command_status = status;
 	rstx_ral_emit(ral, &evt);
@@ -1027,42 +1225,107 @@ uint16_t rstx_ral_port_tx_commit_position(const struct rstx_ral *ral)
 	return ral->commit_pos;
 }
 
+/**
+ * @brief Whether a status is in the receive end event's Valid Range.
+ *
+ * The Valid Ranges of the two schedule commands' end events. A port is
+ * no part of the specification, so what it reports is held to them
+ * rather than trusted to them: an outcome a range does not carry is
+ * collapsed onto one it does.
+ *
+ * @param status The status a port reported.
+ * @return True where the range carries it.
+ */
+static bool rx_end_in_range(enum rstx_ral_status status)
+{
+	switch (status) {
+	case RSTX_RAL_SUCCESS:
+	case RSTX_RAL_CANCELLED:
+	case RSTX_RAL_ERROR_DETECTION_TIMEOUT:
+	case RSTX_RAL_ERROR_PTA_TIMEOUT:
+	case RSTX_RAL_ERROR_FRAME_TIMEOUT:
+	case RSTX_RAL_ERROR_FRAME_REJECTED:
+	case RSTX_RAL_ERROR_FRAME_CORRUPTED:
+	case RSTX_RAL_ERROR_NONCE_REQUIRED:
+	case RSTX_RAL_ERROR_NOT_AUTHENTICATED:
+	case RSTX_RAL_ERROR_DECRYPTION_FAILED:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/**
+ * @brief Whether a status is in the transmit end event's Valid Range.
+ *
+ * @param status The status a port reported.
+ * @return True where the range carries it.
+ */
+static bool tx_end_in_range(enum rstx_ral_status status)
+{
+	switch (status) {
+	case RSTX_RAL_SUCCESS:
+	case RSTX_RAL_CANCELLED:
+	case RSTX_RAL_ERROR_TX_DATA_LATE:
+	case RSTX_RAL_ERROR_NONCE_REQUIRED:
+	case RSTX_RAL_ERROR_NONCE_LATE:
+	case RSTX_RAL_ERROR_ENCRYPTION_FAILED:
+		return true;
+	default:
+		return false;
+	}
+}
+
 void rstx_ral_port_on_tx_done(struct rstx_ral *ral, enum rstx_ral_status status)
 {
 	if (ral->cancel_pending || !rstx_ral_has_active(ral) ||
 	    ral->active_cmd != RSTX_RAL_CMD_TX_SCHEDULE) {
 		return;
 	}
+	/* A frame that did not go on air whole at its instant, which is
+	 * what the transmit range's ERROR_TX_DATA_LATE says. */
+	if (!tx_end_in_range(status)) {
+		status = RSTX_RAL_ERROR_TX_DATA_LATE;
+	}
 	close_active(ral);
 	nonce_release(ral);
 	emit_tx_end(ral, status);
 }
 
-/*
+/**
+ * @brief The status of a transmission its port stopped late.
+ *
  * The status of a transmission its port stopped with the octets from
  * `octet` up to `due_end` due and not final, holding the commit position
  * `commit_pos` when it did (rstx_ral_port_on_tx_late).
  *
  * Each due octet missed one input's deadline. One not committed missed
- * the data commit's, whether or not the nonce was committed;
- * on a protected transmission the integrity code behind the frame
- * content is committed once the whole frame content is. A committed
- * clear octet needs no nonce, and one not final was being placed by the
- * commit that committed it, so that commit was late. A committed octet
- * the cipher produces needs the nonce, and with none committed it missed
- * the nonce's deadline. With the nonce committed the cipher was
- * outpaced, which is a deadline missed by the input that completed the
- * octet's pair last: the nonce's where the octet was committed before
- * the nonce, the data commit's where it was committed after it or both
- * came with the command. Where the due octets missed deadlines of both
- * kinds the status is the data deadline's, which the document states
- * first, ahead of the protected list.
+ * the data commit's, whether or not the nonce was committed; on a
+ * protected transmission the integrity code behind the frame content is
+ * committed once the whole frame content is. A committed clear octet
+ * needs no nonce, and one not final was being placed by the commit that
+ * committed it, so that commit was late. A committed octet the cipher
+ * produces needs the nonce, and with none committed it missed the
+ * nonce's deadline. With the nonce committed the cipher was outpaced,
+ * which is a deadline missed by the input that completed the octet's
+ * pair last: the nonce's where the octet was committed before the nonce,
+ * the data commit's where it was committed after it or both came with
+ * the command. Where the due octets missed deadlines of both kinds the
+ * status is the data deadline's, which the document states first, ahead
+ * of the protected list. Which octets are clear is the accepted
+ * partition's, the one the cipher ran over.
+ *
+ * @param ral The RAL instance.
+ * @param octet The first octet due and not final.
+ * @param due_end The end of the due octets.
+ * @param commit_pos The commit position when the port stopped.
+ * @return ERROR_TX_DATA_LATE or ERROR_NONCE_LATE.
  */
 static enum rstx_ral_status tx_late_status(const struct rstx_ral *ral,
 					   uint16_t octet, uint16_t due_end,
 					   uint16_t commit_pos)
 {
-	const struct rstx_ral_packet_buffer *pb = ral->active_packet;
+	const struct rstx_ral_packet_buffer *pb = &ral->tx_packet;
 	const uint16_t end = rstx_ral_frame_content_len(ral, pb);
 	uint16_t clear;
 	uint16_t from;
@@ -1081,9 +1344,12 @@ static enum rstx_ral_status tx_late_status(const struct rstx_ral *ral,
 	if (!ral->nonce_committed) {
 		return RSTX_RAL_ERROR_NONCE_LATE;
 	}
-	if (due_end > end && ral->tx_nonce_pos < end) {
+	if (due_end > end &&
+	    (!ral->tx_nonce_explicit || ral->tx_nonce_pos < end)) {
 		/* The integrity code was due, and the frame content's last
-		 * commit came after the nonce. */
+		 * commit came after the nonce or with it, in the command - a
+		 * frame of no content being committed in full at its
+		 * acceptance. */
 		return RSTX_RAL_ERROR_TX_DATA_LATE;
 	}
 	from = (octet > ral->tx_nonce_pos) ? octet : ral->tx_nonce_pos;
@@ -1106,8 +1372,8 @@ void rstx_ral_port_on_tx_late(struct rstx_ral *ral, uint16_t octet,
 	}
 	/*
 	 * The port has stopped the radio at the octet's deadline, so
-	 * nothing of the frame from that octet on is on air: the abort
-	 * is done, and what is left is the end event with the deadline it
+	 * nothing of the frame from that octet on is on air: the abort is
+	 * done, and what is left is the end event with the deadline it
 	 * missed.
 	 */
 	status = tx_late_status(ral, octet, due_end, commit_pos);
@@ -1116,10 +1382,34 @@ void rstx_ral_port_on_tx_late(struct rstx_ral *ral, uint16_t octet,
 	emit_tx_end(ral, status);
 }
 
-/*
+void rstx_ral_port_on_tx_unstarted(struct rstx_ral *ral)
+{
+	if (ral->cancel_pending || !rstx_ral_has_active(ral) ||
+	    ral->active_cmd != RSTX_RAL_CMD_TX_SCHEDULE) {
+		return;
+	}
+	/*
+	 * The port can no longer start the transmission in time for its
+	 * PTA to be on air at `tx_at`, and a late transmission is never
+	 * started: nothing of the frame is on air, and the end event names
+	 * the commit deadline every octet then missed.
+	 */
+	close_active(ral);
+	nonce_release(ral);
+	emit_tx_end(ral, RSTX_RAL_ERROR_TX_DATA_LATE);
+}
+
+/**
+ * @brief Conclude the active reception with its outcome.
+ *
  * Conclude the active reception with the outcome its port reported: at
  * the port's report, or at the nonce commit that releases a frame held
  * for it.
+ *
+ * @param ral The RAL instance.
+ * @param status The outcome.
+ * @param t_rx The PTA the reception locked on.
+ * @param psdu_length The PSDU length on air.
  */
 static void rx_conclude(struct rstx_ral *ral, enum rstx_ral_status status,
 			rstx_ral_instant_t t_rx, uint16_t psdu_length)
@@ -1133,16 +1423,15 @@ static void rx_conclude(struct rstx_ral *ral, enum rstx_ral_status status,
 		uint16_t plain_len;
 
 		/*
-		 * The cipher runs before the terminal event, which is
-		 * the instant the lifecycle closes for a client:
-		 * close_active above released the internal state and
-		 * emitted nothing of the RAL's own, so no client can
-		 * date an instant at which the lifecycle is closed and
-		 * the verification is still outstanding: the cipher
-		 * backend is the one caller running there, and it issues
-		 * no RAL command (`struct rstx_ral_crypto_backend`). That
-		 * is what leaves the terminal
-		 * event carrying a verdict rather than a promise,
+		 * The cipher runs before the terminal event, which is the
+		 * instant the lifecycle closes for a client: close_active
+		 * above released the internal state and emitted nothing of
+		 * the RAL's own, so no client can date an instant at which
+		 * the lifecycle is closed and the verification is still
+		 * outstanding: the cipher backend is the one caller running
+		 * there, and it issues no RAL command (`struct
+		 * rstx_ral_crypto_backend`). That is what leaves the
+		 * terminal event carrying a verdict rather than a promise,
 		 * and the three regions plain when a client reads them from
 		 * inside it.
 		 */
@@ -1155,9 +1444,9 @@ static void rx_conclude(struct rstx_ral *ral, enum rstx_ral_status status,
 			 * The PacketBuffer names the PSDU's length, and a
 			 * reception that delivered one sets it to `W - M`
 			 * before the event that hands the buffer back, the
-			 * tag the RAL consumed not being the client's to read,
-			 * and its last non-empty region then ends with the
-			 * frame.
+			 * tag the RAL consumed not being the client's to
+			 * read, and its last non-empty region then ends
+			 * with the frame.
 			 */
 			rstx_ral_buffer_rx_delivered(ral, packet, plain_len);
 		}
@@ -1173,7 +1462,9 @@ static void rx_conclude(struct rstx_ral *ral, enum rstx_ral_status status,
 	emit_rx_end(ral, status, t_rx_out);
 }
 
-/*
+/**
+ * @brief Whether a reception refuses a frame for its length.
+ *
  * The lengths a reception does not accept, which end it
  * ERROR_FRAME_REJECTED: `W`, the complete on-air PSDU counting its MIC,
  * shorter than the MIC and the FCS, or `W - M` longer than the declared
@@ -1183,6 +1474,11 @@ static void rx_conclude(struct rstx_ral *ral, enum rstx_ral_status status,
  * (rstx_ral_port_mic_len). The declared length is the one
  * `Buffer_Configure_Regions` declared, whatever a client wrote into the
  * field since (`partition_psdu_len`).
+ *
+ * @param ral The RAL instance.
+ * @param packet The reception's PacketBuffer.
+ * @param air_len `W`, the frame's length on air.
+ * @return True where a length rule refuses the frame.
  */
 static bool rx_length_refused(const struct rstx_ral *ral,
 			      const struct rstx_ral_packet_buffer *packet,
@@ -1213,9 +1509,9 @@ void rstx_ral_port_on_rx_done(struct rstx_ral *ral, enum rstx_ral_status status,
 
 	/*
 	 * A frame that ended - whole, or with a check field that failed -
-	 * is measured against the declaration first. The length rules are
-	 * MUSTs where a data error's status is a SHOULD, so a frame both
-	 * refused for its length and damaged is refused; and one longer
+	 * is measured against the declaration first: a frame a length rule
+	 * refuses ends ERROR_FRAME_REJECTED whatever its check field, its
+	 * authentication check or its cipher would find; and one longer
 	 * than the declaration is stored no further than it, so no check
 	 * field over it could be taken at all (rstx_ral_port_rx_bound).
 	 */
@@ -1223,6 +1519,13 @@ void rstx_ral_port_on_rx_done(struct rstx_ral *ral, enum rstx_ral_status status,
 	     status == RSTX_RAL_ERROR_FRAME_CORRUPTED) &&
 	    rx_length_refused(ral, ral->active_packet, psdu_length)) {
 		status = RSTX_RAL_ERROR_FRAME_REJECTED;
+	}
+	/*
+	 * An outcome the receive range does not carry ends the reception as
+	 * one whose frame no client may read, delivering nothing.
+	 */
+	if (!rx_end_in_range(status)) {
+		status = RSTX_RAL_ERROR_FRAME_CORRUPTED;
 	}
 	/*
 	 * The fourth item of the protected list: the RAL uses no nonce that
@@ -1245,13 +1548,18 @@ void rstx_ral_port_on_rx_done(struct rstx_ral *ral, enum rstx_ral_status status,
 	rx_conclude(ral, status, t_rx, psdu_length);
 }
 
-/*
+/**
+ * @brief Emit the data event of a position whose range is plain.
+ *
  * Emit the data event of `psdu_index`, whose range is plain by now. The
  * event makes the PSDU range [0, psdu_index] readable while the
  * reception still owns the rest, so the mark is raised BEFORE the event
  * is emitted: a client may call `rstx_ral_buffer_ensure_available` from
  * inside the callback, and a mark raised after the emission would refuse
  * the very range the event announced.
+ *
+ * @param ral The RAL instance.
+ * @param psdu_index The position the event reports.
  */
 static void rx_emit_data(struct rstx_ral *ral, uint16_t psdu_index)
 {
@@ -1272,13 +1580,17 @@ static void rx_emit_data(struct rstx_ral *ral, uint16_t psdu_index)
 	rstx_ral_emit(ral, &evt);
 }
 
-/*
+/**
+ * @brief End the reception where its cipher failed at a data event.
+ *
  * A cipher that failed deciphering a data event's range ends the
  * reception ERROR_DECRYPTION_FAILED there, the event it could not make
  * plain unemitted. The radio operation is aborted before the end event,
  * as every end other than SUCCESS is preceded by, unless the frame is
  * already held for its nonce, the port's operation having ended then;
  * and what was deciphered goes.
+ *
+ * @param ral The RAL instance.
  */
 static void rx_cipher_failed(struct rstx_ral *ral)
 {
@@ -1293,13 +1605,17 @@ static void rx_cipher_failed(struct rstx_ral *ral)
 	emit_rx_end(ral, RSTX_RAL_ERROR_DECRYPTION_FAILED, 0);
 }
 
-/*
+/**
+ * @brief Emit the data events a reception held back for its nonce.
+ *
  * Emit the data events a reception held back for its nonce, now that it
  * is committed: every listed position from the first held back to the
  * last the port reported, each deciphered through and then emitted, in
  * order. A client may cancel the reception from inside any of them, and
  * a cipher that fails ends it, so whether the reception still holds
  * them back is read again before each.
+ *
+ * @param ral The RAL instance.
  */
 static void rx_release_deferred(struct rstx_ral *ral)
 {

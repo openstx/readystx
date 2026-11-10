@@ -9,13 +9,30 @@
 # select.
 #
 # Only what is genuinely this application's business belongs here: its
-# role, its carrier, its transmit power, its bench calibration.
+# role, its carrier, its transmit power, its rmarker calibration.
 # Variants of readystx itself are snippets (the radio PHY, the debug
-# pins, the timing diagnostic), and the flood layout is the protocol's
+# pins), and the flood layout is the protocol's
 # own configuration (CONFIG_READYSTX_BCAST_NSLOTS / _NTX) - the sample
 # takes it as it comes.
 
 mainmenu "readystx bcast sample"
+
+config READYSTX_SAMPLE_NETWORK_KEY
+	string "Network key, 32 hexadecimal characters"
+	depends on READYSTX_SECURITY
+	default "000102030405060708090a0b0c0d0e0f"
+	help
+	  The AES-CCM-128 network key this sample gives the protocol, which
+	  writes it to Core when it starts a protected run: an image built
+	  with a cipher protects its frames, and every node of the network
+	  is built with the same key. There is no key management in this
+	  tree - no provisioning, no distribution, no rekeying - so this
+	  constant is the whole of it, and a deployment whose key is in a
+	  committed default has confidentiality against nobody.
+
+	  Exactly 32 hexadecimal characters, read in order as sixteen
+	  octets, each pair of characters one octet with its first
+	  character the high half; anything else fails the build.
 
 config READYSTX_SAMPLE_ROLE_TS
 	bool "Act as the timesync (beacon) node"
@@ -81,7 +98,7 @@ config READYSTX_SAMPLE_TRACE
 	bool "Emit a per-slot trace of every timeframe"
 	default n
 	help
-	  Adds a machine-readable channel (trace.conf): what this node
+	  Adds a machine-readable channel: what this node
 	  did with every slot of every timeframe, as base64 blocks on
 	  `trc` lines. The human-readable lines are unchanged and still
 	  say everything they said, so a console stays readable and the
@@ -116,22 +133,26 @@ config READYSTX_SAMPLE_TRACE_BYTES
 	  its own frame index and beacon counter, so a lost one costs
 	  those timeframes and nothing after them.
 
-	  A block is emitted as one log line from the work context,
-	  and Zephyr's deferred logging packages the string on the
-	  CALLER's stack - so this number is charged to the system
-	  workqueue stack, which trace.conf sizes for the default. A
-	  larger block needs a larger stack with it, and getting that
-	  wrong is an MPU fault rather than a truncated line.
+	  A block is emitted as one log line from the work-item handoff's
+	  context, and Zephyr's deferred logging packages the string on
+	  the CALLER's stack - so this number is charged to the system
+	  workqueue stack, which an image that turns the trace on sizes
+	  for the default: 3072 octets of
+	  CONFIG_SYSTEM_WORKQUEUE_STACK_SIZE, with CONFIG_BASE64, a
+	  4096-octet CONFIG_LOG_BUFFER_SIZE and a READYSTX_SAMPLE_CALLBACK_NS
+	  of 168188 beside it. A larger block needs a larger stack with
+	  it, and getting that wrong is an MPU fault rather than a
+	  truncated line.
 
 config READYSTX_SAMPLE_TESTBED
-	bool "Report for a testbed's serial collection rather than a desk console"
+	bool "Report for a collection of many consoles rather than one"
 	default n
 	help
-	  Selects the reporting period below (testbed.conf). A desk
-	  console reads one line per timeframe over a cable nobody else
-	  is using; a testbed collects 48 consoles at once and drops
-	  lines under load, so an image that says everything every
-	  31 ms says less, not more.
+	  Selects the reporting period below. A console read on its own
+	  takes one line per timeframe over a cable nobody else is
+	  using; a collection of tens of consoles at once drops lines
+	  under load, so an image that says everything every 31 ms says
+	  less, not more.
 
 	  Only the repetition is thrown away. Every state change - the
 	  first synchronization, a rescan, a stall - still emits its
@@ -145,24 +166,24 @@ config READYSTX_SAMPLE_REPORT_EVERY
 	default 1
 	range 1 65535
 	help
-	  1 = one line per timeframe, which is what a desk console
-	  wants. The testbed default of 160 is about five seconds at the
-	  31.232 ms timeframe the protocol's own configuration produces
-	  (CONFIG_READYSTX_BCAST_NSLOTS / _NTX); it is a line count, not
-	  a duration, because the sample cannot know the timeframe
-	  length until the protocol has one.
+	  1 = one line per timeframe, which is what a console read on
+	  its own wants. The collection default of 160 is about five seconds at the
+	  31.232 ms Bluetooth LE timeframe and ten at the 62.464 ms IEEE
+	  802.15.4 one (READYSTX_SAMPLE_TIMEFRAME_TU); it is a line count,
+	  not a duration, so it reads the same whatever period an image
+	  runs.
 
 config READYSTX_SAMPLE_STOP
-	bool "Stop the protocol on a cycle and start it again (bench)"
+	bool "Stop the protocol on a cycle and start it again"
 	default n
 	help
-	  Selected by stop.conf, a bench fragment: the node runs for
-	  READYSTX_SAMPLE_STOP_RUN_MS, calls rstx_bcast_stop(), checks
-	  what the stop left on Core, stays stopped for
-	  READYSTX_SAMPLE_STOP_PAUSE_MS and starts again, for as long as
-	  it runs, printing one `stop N:` line per cycle. It drives the
-	  sample and states no rule of its own; stop.conf says what each
-	  line checks and how.
+	  A measuring image of rstx_bcast_stop(): the node runs for
+	  READYSTX_SAMPLE_STOP_RUN_MS, calls rstx_bcast_stop(), stays
+	  stopped for READYSTX_SAMPLE_STOP_PAUSE_MS, checks what the stop
+	  left on Core and starts again, for as long as it runs, printing
+	  one `stop N:` line per cycle that says whether the stop left the
+	  node idle, with protection off and the key gone. It drives the
+	  sample and states no rule of its own.
 
 config READYSTX_SAMPLE_STOP_RUN_MS
 	int "Milliseconds each run lasts before its stop"
@@ -189,7 +210,10 @@ config READYSTX_SAMPLE_STOP_SPREAD_MS
 	  length would stop the node at the same phase of its own
 	  timeframe every time; 7 shares no factor with the default 32,
 	  so successive stops visit every millisecond of a span a little
-	  longer than the default 31.232 ms timeframe.
+	  longer than the 31.232 ms Bluetooth LE timeframe; an image whose
+	  timeframe is twice that - IEEE 802.15.4, or Bluetooth LE with
+	  duty.conf - wants a spread of 64, and an IEEE 802.15.4 image
+	  with duty.conf, four times it, 128.
 
 config READYSTX_SAMPLE_STOP_PAUSE_MS
 	int "Milliseconds the node stays stopped before it starts again"
@@ -199,8 +223,11 @@ config READYSTX_SAMPLE_STOP_PAUSE_MS
 	range 0 60000
 	help
 	  The stopped interval, in which the node's peers should hear
-	  nothing of it: a desk reader holds the other node's counters
-	  to that over this interval.
+	  nothing of it: a reader of both consoles holds the other node's counters
+	  to that over this interval. Longer than a timeframe, since
+	  Core refuses every configuration write until the stopped
+	  run's last timeframe has ended, and the check and the restart
+	  come at its end.
 
 choice READYSTX_SAMPLE_HOP_MAP
 	prompt "Which channel map this node hops over"
@@ -216,13 +243,13 @@ config READYSTX_SAMPLE_HOP_NONE
 	bool "No map: the node stays on its channel"
 
 config READYSTX_SAMPLE_HOP
-	bool "The bound PHY's three-channel bench map (hop.conf)"
+	bool "The bound PHY's three-channel sample map (hop.conf)"
 
 config READYSTX_SAMPLE_HOP_PARK_ON
-	bool "One member of that map, never hopping (park-on.conf)"
+	bool "One member of that map, never hopping"
 
 config READYSTX_SAMPLE_HOP_PARK_OFF
-	bool "One channel between its members, never hopping (park-off.conf)"
+	bool "One channel between its members, never hopping"
 
 endchoice
 
@@ -254,7 +281,7 @@ config READYSTX_SAMPLE_HOP_CHANNELS
 	  lowest member and is met because its window covers a whole
 	  timeframe, not because the sequence walks to it.
 
-	  The bench maps are three channels each, at the two gaps
+	  The sample maps are three channels each, at the two gaps
 	  between the 2.4 GHz Wi-Fi spans of channels 1, 6 and 11
 	  (2401-2423, 2426-2448 and 2451-2473 MHz) and above the last,
 	  and far enough apart that a receiver on one does not hear
@@ -262,35 +289,52 @@ config READYSTX_SAMPLE_HOP_CHANNELS
 	  channels 10, 21 and 36 (2424, 2448 and 2478 MHz), and IEEE
 	  802.15.4 channels 15, 20 and 25 (2425, 2450 and 2475 MHz), the
 	  last of which is that PHY's default channel here. The two
-	  controls take the map's middle member, and one channel between
+	  single-channel maps take the map's middle member, and one channel between
 	  two members and beside neither (30 on Bluetooth LE, 22 on IEEE
 	  802.15.4).
 
 	  Each entry is a decimal channel number of the bound PHY's plan,
 	  which is what CONFIG_READYSTX_SAMPLE_CHANNEL takes: 0..36 on
-	  Bluetooth LE, the data channels its packet profile airs, and
-	  11..26 on IEEE 802.15.4. The build refuses a list that is not
-	  such numbers separated by commas, and a list naming a channel
-	  the bound PHY does not have. The radio refuses that channel at
-	  each action Core selects it for, and a run of such refusals
-	  made ahead of the clock fills the Core schedule until the clock
-	  passes them, so the node can stall rather than hop over the
-	  members that remain - which the build reports instead of a
-	  console. The plan is read from the port's own definition
+	  Bluetooth LE, the data channels its packet profile airs,
+	  and 11..26 on IEEE 802.15.4. The build refuses a list that is
+	  not such numbers separated by commas, and a list naming a
+	  channel the bound PHY does not have. The radio refuses that
+	  channel at each action Core selects it for, and a run of such
+	  refusals made ahead of the clock fills the Core schedule until
+	  the clock passes them, so the node can stall rather than hop
+	  over the members that remain - which the build reports instead
+	  of a console. The plan is read from the port's own definition
 	  (platform/nrf52/nrf52_phy.h) by this sample's CMakeLists.txt.
+
+config READYSTX_SAMPLE_DUTY
+	bool "Duty-cycled period: twice the PHY's default timeframe"
+	help
+	  Doubles the period READYSTX_SAMPLE_TIMEFRAME_TU gives the bound
+	  PHY: 2048 TU on Bluetooth LE and 4096 TU on IEEE 802.15.4, so the
+	  twelve slots of the network's action slot keep the same flood and
+	  the off phase after it is the longer part of the period - 1280 TU
+	  of 2048 on Bluetooth LE and 2560 TU of 4096 on IEEE 802.15.4. The
+	  period is the network's, so EVERY node of a network takes this or
+	  none does. duty.conf sets it.
 
 config READYSTX_SAMPLE_TIMEFRAME_TU
 	int "Timeframe duration in TU, which is the protocol's period"
-	default 0
+	default 4096 if READYSTX_SAMPLE_DUTY && READYSTX_NRF52_PHY_IEEE
+	default 2048 if READYSTX_SAMPLE_DUTY
+	default 2048 if READYSTX_NRF52_PHY_IEEE
+	default 1024
 	range 0 65535
 	help
 	  The period: every flood is one timeframe of this many TU, its
 	  twelve slots occupy the head of it, and the remainder is the
-	  timeframe's off phase. Zero, the default, leaves the
-	  protocol's own default (1024 TU, 31.232 ms), which the flood
-	  nearly fills; a larger value is a duty cycle, whose remainder
-	  Core sleeps the radio across, waking it for the next
-	  timeframe's first action.
+	  timeframe's off phase, which Core sleeps the radio across,
+	  waking it for the next timeframe's first action. Zero leaves
+	  the protocol's own default, 1024 TU.
+
+	  1024 TU, 31.232 ms, on Bluetooth LE and 2048 TU, 62.464 ms, on
+	  every IEEE 802.15.4 image: the periods that hold twelve slots of
+	  the network's action slot (READYSTX_SAMPLE_SLOT_TU), 768 TU and
+	  1536 TU, and leave 256 TU and 512 TU off.
 
 	  EVERY node of a network carries the same value, like the slot
 	  layout, and nothing on air says what it is: a follower built with
@@ -300,25 +344,80 @@ config READYSTX_SAMPLE_TIMEFRAME_TU
 	  either way. An image built with duty.conf interoperates only with
 	  images built with it.
 
-	  One TU is 488 radio ticks, 30.5 us, so 2048 TU is 62.464 ms - two timeframe
-	  lengths of the default layout, of which the flood takes 792 TU
-	  and the off phase 1256, about 38 ms. duty.conf carries that
-	  value.
+	  One TU is 488 radio ticks, 30.5 us. duty.conf doubles the PHY's
+	  period (READYSTX_SAMPLE_DUTY): 2048 TU on Bluetooth LE, whose off
+	  phase past the twelve 64 TU slots is 1280 TU, about 39 ms, and
+	  4096 TU on IEEE 802.15.4, whose off phase past the twelve 128 TU
+	  slots is 2560 TU, about 78 ms.
+
+config READYSTX_SAMPLE_SLOT_TU
+	int "Action slot in TU, the network's (BCAST_ACTION_DURATION)"
+	default 128 if READYSTX_NRF52_PHY_IEEE
+	default 64
+	range 0 65535
+	help
+	  The protocol's action slot, written to the configuration's
+	  action_slot_tu before the start. It is a NETWORK parameter:
+	  every node of a flood runs the same slot, no frame carries it,
+	  and a node running another one shares no action boundary with
+	  the network but the first, so EVERY node of a network carries
+	  the same value whatever part, port, protection or build it is,
+	  and it changes only for the whole network at once.
+
+	  64 TU on Bluetooth LE and 128 TU on IEEE 802.15.4, at the
+	  timeframes above: a fixed ceiling, the same on every node and
+	  port, above the least slot any image this tree ships holds. The
+	  start still holds the slot to that node's own floor and refuses
+	  it short of it, so an image that cannot hold the slot says so
+	  at its start.
+
+	  Zero leaves the slot to the start, which derives the least that
+	  holds the node's own floor: a tighter network with no other
+	  ports in it, whose nodes are all built alike, since a derived
+	  slot is one network-wide value only where every node derives it
+	  from the same figures.
+
+config READYSTX_SAMPLE_CALLBACK_NS
+	int "The longest this sample's callbacks take inside an end event, in ns"
+	default 47495
+	range 0 2147483647
+	help
+	  The protocol's callback_ns, its BCAST_ORCHESTRATION_TIME: what
+	  this application declares its callbacks take inside the Core end
+	  events the protocol delivers, which the protocol's start holds
+	  every action slot to beside its own handling time and Core's
+	  coreActionLead. An application bounds what it owns, so the
+	  figure is this sample's and not the protocol's.
+
+	  The default is the deepest measured duration of the one callback
+	  that does work there, the report line the notification callback
+	  logs on a timeframe's first reception or beacon, 41.3 us on the
+	  nRF52840 at the shipped log level, and 15 per cent more. An
+	  image with the per-slot trace declares its own, 168188 ns: the
+	  callbacks of one end event, the record callback flushing a block
+	  and the payload source, 146.25 us at their deepest, and 15 per
+	  cent more.
+
+	  The start holds the network's action slot (READYSTX_SAMPLE_SLOT_TU)
+	  to this node's floor with it in, and refuses a slot short of
+	  that floor; where the slot is zero the start derives it with this
+	  figure in, and then every node carries the same value.
 
 config READYSTX_SAMPLE_CALIBRATED
-	bool "Apply the bench-measured rmarker calibration"
+	bool "Apply the measured rmarker calibration"
 	default n
 	help
-	  Selects the rmarker offsets below, measured on this bench with
-	  the logic analyzer on both PHYs of the nRF52840 and on the
-	  nRF52832's Bluetooth. The board fragments of the two targets the
-	  bench measured turn it on (boards/nrf52840dk_nrf52840.conf,
-	  boards/nrf52dk_nrf52832.conf), so every image built for either
-	  target is calibrated by default, whichever board of that target
-	  runs it, unless the build passes its own CONF_FILE, which
-	  replaces the board fragment; calibrated.conf turns it on for a
-	  board of another target carrying one of those parts, and an
-	  image that wants the uncalibrated behaviour sets it off.
+	  Selects the rmarker offsets below, measured with a logic
+	  analyzer on both PHYs of the nRF52840 DK and on the nRF52 DK's
+	  Bluetooth. The board fragments of those two targets turn it
+	  on (boards/nrf52840dk_nrf52840.conf,
+	  boards/nrf52dk_nrf52832.conf),
+	  so every image built for either target is calibrated by default,
+	  whichever board of that target runs it, unless the build passes
+	  its own CONF_FILE, which replaces the board fragment;
+	  calibrated.conf turns it on for a board of another target
+	  carrying one of those parts, and an image that wants the
+	  uncalibrated behaviour sets it off.
 
 	  Both offsets are per-PHY and per-part constants: sync header,
 	  symbol rate and receive chain all differ, and the 802.15.4
@@ -363,15 +462,20 @@ config READYSTX_SAMPLE_SHORT_ADDR
 config READYSTX_SAMPLE_RX_RMARKER
 	int "phyRxRmarkerOffset calibration value (radio ticks)"
 	range 0 2147483647
-	default 694 if READYSTX_SAMPLE_CALIBRATED && READYSTX_NRF52_PHY_IEEE && SOC_NRF52840
+	default 693 if READYSTX_SAMPLE_CALIBRATED && READYSTX_NRF52_PHY_IEEE && SOC_NRF52840
 	default 169 if READYSTX_SAMPLE_CALIBRATED && SOC_NRF52840
 	default 170 if READYSTX_SAMPLE_CALIBRATED && SOC_NRF52832
 	default 0
 	help
-	  Applied via RAL_Conf_Set before the protocol starts. Stored
-	  value is ADDRESS-anchored; 0 = uncalibrated. An unsigned
-	  count of radio ticks: the receive chain's latency, which
-	  t_rx is reported less.
+	  Given to the port before the stack is brought up, so the RAL
+	  instance carries it from its initialisation. Stored value is
+	  ADDRESS-anchored; 0 = uncalibrated. An unsigned count
+	  of radio ticks: the receive chain's latency, which t_rx is
+	  reported less. The defaults are whole ticks, since the
+	  attribute counts them, fitted to the measured grid
+	  bias: the nRF52840's IEEE 802.15.4 value derives at 692.5 to
+	  692.8 ticks and ships as 693, and the Bluetooth values lie
+	  within a tick of what the fitted grid anchors derive.
 
 config READYSTX_SAMPLE_TX_RMARKER
 	int "phyTxRmarkerOffset calibration value (radio ticks)"
@@ -381,15 +485,17 @@ config READYSTX_SAMPLE_TX_RMARKER
 	default 8 if READYSTX_SAMPLE_CALIBRATED && SOC_NRF52832
 	default 0
 	help
-	  Applied via RAL_Conf_Set before the protocol starts; 0 =
-	  uncalibrated. An unsigned count of radio ticks: how much of
-	  the span from the transmit compare to the PTA at the antenna
-	  the port's transmit lead leaves out, which the port starts
-	  each transmission earlier by. The lead is a lower bound of
-	  that span on the boards it was measured on, so there the value
-	  is not negative; boards whose span is shorter need the port's
-	  lead lowered, since this count cannot move the compare later.
-	  The intake adds the value to the lead a command must give, so
-	  it spends none of the port's arm margin.
+	  Given to the port before the stack is brought up, so the RAL
+	  instance carries it from its initialisation and Core reads it
+	  with the rest of the RAL's quantities; 0 = uncalibrated. An
+	  unsigned count of radio ticks: how much of the span from the
+	  transmit compare to the PTA at the antenna the port's transmit
+	  lead leaves out, which the port starts each transmission
+	  earlier by. The lead is a lower bound of that span on the
+	  boards it was measured on, so there the value is not negative;
+	  boards whose span is shorter need the port's lead lowered,
+	  since this count cannot move the compare later. The intake
+	  adds the value to the lead a command must give, so it spends
+	  none of the port's arm margin.
 
 source "Kconfig.zephyr"

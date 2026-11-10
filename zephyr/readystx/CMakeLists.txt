@@ -22,6 +22,15 @@ zephyr_include_directories(
 
 zephyr_library_named(readystx)
 
+# Every function of this library starts on a 16-octet boundary on the
+# nRF52 parts, so its phase against the flash's instruction cache does not
+# follow the code linked before it. -fmin-function-alignment rather than
+# -falign-functions, which GCC drops when it optimises for size, as these
+# images build.
+if(CONFIG_SOC_SERIES_NRF52X OR CONFIG_SOC_SERIES_NRF52)
+  zephyr_library_compile_options(-fmin-function-alignment=16)
+endif()
+
 zephyr_library_sources(
   ${RSTX_ROOT}/src/ral/ral_exec.c
   ${RSTX_ROOT}/src/ral/ral_time.c
@@ -44,21 +53,6 @@ zephyr_library_sources_ifdef(CONFIG_READYSTX_SECURITY
 )
 if(CONFIG_READYSTX_SECURITY AND NOT CONFIG_READYSTX_NRF52_AES_ECB)
   zephyr_library_sources(${RSTX_ROOT}/lib/crypto/rstx_sw_aes.c)
-endif()
-
-# The network key is octets, and a string that is not 32 hexadecimal
-# characters is a key nobody can build: catching it here says which
-# symbol is wrong, where a C-level failure would say which array
-# initializer is.
-if(CONFIG_READYSTX_SECURITY)
-  string(LENGTH "${CONFIG_READYSTX_SECURITY_KEY}" RSTX_KEY_LEN)
-  if(NOT RSTX_KEY_LEN EQUAL 32 OR
-     NOT "${CONFIG_READYSTX_SECURITY_KEY}" MATCHES "^[0-9a-fA-F]+$")
-    message(FATAL_ERROR
-      "readystx: CONFIG_READYSTX_SECURITY_KEY must be exactly 32 "
-      "hexadecimal characters (128 bits); got "
-      "'${CONFIG_READYSTX_SECURITY_KEY}' of length ${RSTX_KEY_LEN}.")
-  endif()
 endif()
 
 zephyr_library_sources_ifdef(CONFIG_READYSTX_CORE
@@ -105,19 +99,19 @@ if(CONFIG_READYSTX_PLATFORM_NRF52)
     ${RSTX_ROOT}/platform/nrf52/nrf52_ecb.c
   )
 
-  # Devicetree contract: the app dedicates one 32-bit TIMER with at
-  # least five CC channels via /chosen { readystx,timer = &timerN; } and
-  # keeps its node disabled so no Zephyr driver claims it. Four carry the
-  # schedule compare and the three captures, and CC4 is the bridge
-  # capture the released HF crystal is measured against. On both
-  # supported parts that means timer3 or timer4, which have six.
+  # Devicetree contract: the app dedicates one 32-bit TIMER with six CC
+  # channels via /chosen { readystx,timer = &timerN; } and keeps its node
+  # disabled so no Zephyr driver claims it. Four carry the schedule
+  # compare and the three captures, CC4 is the bridge capture the
+  # released HF crystal is measured against, and CC5 the receive
+  # deadlines' compare. On both supported parts that means timer3 or
+  # timer4, which have six.
   #
-  # All three halves are checked here rather than trusted, and the
-  # channel count is the one that changed: while the port used CC0..CC3
-  # a four-channel instance worked by accident, and it no longer does -
-  # CAPTURE[4] on such an instance addresses a register that is not
-  # there, so the bridge would pin against nothing and correct the clock
-  # by garbage, with no diagnostic anywhere.
+  # All three halves are checked here rather than trusted, because the
+  # channel count is the one a smaller instance gets wrong in silence:
+  # CAPTURE[4] or CC[5] on a four-channel instance addresses a register
+  # that is not there, so the bridge would pin against nothing and a
+  # reception's deadline would never fire, with no diagnostic anywhere.
   dt_has_chosen(RSTX_HAS_TIMER PROPERTY "readystx,timer")
   if(NOT RSTX_HAS_TIMER)
     message(FATAL_ERROR
@@ -130,11 +124,12 @@ if(CONFIG_READYSTX_PLATFORM_NRF52)
       "readystx: ${RSTX_TIMER_NODE} must stay 'disabled'; readystx owns it")
   endif()
   dt_prop(RSTX_TIMER_CC_NUM PATH ${RSTX_TIMER_NODE} PROPERTY "cc-num")
-  if(NOT RSTX_TIMER_CC_NUM OR RSTX_TIMER_CC_NUM LESS 5)
+  if(NOT RSTX_TIMER_CC_NUM OR RSTX_TIMER_CC_NUM LESS 6)
     message(FATAL_ERROR
       "readystx: ${RSTX_TIMER_NODE} has cc-num = ${RSTX_TIMER_CC_NUM}; the "
-      "radio clock needs at least 5 (schedule compare, three captures, and "
-      "the crystal bridge capture). On nRF52 that is timer3 or timer4.")
+      "radio clock needs 6 (schedule compare, three captures, the crystal "
+      "bridge capture and the receive deadline compare). On nRF52 that is "
+      "timer3 or timer4.")
   endif()
   dt_reg_addr(RSTX_TIMER_ADDR PATH ${RSTX_TIMER_NODE})
   zephyr_library_compile_definitions(RSTX_TIMER_BASE_ADDR=${RSTX_TIMER_ADDR})

@@ -11,9 +11,9 @@
  * RAL platform port for the nRF52 family: RADIO peripheral plus one
  * dedicated 32-bit TIMER at 16 MHz as the radio clock, extended in
  * software to the 64-bit counter the port declares, PPI-wired
- * absolute-time TX/RX and hardware PTA timestamp capture. Event
- * delivery context: the ISR records the outcome, and a k_work item
- * calls the rstx_ral_port_on_*() functions.
+ * absolute-time TX/RX and hardware PTA timestamp capture. Event delivery
+ * context: the ISR records the outcome, and a k_work item calls the
+ * rstx_ral_port_on_*() functions.
  *
  * Implementation-level, not an OpenSTX primitive surface: this is the
  * hardware binding beneath the RAL primitives (see
@@ -52,9 +52,11 @@ extern "C" {
  * defaults to 36 (2478 MHz). Values outside that range end
  * `RAL_Conf_Set_Cmd` with `INVALID_VALUE` and change nothing.
  *
- * There is one radio per SoC, so only one port may be bound at a
- * time. Implementation-level, not an OpenSTX primitive: accessor for
- * the hardware binding (readystx/ral_port.h).
+ * There is one radio per SoC, shared by both of this platform's
+ * ports: rstx_ral_init() over either ends every instance initialised
+ * earlier over either, so a client does not use an earlier instance
+ * again. Implementation-level, not an OpenSTX primitive: accessor
+ * for the hardware binding (readystx/ral_port.h).
  *
  * @return Port descriptor to pass to rstx_ral_init().
  */
@@ -82,14 +84,17 @@ const struct rstx_ral_port *rstx_nrf52_ble_port_get(void);
  * 802.15.4 one, whose last two octets are the FCS. The radio computes
  * the FCS on transmit and the port delivers the received one there, a
  * protected frame's MIC behind the PSDU, so `psdu_length` counts it and
- * a client supplies none of its content. `bufferSpaceMargin` is 1, which
- * is what a caller adds to the PSDU when sizing `buffer_data`: the PHR
- * ahead of it. PCNF1.MAXLEN is compared against the PHR (measured),
- * which counts exactly the octets the PSDU does, so a buffer of that
- * size affords the value its PSDU needs.
+ * a client supplies none of its content. `bufferSpaceMargin` is 2, which
+ * is what a caller adds to the PSDU when sizing `buffer_data`: the two
+ * octets the PHR is stored as, the LENGTH octet and the S1 octet, ahead
+ * of it. PCNF1.MAXLEN is compared against the PHR (measured), which
+ * counts exactly the octets the PSDU does, so a buffer of that size
+ * affords the value its PSDU needs.
  *
  * Only available where the RADIO has the mode (nRF52840, nRF52833).
- * There is one radio per SoC, so only one port may be bound at a time.
+ * There is one radio per SoC, shared by both of this platform's ports:
+ * rstx_ral_init() over either ends every instance initialised earlier
+ * over either, so a client does not use an earlier instance again.
  * Implementation-level, not an OpenSTX primitive: accessor for the
  * hardware binding (readystx/ral_port.h).
  *
@@ -99,16 +104,34 @@ const struct rstx_ral_port *rstx_nrf52_ieee_port_get(void);
 #endif
 
 /**
+ * @brief Give the port the rmarker calibration its RAL instance carries.
+ * The values `phyRxRmarkerOffset` and `phyTxRmarkerOffset` hold from the
+ * next rstx_ral_init() over either of this platform's ports, in radio
+ * ticks. A calibration is the binding's: it is measured per PHY and per
+ * part, it enters with the RAL instance rather than through a primitive,
+ * and Core reads the transmit half with the rest of the RAL's quantities
+ * when it is initialised, so it is in force from the first action. Call
+ * before rstx_ral_init(), or before rstx_stack_init(); 0 for both is the
+ * uncalibrated port, which is what it holds until called.
+ * Implementation-level, not an OpenSTX primitive.
+ * @param rx_rmarker_offset Initial `phyRxRmarkerOffset`.
+ * @param tx_rmarker_offset Initial `phyTxRmarkerOffset`.
+ */
+void rstx_nrf52_port_calibration_set(uint32_t rx_rmarker_offset,
+				     uint32_t tx_rmarker_offset);
+
+/**
  * @brief Get the Core system-time port bound to the Zephyr kernel
  *        clock.
  *
- * Implementation-level, not an OpenSTX primitive: hardware side of
- * the system time binding (k_uptime_ticks() at
+ * Implementation-level, not an OpenSTX primitive: hardware side of the
+ * system time binding (k_uptime_ticks() at
  * CONFIG_SYS_CLOCK_TICKS_PER_SEC, driven by the always-on RTC, so it
  * is readable while the radio sleeps as core-overview.md requires),
  * and of the wake alarm Core takes a skip's sleep permission through:
- * a kernel timeout on the same clock whose expiry is replayed on the
- * system work queue, the context every RAL outcome reaches Core in.
+ * an exact compare on an RTC channel the port owns, on the same clock,
+ * whose handler submits a work item to the system work queue, the
+ * context every RAL outcome reaches Core in.
  *
  * @return Port descriptor to pass to rstx_core_init().
  */

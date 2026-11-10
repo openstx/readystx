@@ -14,8 +14,8 @@
  * and offers one-call bring-up of a complete stack instance.
  *
  * Implementation-level convenience layer, not an OpenSTX primitive
- * surface: instance lifecycle is outside the spec's primitive model,
- * and the layer only composes the existing bindings -- the C
+ * surface: instance lifecycle is outside the spec's primitive
+ * model, and the layer only composes the existing bindings -- the C
  * command/event binding, the platform system-time binding and the
  * executor bring-up rules.
  *
@@ -72,29 +72,43 @@ struct rstx_stack {
  * Performs, in order:
  *   1. Binds the platform ports compiled into the build. With
  *      CONFIG_READYSTX_PLATFORM_NRF52 these are the nRF52 RAL port
- *      and the Zephyr-kernel-clock Core port. Without a built-in
- *      platform the call returns -ENOTSUP and the application wires
- *      the ports manually through rstx_ral_init() and
- *      rstx_core_init() -- e.g. the simulator port in the host
- *      tests.
+ *      and the Zephyr-kernel-clock Core port; the RAL port is the
+ *      Bluetooth LE one unless the build selects the IEEE 802.15.4
+ *      one (CONFIG_READYSTX_NRF52_PHY), the Bluetooth PHY being the
+ *      one every part of the family has. Without a built-in platform
+ *      the call returns -ENOTSUP and the application wires the ports
+ *      manually through rstx_ral_init() and rstx_core_init() -- e.g.
+ *      the simulator port in a host test.
  *   2. Initializes the RAL with a benign bring-up event callback:
  *      rstx_ral_init() requires one (single registered sink) and
  *      rstx_core_init() replaces it with Core's own sink, so nothing
  *      is expected to arrive at it.
- *   3. Initializes Core over the RAL.
+ *   3. Initializes Core over the RAL with `core_cb` and
+ *      `core_user_data` as its event callback, so that a client
+ *      issuing Core commands directly receives their events; a
+ *      protocol started on the stack registers its own sink in its
+ *      place (rstx_bcast_start()).
  *   4. Wakes the radio (`RAL_State_Wakeup_Command`), so that its
  *      start-up is paid here rather than at the first command that
  *      needs radio time (see the file comment).
  *
- * Implementation-level convenience, not an OpenSTX primitive.
+ * Implementation-level convenience, not an OpenSTX
+ * primitive.
  *
- * @param stack Caller-allocated stack instance.
+ * @param stack          Caller-allocated stack instance.
+ * @param core_cb        Callback receiving every event of the stack's
+ *                       Core instance; may be NULL.
+ * @param core_user_data Opaque pointer passed to each core_cb call.
  *
- * @return 0 on success; -EINVAL on NULL stack; -ENOTSUP when no
- *         platform port is compiled into the build; otherwise the
- *         negative error of the failing init or wakeup step.
+ * @return 0 on success, the RAL `IDLE`; -EINVAL on NULL stack, the
+ *         stack untouched; -ENOTSUP when no platform port is compiled
+ *         into the build, the stack untouched; -EINVAL when the RAL's
+ *         initialisation is refused, Core's own errno when Core's is,
+ *         and -EIO when the RAL refuses the wake, the steps before the
+ *         failing one not undone.
  */
-int rstx_stack_init(struct rstx_stack *stack);
+int rstx_stack_init(struct rstx_stack *stack, rstx_core_event_cb_t core_cb,
+		    void *core_user_data);
 
 /**
  * @brief Get the Core instance of a stack.

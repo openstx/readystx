@@ -6,7 +6,7 @@ append:
 # The pin map is board data, so it ships per board rather than as one
 # overlay for every target: P1.01-P1.04 exist on an nRF52840 and not on
 # an nRF52832, whose pins are all on one port and most of them already
-# spoken for, and a rig with a different probe layout wants different
+# spoken for, and a different probe layout wants different
 # pins anyway. A board without an entry here builds only if the
 # application's own overlay provides the node, and says so if it does
 # not.

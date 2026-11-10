@@ -1,7 +1,7 @@
 /*
- * The bench convention for the nRF52840 DK: P1.01-P1.04 for the four
- * logic-analyzer channels this rig gives each board, and P1.05 for the
- * power state. Any board or rig with a different map supplies its own
+ * The shipped convention for the nRF52840 DK: P1.01-P1.04 for four
+ * logic-analyzer channels per board, and P1.05 for the
+ * power state. Any board or probe setup with a different map supplies its own
  * node instead of this one - that is the whole point of the pins being
  * devicetree data (dts/bindings/readystx,debug-pins.yaml).
  *

@@ -6,6 +6,21 @@ project(readystx_bcast_sample)
 
 target_sources(app PRIVATE src/main.c)
 
+# The network key is octets, and a string that is not 32 hexadecimal
+# characters is a key nobody can build: catching it here says which
+# symbol is wrong, where a C-level failure would say which array
+# initializer is.
+if(CONFIG_READYSTX_SECURITY)
+  string(LENGTH "${CONFIG_READYSTX_SAMPLE_NETWORK_KEY}" rstx_key_len)
+  if(NOT rstx_key_len EQUAL 32 OR
+     NOT "${CONFIG_READYSTX_SAMPLE_NETWORK_KEY}" MATCHES "^[0-9a-fA-F]+$")
+    message(FATAL_ERROR
+      "bcast: CONFIG_READYSTX_SAMPLE_NETWORK_KEY must be exactly 32 "
+      "hexadecimal characters (128 bits); got "
+      "'${CONFIG_READYSTX_SAMPLE_NETWORK_KEY}' of length ${rstx_key_len}.")
+  endif()
+endif()
+
 # The hop list, judged here against the bound PHY's channel plan and
 # handed to the source as numbers. A member the PHY does not have is
 # refused by the radio at each action Core selects it for, and a run of

@@ -10,40 +10,42 @@
  *
  * Minimal protocol exercising the Core layer end to end: every
  * timeframe is a flood. One timesync (TS) node starts it with a beacon
- * in slot 0; every node then runs receive-then-transmit across the
- * remaining slots within a transmission budget, so what a node hears in
- * one slot it relays in the next. Followers scan until they hear a
- * frame Core will synchronize from - any frame on the carrier whose TUC
- * is a position inside the scan window's timeframe - synchronize their
- * TREF to it (CORE_Tref_Sync) and re-sync on their first reception of
- * each timeframe. No destination addressing and no provisioning - every
+ * in slot 0; every node then runs receive-then-transmit
+ * across the remaining slots within a transmission budget, so what a
+ * node hears in one slot it relays in the next. Followers scan until
+ * they hear a frame Core will synchronize from - any frame on the
+ * carrier that carries a TUC - synchronize their TREF to it
+ * (CORE_Tref_Sync) and re-sync on their first reception of each
+ * timeframe. No destination addressing and no provisioning - every
  * frame announces a short source address, a relay the originator's;
- * frame security is a build-time option, under which the start turns
- * Core's protection on and every frame carries the seed its nonce is
- * formed from in the Core header's `Aux Sec`.
+ * frame protection is an attribute of the run, under which the start
+ * writes the network key and turns Core's protection on, and every
+ * frame carries the seed its nonce is formed from in the Core
+ * header's `Aux Sec`.
  *
- * The API is the C binding of the Protocol Layer primitives the Protocol
- * layer draft gives a protocol, bound the way every RAL and Core
- * primitive is: rstx_bcast_start() is `PROTOCOL-MGMT-SCHED.request`, the
- * fields of struct rstx_bcast_config are the attributes
+ * The API is the C binding of the Protocol Layer primitives the
+ * Protocol layer draft gives a protocol, bound the way every RAL and
+ * Core primitive is: rstx_bcast_start() is `PROTOCOL-MGMT-SCHED.request`,
+ * the fields of struct rstx_bcast_config are the attributes
  * `PROTOCOL-MGMT-SET.request` writes, RSTX_BCAST_ROLE_TS and
  * RSTX_BCAST_ROLE_FOLLOWER are the roles INITIATOR and FORWARDER, the
  * state callback's terminal invocation is `PROTOCOL-MGMT-TERM.indication`
  * and the data callback is `PROTOCOL-DATA.indication`. The rest -
  * rstx_bcast_stop(), the counters and the per-timeframe record - is
  * implementation-level, not an OpenSTX primitive. So is the binding's
- * shape: a zeroed configuration field takes a default, which is how an
- * attribute left unset reads, and the record describes at most
- * #RSTX_BCAST_MAX_SLOTS slots. rstx-bcast is offered to the Protocol
- * layer draft as a specified protocol; some of its rules are offered
- * there and the rest stay local.
+ * shape: rstx_bcast_config_default() is where a default comes from, a
+ * zero attribute being refused rather than read as unset, and the record
+ * describes at most #RSTX_BCAST_MAX_SLOTS slots. rstx-bcast is offered to
+ * the Protocol layer draft as a specified protocol; some of its rules
+ * are offered there and the rest stay local.
  *
  * The protocol is a pure consumer of the Core API: it issues commands
- * from Core event callbacks only and owns no timers. That is also why
- * it never leaves the Core schedule empty: a node's only wake-up is
- * the end event of an action it committed, so a failed commit is
- * retried at the failing intake and, if nothing can be committed at
- * all, reported as RSTX_BCAST_STATE_STALLED rather than left silent.
+ * from Core event callbacks only and owns no timers. That is also
+ * why it never leaves the Core schedule empty: a node's only
+ * wake-up is the end event of an action it committed, so a failed
+ * commit is retried at the failing intake and, if nothing can be
+ * committed at all, reported as RSTX_BCAST_STATE_STALLED rather than
+ * left silent.
  */
 
 #ifndef READYSTX_BCAST_H_
@@ -85,18 +87,47 @@ enum rstx_bcast_state {
 	RSTX_BCAST_STATE_STALLED,
 	/**
 	 * The protocol's reserved interval has elapsed and the instance
-	 * stopped scheduling deliberately. Terminal and REPORTED, as
+	 * stopped scheduling deliberately, the ASC of its last flood
+	 * timeframe having run to its last action, or its last cycle a
+	 * discovery cycle. Terminal and REPORTED, as
 	 * `PROTOCOL-MGMT-TERM.indication` with `NORMAL_TERMINATION`,
 	 * which is what separates it from going deaf: the liveness rule
 	 * forbids leaving the Core schedule empty silently, not leaving
 	 * it empty. The last timeframe is fully allocated before the
 	 * instance stops, so the Core instance is left schedulable.
 	 *
-	 * Every instance reaches it at the end of the interval it
-	 * reserves, and every protocol of the Protocol layer draft
-	 * reserves one and terminates within it.
+	 * Every instance that no early stop ends reaches it or
+	 * RSTX_BCAST_STATE_DONE_EARLY at the end of the interval it
+	 * reserves, and every protocol of the Protocol layer draft reserves
+	 * one and terminates within it.
 	 */
 	RSTX_BCAST_STATE_DONE,
+	/**
+	 * The reserved interval has elapsed as for RSTX_BCAST_STATE_DONE,
+	 * and the ASC of the last flood timeframe the instance opened
+	 * terminated early: its budget was spent, or a skip standing in for
+	 * a refused action was refused, with actions of the flood left. The
+	 * protocol then dictates no further action, so it terminates early:
+	 * terminal, and reported as `PROTOCOL-MGMT-TERM.indication` with
+	 * `EARLY_TERMINATION`. The Core instance is left as
+	 * RSTX_BCAST_STATE_DONE leaves it.
+	 */
+	RSTX_BCAST_STATE_DONE_EARLY,
+	/**
+	 * Either role: the cycle it would open next - a flood timeframe, or
+	 * a discovery cycle's step and window - would take its Core's TFC
+	 * past the last value the counter's four octets hold and back to one
+	 * a network has carried, so it terminates before it opens it rather
+	 * than let the TFC come back under the same key; a follower at the
+	 * end of the flood timeframe after which it would return to
+	 * discovery terminates there instead of returning. It stops whether
+	 * or not `protect` is set, since the counter is the Core's across
+	 * every run on it and a later run may protect its frames. Terminal,
+	 * and reported as `PROTOCOL-MGMT-TERM.indication` with
+	 * `EARLY_TERMINATION`. Its last timeframe is fully allocated, so the
+	 * Core instance is left schedulable.
+	 */
+	RSTX_BCAST_STATE_TFC_SPENT,
 };
 
 /**
@@ -105,39 +136,31 @@ enum rstx_bcast_state {
  */
 enum rstx_bcast_term_reason {
 	RSTX_BCAST_TERM_NONE = 0,	/**< Not a termination: the state is not terminal. */
-	RSTX_BCAST_TERM_NORMAL,	/**< `NORMAL_TERMINATION`: the reserved interval ended. */
-	RSTX_BCAST_TERM_EARLY,	/**< `EARLY_TERMINATION`: a protocol-specific early stop. */
+	RSTX_BCAST_TERM_NORMAL,	/**< `NORMAL_TERMINATION`: the reserved interval ended after a last flood whose ASC ran whole, or after a discovery cycle. */
+	RSTX_BCAST_TERM_EARLY,	/**< `EARLY_TERMINATION`: a protocol-specific early stop, or the last flood's ASC ended early. */
 };
 
 /**
  * @brief The termination `Reason` a reported state carries.
  *
- * The state callback's invocation with a terminal state is this
- * binding's `PROTOCOL-MGMT-TERM.indication`: the protocol is the instance
- * the callback was registered for, and the `Reason` is this function of
- * the state - `NORMAL_TERMINATION` for RSTX_BCAST_STATE_DONE, the end of
- * the reserved interval, and `EARLY_TERMINATION` for
- * RSTX_BCAST_STATE_STALLED, the early stop this protocol specifies. Each
- * termination is reported
- * once, and no callback of the instance runs after it.
- * rstx_bcast_stop() and a start refused before its first timeframe is
- * scheduled report none, since neither is the termination of a protocol
- * that ran.
+ * The state callback's invocation with a terminal state is this binding's
+ * `PROTOCOL-MGMT-TERM.indication`: the protocol is the instance the
+ * callback was registered for, and the `Reason` is this function of the
+ * state - `NORMAL_TERMINATION` for RSTX_BCAST_STATE_DONE, the end of the
+ * reserved interval after a last flood timeframe whose ASC ran its whole
+ * duration or after a discovery cycle, and `EARLY_TERMINATION` for
+ * RSTX_BCAST_STATE_DONE_EARLY, the end of the interval after one whose
+ * ASC terminated early, and for RSTX_BCAST_STATE_STALLED and
+ * RSTX_BCAST_STATE_TFC_SPENT, the early stops this protocol specifies.
+ * Each termination is reported once, and no callback of the instance runs
+ * after it. rstx_bcast_stop() and a refused start report none, since
+ * neither is the termination of a protocol that ran.
  *
  * @param state A state the callback reported.
  * @return The `Reason`, or RSTX_BCAST_TERM_NONE where the state is not
  *         terminal.
  */
 enum rstx_bcast_term_reason rstx_bcast_term_reason(enum rstx_bcast_state state);
-
-#ifdef CONFIG_READYSTX_SECURITY
-/** @brief 1 in an image with the cipher compiled in, 0 without: the
- *         build condition the protocol's secured rules test. */
-#define RSTX_BCAST_SECURED 1
-#else
-/** @brief 1 in an image with the cipher compiled in, 0 without. */
-#define RSTX_BCAST_SECURED 0
-#endif
 
 /**
  * @brief Which synchronous-flooding mode the network runs.
@@ -194,8 +217,8 @@ struct rstx_bcast_stats {
 	uint32_t rx_missed;
 	/**
 	 * Follower: the same timeframes rx_missed counts, totalled over
-	 * the life of this started instance - a return to discovery and
-	 * a re-lock included, since nothing but a fresh start clears it.
+	 * the life of this started instance - a return to discovery and a
+	 * re-lock included, since nothing but a fresh start clears it.
 	 * rx_missed is the current run of them, and it is the EXPOSED run
 	 * rather than the internal one `resync_threshold` reads: the two
 	 * part company between a resync and the re-lock, which is why the
@@ -207,9 +230,10 @@ struct rstx_bcast_stats {
 	 * lost. The reports NOT emitted from such a reception carry
 	 * whatever the run stands at, and they are the ones in which a
 	 * callback-driven console can see a loss: the return to
-	 * discovery, which carries it at the threshold, and the terminal
-	 * reports - a declared interval run out, a stall - which carry it
-	 * wherever it happened to be.
+	 * discovery, which carries it at the threshold or above it where
+	 * the park write had to be retried, and the terminal reports - a
+	 * declared interval run out, a stall - which carry it wherever it
+	 * happened to be.
 	 */
 	uint32_t rx_missed_total;
 	uint32_t resyncs;	/**< Follower: scan re-entries after sync loss. */
@@ -244,12 +268,12 @@ struct rstx_bcast_stats {
 	/**
 	 * Flood action requests the Core refused at intake after the
 	 * timeframe was opened, its first action's included, over the
-	 * whole run. A refused request
-	 * costs the network the airtime of the slot it was for, and
-	 * nothing else reports it: the slot degrades to a skip and the
-	 * chain continues, so a node whose every flood slot is refused
-	 * looks, in every other counter here, like one that simply heard
-	 * nothing. `refused_frames` is what bounds it.
+	 * whole run. A refused request costs the network the airtime of
+	 * the slot it was for, and nothing else reports it: the slot
+	 * degrades to a skip and the chain continues, so a node whose
+	 * every flood slot is refused looks, in every other counter
+	 * here, like one that simply heard nothing. `refused_frames` is
+	 * what bounds it.
 	 *
 	 * A refusal that meets the OPENING instead - the timeframe itself,
 	 * the skip standing in for a refused first action, a discovery
@@ -268,18 +292,21 @@ struct rstx_bcast_stats {
 	 */
 	uint32_t refused_frames;
 	/**
-	 * Receptions this node heard and did not synchronize from, on
-	 * any of three grounds this one counter does not separate: the
-	 * frame's Core header announced no timeframe counter at all,
-	 * or its payload is not this protocol's length, either of which
-	 * makes it not one of this protocol's frames; or Core refused the
-	 * `CORE_Tref_Sync_Command` the reception was offered to, on
-	 * grounds of its own. On the flood path a declined reception
-	 * leaves the timeframe counting as a miss, and a run of misses is
-	 * what drives the node back to scanning, where its Core holds no
-	 * TFC and synchronizes from any frame; a scanning node keeps
-	 * scanning and is met by the flood again. Nonzero on a running
-	 * node means the node is hearing frames and not using them.
+	 * Receptions this node heard and did not synchronize from, on any
+	 * of four grounds this one counter does not separate: the frame's
+	 * Core header announced no timeframe counter at all, or its payload
+	 * is not this protocol's length, either of which makes it not one
+	 * of this protocol's frames; Core refused the
+	 * `CORE_Tref_Sync_Command` the reception was offered to, on grounds
+	 * of its own; or, on a scanning node, Core refused the restore of
+	 * the network's map after a synchronization it accepted, which the
+	 * node then undoes. On the flood path a declined reception leaves
+	 * the timeframe counting as a miss, and a run of misses is what
+	 * drives the node back to scanning, where releasing the TFC its
+	 * Core holds, issued again before each window until Core accepts
+	 * one, lets it synchronize from any frame; a scanning node keeps
+	 * scanning and is met by the flood again. Nonzero on a running node
+	 * means the node is hearing frames and not using them.
 	 */
 	uint32_t stale_syncs;
 	uint8_t first_rx_slot;	/**< Slot index of the first reception in the
@@ -291,13 +318,14 @@ struct rstx_bcast;
 /**
  * @brief Notification callback type.
  *
- * Invoked on state changes and on every received beacon (follower) /
- * transmitted beacon (TS). Its invocation with a terminal state is the
- * binding of `PROTOCOL-MGMT-TERM.indication`, whose `Reason` is
- * rstx_bcast_term_reason() of that state: raised once per termination,
- * and the last invocation of any of the instance's callbacks.
- * The other invocations are implementation-level, not an OpenSTX
- * primitive. Runs from Core event context: cooperative, no blocking.
+ * Invoked on state changes and on every received beacon
+ * (follower) / transmitted beacon (TS). Its invocation with a terminal
+ * state is the binding of `PROTOCOL-MGMT-TERM.indication`, whose
+ * `Reason` is rstx_bcast_term_reason() of that state: raised once per
+ * termination, and the last invocation of any of the instance's
+ * callbacks. The other invocations are implementation-level, not an
+ * OpenSTX primitive. Runs from Core event context: cooperative, no
+ * blocking.
  *
  * @param bcast     Protocol instance.
  * @param state     Current protocol state.
@@ -381,52 +409,61 @@ enum rstx_bcast_slot {
 	RSTX_BCAST_SLOT_TX = 1,		/**< Transmitted (beacon or relay). */
 	RSTX_BCAST_SLOT_RX = 2,		/**< Received a frame. */
 	RSTX_BCAST_SLOT_RX_SYNC = 3,	/**< Received the timeframe's FIRST frame, so
-					 *   this is the one that re-anchored TREF. */
+					 *   this is the one that re-anchored TREF.
+					 */
 	RSTX_BCAST_SLOT_LISTEN = 4,	/**< Listened to the deadline; nothing arrived. */
 	RSTX_BCAST_SLOT_RX_ERROR = 5,	/**< Reception failed (corrupt frame, one cut
 					 *   at its frame deadline, or a
 					 *   submission the RAL refused - the spec's
 					 *   RX end status set cannot tell them apart),
 					 *   and a frame Core read as another system's,
-					 *   which this protocol records
-					 *   the same way. */
+					 *   which this protocol records the same way.
+					 */
 	RSTX_BCAST_SLOT_TX_ERROR = 6,	/**< Transmission did not complete. */
 	RSTX_BCAST_SLOT_REFUSED = 7,	/**< Core refused the action at intake, so the
-					 *   slot degraded to a skip. */
+					 *   slot degraded to a skip.
+					 */
 	RSTX_BCAST_SLOT_SCAN = 8,	/**< Whole-timeframe scan window, nothing arrived. */
 	RSTX_BCAST_SLOT_SCAN_SYNC = 9,	/**< Scan window that caught a frame,
 					 *   offered it to Core as a
 					 *   synchronization source, and JOINED on
-					 *   it. A window whose sync Core refused
-					 *   is RSTX_BCAST_SLOT_SCAN_REFUSED, and
-					 *   a scan reception this node itself
-					 *   declined - on the counter it carries,
-					 *   or for carrying none - is
-					 *   RSTX_BCAST_SLOT_RX_STALE. */
+					 *   it. A window whose sync, or whose
+					 *   restore of the network's map after
+					 *   it, Core refused is
+					 *   RSTX_BCAST_SLOT_SCAN_REFUSED, and a
+					 *   scan reception this node itself
+					 *   declined - for carrying no timeframe
+					 *   counter, or a payload of another
+					 *   length - is RSTX_BCAST_SLOT_RX_STALE.
+					 */
 	RSTX_BCAST_SLOT_SCAN_REFUSED = 11, /**< Scan window that caught a frame and
 					 *   offered it, and whose
 					 *   `CORE_Tref_Sync_Command` Core refused
-					 *   for a rule of its own. The node
-					 *   did NOT join: it stays scanning on
-					 *   the counter it already held and is
-					 *   met by the flood again. Separate
-					 *   from SCAN_SYNC because a reader
-					 *   counting joins out of a stored
-					 *   record would otherwise count this
-					 *   one, and separate from RX_STALE
-					 *   because what declined it was Core
-					 *   and not this node. Counted in
+					 *   for a rule of its own, or whose
+					 *   restore of the network's map Core
+					 *   refused after that synchronization,
+					 *   which the node then released.
+					 *   The node did NOT join: it stays
+					 *   scanning and is met by the flood again.
+					 *   Separate from SCAN_SYNC because a
+					 *   reader counting joins out of a stored
+					 *   record would otherwise count this one,
+					 *   and separate from RX_STALE because
+					 *   what declined it was Core and not this
+					 *   node. Counted in
 					 *   rstx_bcast_stats.stale_syncs like
-					 *   every other declined reception. */
+					 *   every other declined reception.
+					 */
 	RSTX_BCAST_SLOT_RX_STALE = 10,	/**< Received a frame this node declined as
 					 *   a synchronization source, so it was not
 					 *   synchronized from and not relayed: its
-					 *   header announced no timeframe
-					 *   counter, or its payload is not
-					 *   this protocol's length, or - on a
-					 *   flood reception - Core refused the
-					 *   sync it was offered to. Counted in
-					 *   rstx_bcast_stats.stale_syncs. */
+					 *   header announced no timeframe counter,
+					 *   or its payload is not this protocol's
+					 *   length, or - on a flood reception -
+					 *   Core refused the sync it was offered
+					 *   to. Counted in
+					 *   rstx_bcast_stats.stale_syncs.
+					 */
 };
 
 /**
@@ -493,19 +530,30 @@ typedef void (*rstx_bcast_frame_cb_t)(struct rstx_bcast *bcast,
  *
  * The protocol's attributes, the ones `PROTOCOL-MGMT-SET.request` writes
  * before the protocol is scheduled, with the two callbacks the
- * procedure's points of contact bind. A field left zero takes its
- * default, which is how this binding reads an attribute left unset:
- * binding shape rather than a rule of the protocol.
+ * procedure's points of contact bind. Every attribute is stated:
+ * rstx_bcast_config_default() fills the defaults, and rstx_bcast_start()
+ * refuses a zero where the protocol's attribute is a count or a duration
+ * other than the discovery step, as the BCAST section's Primitives
+ * require them to be greater than 0.
  *
  * Defaults (rstx_bcast_config_default): duration_tu 2^32 - 1,
- * timeframe_tu 1024, action_slot_tu 66, scan_slot_tu = timeframe_tu,
- * resync_threshold 10, max_refused_timeframes 16, payload_len 4, and
- * mode from the Kconfig choice. 1024 TU is this protocol's own pick
+ * timeframe_tu 1024, action_slot_tu 0, which the start derives,
+ * scan_slot_tu = timeframe_tu, resync_threshold 10, clock_accuracy_ppb,
+ * nslots and ntx from Kconfig, max_refused_timeframes 16, payload_len 4,
+ * and mode from the Kconfig choice. 1024 TU is this protocol's own pick
  * and not a departure from anything: no OpenSTX document fixes a
- * timeframe duration, and a short one lets the test suites cover many
- * timeframes cheaply. Zero-valued fields are replaced by the defaults
- * at rstx_bcast_start, except `duration_tu` and `payload_len`, whose
- * zeroes are refused.
+ * timeframe duration, and a short one lets a host test cover many
+ * timeframes cheaply. The action slot is not a constant of this
+ * protocol: the start derives the least that holds what an action slot
+ * has to on the Core and the build it runs on. A zero is refused at
+ * rstx_bcast_start in every count and duration but `scan_step_tu`, whose
+ * zero derives the step, `action_slot_tu`, whose zero derives the slot,
+ * and `scan_slot_tu`, whose zero takes `timeframe_tu`. In the other
+ * fields a zero is a legal value: `role` and `mode` take it as one of
+ * theirs, `channel_map`'s is the empty map, `clock_accuracy_ppb`'s two
+ * clocks that agree exactly, `protect`'s no protection, `network_key`'s
+ * the key of all zeros, `callback_ns`'s callbacks that take no time
+ * inside an end event, and a callback's none.
  *
  * Constraints: scan_slot_tu must equal timeframe_tu for the follower's
  * grid to line up after synchronization (the TREF advance of the first
@@ -513,17 +561,19 @@ typedef void (*rstx_bcast_frame_cb_t)(struct rstx_bcast *bcast,
  * rstx_bcast_start rejects a follower configuration that breaks it,
  * which is one of the refusals the start makes; the record's width and
  * the discovery step's own range are two more. The scan RX slot is
- * committed with the discovery intent, which is what arms it as a
- * whole-slot detection window; the step range below is what keeps the
- * slot past that window's fit bound. scan_step_tu must be longer than
- * the tail Core leaves at the end of that slot, so that one step
- * clears the stretch the tail leaves uncovered, and no longer than
- * timeframe_tu less that tail, so the moved phase lands inside the
- * next window (see the field); rstx_bcast_start derives it from the
- * bound Core when it is zero and rejects a value outside that range.
- * The flood layout must fit its timeframe
- * (nslots * action_slot_tu <= timeframe_tu); rstx_bcast_start rejects
- * a configuration that does not.
+ * committed with the discovery intent, which is what arms it as a whole-slot detection window; the
+ * step range below is measured against the stretch of the window Core
+ * will place, so a slot Core would cover with the guarded form is held
+ * to the range that form needs and no check of the form is owed.
+ * scan_step_tu must be longer than the stretch of a timeframe_tu
+ * timeframe its discovery window leaves uncovered - what back-to-back
+ * windows of that duration leave between them - read from Core, so that
+ * one step clears it, and no longer than timeframe_tu less that
+ * stretch, so the moved phase lands inside the next window (see the
+ * field); rstx_bcast_start derives it from the bound Core when it is
+ * zero and rejects a value outside that range. The flood layout must
+ * fit its timeframe (nslots * action_slot_tu <= timeframe_tu);
+ * rstx_bcast_start rejects a configuration that does not.
  */
 struct rstx_bcast_config {
 	enum rstx_bcast_role role;	/**< Node role. */
@@ -532,10 +582,12 @@ struct rstx_bcast_config {
 	 * interval this instance reserves. Every timeframe it opens is
 	 * charged to the interval, a retried opening's included, and the
 	 * instance opens no cycle that would run past it: it stops
-	 * scheduling, enters RSTX_BCAST_STATE_DONE and reports it.
-	 * Zero is refused at start, and so is any interval shorter than
-	 * the first cycle; rstx_bcast_config_default() fills the longest
-	 * the field holds, 2^32 - 1 TU.
+	 * scheduling, enters RSTX_BCAST_STATE_DONE, or
+	 * RSTX_BCAST_STATE_DONE_EARLY after a last flood whose ASC
+	 * terminated early, and reports it. Zero is refused at start,
+	 * and so is any interval shorter than the first cycle;
+	 * rstx_bcast_config_default() fills the longest the field holds,
+	 * 2^32 - 1 TU.
 	 *
 	 * A protocol that declares its interval is what lets anything
 	 * else be scheduled around it, which is the whole reason the
@@ -562,11 +614,31 @@ struct rstx_bcast_config {
 	 * ALL nodes of a network must agree on it, and nothing on air carries
 	 * it: a follower whose period differs meets the network only where
 	 * the two periods' multiples coincide - hearing a fraction of the
-	 * beacons, or all of them and nothing in between - and never runs
-	 * its misses to `resync_threshold`, so the failure is silent.
+	 * beacons, or all of them and nothing in between - and never runs its
+	 * misses to `resync_threshold`, so the failure is silent.
 	 */
 	uint32_t timeframe_tu;
-	uint32_t action_slot_tu;	/**< Beacon slot duration in TU (default 66). */
+	/**
+	 * Duration in TU of every action slot of a flood, the beacon's
+	 * included: the protocol's `BCAST_ACTION_DURATION`. It must hold a
+	 * reception of the largest frame past the offset the start writes,
+	 * the next action's arm, the drift room the offset leaves, again
+	 * past the window's late edge, and the time this protocol and the
+	 * application's callbacks take inside the end event of the action
+	 * before it, or the start refuses it.
+	 *
+	 * Zero, the default, derives it: the start runs the least whole
+	 * number of TU that holds all of that on the Core and the build it
+	 * runs on, with the offset it writes for that duration, and
+	 * rstx_bcast_action_slot_tu_get() answers it. The figures it is
+	 * derived from are each node's own - the RAL's leads, the binding's
+	 * issue path, this protocol's handling time and `callback_ns` - so
+	 * a network whose nodes may derive different slots, built for other
+	 * parts, bindings or callbacks, sets the same value on every node
+	 * instead: two nodes running different slots share no action
+	 * boundary but the first.
+	 */
+	uint32_t action_slot_tu;
 	uint32_t scan_slot_tu;	/**< Follower scan RX slot duration in TU (default timeframe_tu). */
 	/**
 	 * How far a follower steps its scan grid between one discovery
@@ -575,14 +647,14 @@ struct rstx_bcast_config {
 	 * it is testing the rule itself.
 	 *
 	 * A scan window is a whole timeframe and Core covers only part of
-	 * it - `rstx_core_scan_blind_ticks()` is what is left over - so a
-	 * follower whose
-	 * scan grid advanced by exactly one timeframe would put the
-	 * uncovered stretch at the same phase forever: a beacon falling
-	 * in it would be missed by every window, not just by one. The
-	 * follower therefore inserts one skip-only timeframe of this
-	 * length before each discovery window, which slides the whole
-	 * scan grid against the network's.
+	 * it - `rstx_core_scan_blind_ticks()` is what is left over, the
+	 * BCAST section's input `BCAST_DISCOVERY_GAP`, which the start
+	 * fills from that query - so a follower whose scan grid advanced
+	 * by exactly one timeframe would put the uncovered stretch at the
+	 * same phase forever: a beacon falling in it would be missed by
+	 * every window, not just by one. The follower therefore inserts
+	 * one skip-only timeframe of this length before each discovery
+	 * window, which slides the whole scan grid against the network's.
 	 *
 	 * The range is what makes one step enough, and it is the stretch
 	 * at both ends: a step longer than the stretch clears it, and a
@@ -600,35 +672,56 @@ struct rstx_bcast_config {
 	 * node can see this and no node need share it.
 	 */
 	uint32_t scan_step_tu;
-	uint8_t resync_threshold;	/**< Consecutive misses before rescanning (default 10). */
+	/** Consecutive misses before rescanning (default 10): the protocol's
+	 *  `BCAST_RESYNC_THRESHOLD`. ALL nodes of a network must agree on
+	 *  it, the timesync node included, since it sizes the drift room of
+	 *  the `coreTxOffset` the start writes. */
+	uint8_t resync_threshold;
+	/**
+	 * The bound on the deviation between the clock rates of two devices
+	 * of the network, in parts per billion: the protocol's
+	 * `BCAST_CLOCK_ACCURACY` (default
+	 * CONFIG_READYSTX_BCAST_CLOCK_ACCURACY_PPB). ALL nodes of a network
+	 * must agree on it, the timesync node included, since with
+	 * `resync_threshold` it sizes the drift room of the `coreTxOffset`
+	 * the start writes. It is the network's figure, set for the least
+	 * accurate pair of clocks the network holds, and not one a node
+	 * takes from its own clock: Core's pairwise bound, which a node's
+	 * receive windows widen by, is not written here and sizes nothing
+	 * the start writes, and the start reads it only to refuse a node
+	 * whose bound is wider than this one. Zero is a legal value, clocks
+	 * that agree exactly, and leaves the offset no drift room.
+	 */
+	uint64_t clock_accuracy_ppb;
 	/**
 	 * The protocol's `BCAST_MAX_REFUSED_TIMEFRAMES` (default 16): how
-	 * many consecutive timeframes may carry a refused action request,
-	 * and how many timeframes may be opened with no action reaching the
-	 * radio, before the node stops scheduling and reports
-	 * RSTX_BCAST_STATE_STALLED, an EARLY_TERMINATION. The opening
-	 * rstx_bcast_start makes counts. Zero takes the default, which is
-	 * how this binding reads an attribute left unset.
+	 * many consecutive flood timeframes may carry a refused action
+	 * request, a discovery cycle neither advancing nor clearing that
+	 * count, and how many cycles may be opened since Core last reported
+	 * the conclusion of one of the protocol's actions other than in
+	 * processing one of its requests, before the node stops scheduling
+	 * and reports RSTX_BCAST_STATE_STALLED, an EARLY_TERMINATION. The
+	 * opening rstx_bcast_start makes counts. Zero is refused at start.
 	 */
 	uint8_t max_refused_timeframes;
 	/**
 	 * Action slots per timeframe, slot 0 being the TS-initiated
 	 * beacon. What a node does across them is `mode`'s: under
-	 * Glossy it transmits in the slot after each reception it
-	 * synchronized from and listens in the rest, under Robust
-	 * Flooding it transmits from the payload it holds until its
-	 * budget is spent and then stops. Either way it transmits at
-	 * most `ntx` times per timeframe. On a one-hop bench with room
-	 * for the alternation this puts the TS on even slots and the
-	 * followers concurrently on odd slots until the budgets are
-	 * spent, which is the synchronous transmission this protocol
-	 * exists to exercise; a layout that leaves the alternation
-	 * fewer actions than the budget asks for places fewer of them
-	 * under Glossy. Whether an action stands between one flood's
-	 * last transmission and the next flood's beacon is a question
-	 * about the last SLOT rather than about the budget: a flood
-	 * whose last slot is a transmission is followed by the next
-	 * flood's beacon with nothing in between.
+	 * Glossy it transmits in the slot after each successful
+	 * reception it does not decline and listens in the others,
+	 * under Robust Flooding it transmits from the payload it holds,
+	 * and in either mode it stops once its budget is spent. Either
+	 * way it transmits at most `ntx` times per timeframe. On a
+	 * one-hop bench with room for the alternation this puts the TS
+	 * on even slots and the followers concurrently on odd slots
+	 * until the budgets are spent, which is the synchronous
+	 * transmission this protocol exists to exercise; a layout that
+	 * leaves the alternation fewer actions than the budget asks for
+	 * places fewer of them under Glossy. Whether an action stands
+	 * between one flood's last transmission and the next flood's
+	 * beacon is a question about the last SLOT rather than about
+	 * the budget: a flood whose last slot is a transmission is
+	 * followed by the next flood's beacon with nothing in between.
 	 *
 	 * The layout has no special cases: 1 is a bare beacon, 2 with
 	 * `ntx` 1 puts a single relay behind it, and the default comes
@@ -657,10 +750,14 @@ struct rstx_bcast_config {
 	 *  budget and its layout let it place more than one. */
 	enum rstx_bcast_mode mode;
 	/**
-	 * Channels the flood hops over, as a set: bit `n` means channel
-	 * `n` is in use. Zero is no hopping at all, which is the default
-	 * and leaves the radio on whatever channel the application
-	 * configured through the RAL.
+	 * Channels the flood hops over - the protocol's
+	 * `BCAST_CHANNEL_MAP` - as a set: bit `n` means channel `n` is in
+	 * use. Zero is the empty map and the default: no hopping at all. It
+	 * is written as any other map, so Core holds it whatever an earlier
+	 * run or the application left there and selects no channel: every
+	 * action is carried on the channel the RAL holds, the application's
+	 * or the last one Core selected in an earlier hopping run, and the
+	 * network meets only where every node's RAL holds the same one.
 	 *
 	 * This protocol computes no channel. It writes the map to
 	 * `coreChannelMap` and Core selects a member per action, mixing
@@ -688,17 +785,40 @@ struct rstx_bcast_config {
 	 * length is not one of this protocol's frames, so it is neither
 	 * joined, synchronized from nor relayed. Its content is the
 	 * application's (`payload_cb`), and the frame carries nothing
-	 * else behind the Core header but, where a cipher is compiled in,
-	 * the integrity code the seal appends.
+	 * else behind the Core header but, where the run is protected
+	 * (`protect`), the integrity code the seal appends.
 	 *
-	 * Zero is refused at start rather than defaulted, because a flood
-	 * with no payload is not one this protocol runs. The start creates
-	 * its CorePackets with this length as their `max_data_len`, so a
-	 * length the bound PHY cannot carry behind the largest Core header
-	 * ends Core's create with ERROR_INVALID_VALUE and the start with
-	 * it. rstx_bcast_config_default() fills 4.
+	 * Zero is refused at start, because a flood with no payload is not
+	 * one this protocol runs. The start creates its CorePackets with
+	 * this length as their `max_data_len`, so a length the bound PHY
+	 * cannot carry behind the largest Core header ends Core's create
+	 * with ERROR_INVALID_VALUE and the start with it.
+	 * rstx_bcast_config_default() fills 4.
 	 */
 	uint8_t payload_len;
+	/**
+	 * Whether the network's frames are protected: the protocol's
+	 * `BCAST_PROTECTION`. Every start checks that `coreSecurityEnabled`
+	 * is off; where true, it writes `network_key` to `coreSecurityKey`
+	 * and then TRUE to `coreSecurityEnabled`, and a stop gives protection
+	 * back; a Core whose RAL has no cipher refuses the key write, and the
+	 * start with Core's status. ALL nodes of a network must agree on it,
+	 * since a protected frame carries an integrity code an unprotected
+	 * reception reads as payload. rstx_bcast_config_default() fills
+	 * false.
+	 */
+	bool protect;
+	/**
+	 * The network key, sixteen octets in order: the protocol's
+	 * `BCAST_NETWORK_KEY`, which the start writes to `coreSecurityKey`
+	 * where `protect` is true and reads nowhere else. One per network,
+	 * and what separates networks whose frames are protected, since no
+	 * frame names its network. The start writes it from this structure
+	 * and the instance keeps no copy of it. rstx_bcast_config_default()
+	 * fills zeros; this tree provisions no key, so a deployment's key
+	 * is the application's to supply.
+	 */
+	uint8_t network_key[RSTX_RAL_CRYPTO_KEY_LEN];
 	/** The timesync node's payload source, asked at every flood
 	 *  opening; NULL floods zeros. Not an attribute but the binding of
 	 *  `AscInitialPayload` (rstx_bcast_payload_cb_t). A follower
@@ -708,12 +828,29 @@ struct rstx_bcast_config {
 	 *  attribute but the binding of the primitive
 	 *  (rstx_bcast_data_cb_t). The timesync node never calls it. */
 	rstx_bcast_data_cb_t data_cb;
+	/**
+	 * The longest the application's callbacks take inside one Core end
+	 * event, in nanoseconds: the protocol's
+	 * `BCAST_ORCHESTRATION_TIME`. The callbacks run inside the end
+	 * events Core delivers to this instance, and the request of the
+	 * action after an end follows what they do there, so the start
+	 * holds every action slot to this as well as to this protocol's
+	 * own time there, CONFIG_READYSTX_BCAST_HANDLING_NS, neither of
+	 * which Core's `coreActionLead` counts. Zero, the default,
+	 * declares callbacks that take no time, which is what a node with
+	 * none declares; an application whose callbacks do work declares
+	 * the longest it measured, as samples/bcast does for its report
+	 * line.
+	 */
+	uint32_t callback_ns;
 };
 
 /**
- * @brief Fill cfg with the defaults for the given role.
+ * @brief Fill cfg with the protocol's defaults for the given role.
  *
- * Implementation-level, not an OpenSTX primitive.
+ * Implementation-level, not an OpenSTX primitive (toy protocol). Each
+ * value is picked for a reason of its own, and every field it does not
+ * name is zero.
  *
  * `scan_slot_tu` is filled with the default `timeframe_tu`, not left
  * to track it: a caller that changes `timeframe_tu` afterwards must
@@ -722,12 +859,13 @@ struct rstx_bcast_config {
  * (see struct rstx_bcast_config) and a follower start refuses them
  * otherwise.
  *
- * `scan_step_tu` is left ZERO, which is not the same choice. Its
- * default is not a constant of this protocol: it is derived from the
- * discovery tail of the Core the instance is started against, and this
- * function is given no Core. Zero is how a caller asks for the derived
- * value, so leaving the field alone is the right thing rather than an
- * omission.
+ * `scan_step_tu` and `action_slot_tu` are left ZERO, which is not the
+ * same choice. Neither default is a constant of this protocol: the
+ * step is derived from the discovery tail of the Core the instance is
+ * started against and the slot from what an action slot has to hold
+ * there, and this function is given no Core. Zero is how a caller asks
+ * for the derived value, so leaving the fields alone is the right
+ * thing rather than an omission.
  *
  * @param cfg  Configuration to initialize.
  * @param role Role to configure for.
@@ -744,73 +882,134 @@ void rstx_bcast_config_default(struct rstx_bcast_config *cfg,
  * TREF and start beaconing; followers start scanning.
  *
  * Core wakes the RAL bound to it wherever it needs radio time, so the
- * RAL may be in SLEEP when this is called. coreTuSize handling is
- * the protocol's job: if the attribute is still unset (reads 0), the
- * protocol sets 488 radio ticks per TU (16 MHz / 32768 Hz); a value the
- * application configured beforehand is kept.
+ * RAL may be in SLEEP when this is called. The protocol writes no
+ * coreTuSize: it runs on the value Core holds, the application's where
+ * one was written and Core's initial value otherwise.
  *
  * coreTxOffset is handled the other way round and deliberately: the
- * protocol WRITES it, to the floor the bound PHY imposes
- * (rstx_core_tx_offset_floor_tu()), and a value the application
+ * protocol WRITES it, to the smallest whole TU covering a reception's
+ * guard ahead of the PTA, `coreRxGuard`, what the bound PHY airs ahead
+ * of a PTA, `corePrePtaDuration` - the headers of a frame at the
+ * window's early edge, which the radio listens for ahead of that edge -
+ * and the drift room: the deviation the network's clock-rate bound,
+ * `clock_accuracy_ppb`, allows over `resync_threshold` timeframes and
+ * the flood's actions, which keeps a follower's window whole at its
+ * early edge while it holds its lock. A value the application
  * configured beforehand is overwritten. The offset is a network
  * constant rather than a local setting - a node whose value differs
  * from its peers' arms its receive windows around a different instant
  * and hears nothing - so it belongs to whoever owns the grid, which
- * here is the protocol. Zero on a platform whose PTA appears on air
- * with nothing ahead of it, so this changes nothing on the simulator.
+ * here is the protocol; for the same reason every node of a network
+ * runs one `coreRxGuard`, one `resync_threshold` and one
+ * `clock_accuracy_ppb`, whatever its own clock: a node's offset does
+ * not follow Core's bound for its own crystal. On the simulator, whose
+ * PTA appears on air with nothing ahead of it, the guard and the room
+ * set it: three TU at the build's 800-tick guard, the default 120000
+ * ppb bound and the default threshold and timeframe. On the nRF52 at
+ * that guard, the default 488-tick TU, the same bound and the sample's
+ * layout - its 64 TU slot and 1024 TU timeframe on Bluetooth LE 1M, its
+ * 128 TU slot and 2048 TU timeframe on IEEE 802.15.4 - it is five TU on
+ * Bluetooth LE 1M, whose 896 ticks of headers precede the PTA, on either
+ * part, and eleven on IEEE 802.15.4, whose 3072 do, each protected or not.
+ * The sample's doubled periods grow the room: seven TU on
+ * Bluetooth LE 1M at 2048 TU and fourteen on IEEE 802.15.4 at 4096 TU.
  *
  * The binding of `PROTOCOL-MGMT-SCHED.request`: `config` carries the
  * attributes `PROTOCOL-MGMT-SET.request` would have written beforehand,
- * and `config->role` the `Role`. A start refused before its first
- * timeframe is scheduled reports no termination, having scheduled
- * nothing; one whose first timeframes end the instance before it
- * returns has reported that termination through `cb`, once.
+ * and `config->role` the `Role`; the return value binds
+ * `PROTOCOL-MGMT-SCHED.confirm`, 0 wherever the protocol executes and
+ * negative where it does not. A refused start reports no termination,
+ * whether it was refused before its first timeframe was scheduled or at
+ * that timeframe's opening, having not executed; one whose first
+ * timeframes end the instance before it returns has executed, returns 0,
+ * and has reported that termination through `cb`, once.
  *
- * The instance must not already be running: this call zeroes it before
- * it reads anything, because a caller-allocated instance may hold
- * nothing but stack garbage, so it cannot tell a fresh one from a live
- * one. Starting over a live instance abandons its CorePackets;
- * rstx_bcast_stop() first.
+ * The instance must be in RSTX_BCAST_STATE_IDLE - zero-initialised, as
+ * static storage is, or returned there by rstx_bcast_stop() - and any
+ * other is refused with -EBUSY before anything is touched, the running
+ * instance and its Core left as they were: a start over a live run would
+ * clear the state that owns its actions in Core's schedule. An instance
+ * allocated on the stack holds whatever the stack held, so its caller
+ * zeroes it first. The start clears the instance but for the record
+ * callback rstx_bcast_frame_cb_set() registered on it.
  *
  * @param bcast     Caller-allocated protocol instance.
  * @param core      Initialized Core instance the protocol drives.
- * @param config    Configuration; required. Zeroed fields select the
- *                  defaults, except `role` and `mode`, whose zeroes
- *                  are legal values this call cannot tell from unset:
- *                  zero is RSTX_BCAST_ROLE_TS, so a zeroed config
- *                  starts a timesync node, and zero is
- *                  RSTX_BCAST_GLOSSY, so it floods Glossy whichever
- *                  mode the image was built for - and except
- *                  `duration_tu` and `payload_len`, whose zeroes are
- *                  refused, so a zeroed config does not start at all.
- *                  Fill the struct through
- *                  rstx_bcast_config_default().
+ * @param config    Configuration; required. A zero is refused in
+ *                  every count and duration but `scan_step_tu`, whose
+ *                  zero derives the step, `action_slot_tu`, whose zero
+ *                  derives the slot, and
+ *                  `scan_slot_tu`, whose zero takes `timeframe_tu`,
+ * so a
+ *                  zeroed config does not start at all; `role` and
+ *                  `mode` take zero as the legal values
+ *                  RSTX_BCAST_ROLE_TS and RSTX_BCAST_GLOSSY. Fill the
+ *                  struct through rstx_bcast_config_default().
  * @param cb        Notification callback; may be NULL.
  * @param user_data Opaque pointer passed to each cb invocation, and to
  *                  the config's `payload_cb` and `data_cb`.
  *
- * @return 0 on success, negative on invalid arguments, a follower
+ * @return 0 on success, negative on invalid arguments, a node whose
+ *         own clock-rate bound, Core's
+ *         rstx_core_system_time_accuracy_get(), is wider than the
+ *         configuration's `clock_accuracy_ppb` (-EINVAL, before the Core event sink is taken),
+ *         a follower
  *         scan slot that is not the timeframe duration, a scan step
- *         outside its range, a receive slot Core would not run,
- *         when the initial Core commands fail - in a build with a cipher,
- *         the network key's write to `coreSecurityKey` and the `TRUE`
- *         written to `coreSecurityEnabled` among them, each returning
- *         what Core reported - or when the first timeframe could not be
- *         committed at all. In a build with a cipher a start that finds
- *         Core's `coreSecurityEnabled` already `TRUE` is refused with
- *         -EALREADY before it writes anything. Every failure returns the
- *         CorePackets the call created, and one found before the first
- *         commit leaves nothing scheduled, and protection off with its
- *         key removed where the start had written the key, so the same
- *         Core takes a corrected start. A first opening Core refuses -
- *         the timeframe, or the skip standing in for a first action it
- *         refused - leaves the instance RSTX_BCAST_STATE_IDLE, and first
- *         timeframes none of whose actions reached the radio until the
- *         bound leave it RSTX_BCAST_STATE_STALLED; each leaves in Core
- *         the timeframes committed ahead of the refusal, and
- *         rstx_core_init() is what clears them, as after a stall. Where
- *         those timeframes spend the whole reserved interval instead, the
- *         call returns 0 with the instance RSTX_BCAST_STATE_DONE.
+ *         outside its range, an action slot too short to hold a
+ *         reception of one of its frames past the offset it writes and
+ *         the receive guard - the frame whose PTA is at the window's
+ *         late edge, or the detection deadline where that is later -
+ *         the part of Core's `coreActionLead` the offset does not
+ *         cover, and the time this protocol and the
+ *         application's callbacks take inside an end event,
+ * whether the role
+ *         transmits or
+ *         receives in it, a derived action slot
+ *         whose flood does not fit the timeframe, when the
+ *         initial Core commands fail -
+ *         where `protect` is set, the network key's write to
+ *         `coreSecurityKey` and the `TRUE` written to
+ *         `coreSecurityEnabled` among them, each returning what Core
+ *         reported, which on a Core whose RAL has no cipher is the key
+ *         write's refusal - or when the first timeframe could not be
+ *         committed at all. An instance not in RSTX_BCAST_STATE_IDLE
+ *         is refused with -EBUSY before anything is touched.
+ * A start that finds Core's
+ *         `coreSecurityEnabled` already `TRUE` is refused with
+ *         -EALREADY before it writes the network key, whether or not
+ *         `protect` is set. A start
+ *         whose first cycle - a timesync node's flood timeframe, a
+ *         follower's discovery step and window - would number a
+ *         timeframe past the last value its Core's TFC holds, taking
+ *         it back to 0, is refused with -EOVERFLOW before it writes
+ *         anything, in either role and whether or not `protect` is
+ *         set.
+ *         Every failure returns the CorePackets the call created, and
+ *         one found before the first commit leaves nothing scheduled,
+ *         and protection off with its key removed where the start had
+ *         written the key, so the same Core takes a corrected start. A
+ *         first opening Core refuses - the timeframe, or the skip
+ *         standing in for a first action it refused - leaves the instance
+ *         RSTX_BCAST_STATE_IDLE and leaves in Core the timeframes
+ *         committed ahead of the refusal, and rstx_core_init() is what
+ *         clears them, as after a stall. Where `protect` is set and a
+ *         slot the start scheduled stands ahead, it also leaves
+ *         protection on and the network key installed: the `FALSE` the
+ *         refusal writes meets that slot, which freezes Core's
+ *         configuration, and it is not written again, so
+ *         protection stays on until the application writes `FALSE` once
+ *         the slot has ended, or until rstx_core_init().
+ * A start whose first timeframes end the
+ *         instance before the call returns has executed and returns 0:
+ *         with the instance RSTX_BCAST_STATE_STALLED where none of their
+ *         actions reached the radio until a bound stopped it,
+ *         the instance then holding its CorePackets until
+ *         rstx_bcast_stop() as after any stall, and, where `protect` is
+ *         set, protection on with the network key installed until a
+ *         `FALSE` is taken, which Core refuses while a slot the start
+ *         scheduled stands ahead; and
+ *         RSTX_BCAST_STATE_DONE or RSTX_BCAST_STATE_DONE_EARLY where they
+ *         spend the whole reserved interval.
  */
 int rstx_bcast_start(struct rstx_bcast *bcast, struct rstx_core *core,
 		     const struct rstx_bcast_config *config,
@@ -830,25 +1029,26 @@ int rstx_bcast_start(struct rstx_bcast *bcast, struct rstx_core *core,
  * RSTX_BCAST_STATE_IDLE when the call returns, and its counters stay
  * readable.
  *
- * In a build with a cipher the run turned Core's protection on, and the
- * stop turns it off: after the cancel it writes `FALSE` to
- * `coreSecurityEnabled`, Core removes the key, and the RAL sets every
- * copy of it to zero before it reports the removal. Core refuses a
- * configuration write only while an action slot is upcoming, and the
- * cancel leaves none of the run's: the remainder of the slot it ended,
- * and a skip of the run still ahead, are skips, which freeze nothing.
- * So the stop returns with protection off and the key gone, in every
- * phase of the run. Where Core refuses the write anyway - a RAL busy
- * with another client's operation - the stop returns all the same,
- * protection stays on with the key installed, and a start on that Core
- * is refused until protection is off. A build without a cipher cancels
- * the same way and writes nothing.
+ * Where the run turned Core's protection on (`protect`), the stop gives
+ * it back: after the cancel it writes `FALSE` to `coreSecurityEnabled`,
+ * and where Core takes the write it removes the key, the RAL setting
+ * every copy of it to zero before it reports the removal. Core refuses a
+ * configuration write while a future slot stands, a skip included, and
+ * after the cancel the remainder of the slot it ended, or a skip of the
+ * run still ahead, stands until its interval has ended. So a stop called
+ * from the application while the run's last timeframe stands returns
+ * with protection on and the key installed, and a start on that Core is
+ * refused until protection is off, which the application's own `FALSE`
+ * write does once that timeframe has ended; a stop asked at an action's
+ * end, which commits nothing more, or once the run's last timeframe has
+ * ended, returns with the key gone. A run without protection cancels the
+ * same way and writes nothing.
  *
- * The same Core takes the next rstx_bcast_start() straight away,
- * without rstx_core_init(): the skip the stop scheduled leaves no
- * timeframe of the run partly allocated and freezes nothing the start
- * writes, and the next run's first timeframe follows the stopped run's
- * last.
+ * The same Core takes the next rstx_bcast_start() once the stopped run's
+ * last timeframe has ended and protection is off, without
+ * rstx_core_init(): the skip the stop
+ * scheduled leaves no timeframe of the run partly allocated, and it
+ * freezes the start's configuration writes until it has ended.
  *
  * This is the first half of the documented recovery from a stall:
  * stop, `rstx_core_init` on the same still-IDLE RAL, then
@@ -861,25 +1061,29 @@ int rstx_bcast_start(struct rstx_bcast *bcast, struct rstx_core *core,
  * failed, and twice in a row.
  *
  * Safe from inside a protocol callback as well, and there it is
- * DEFERRED: a callback runs in the middle of the slot chain, which
- * goes on using the instance after the callback returns, so releasing
- * anything at that point would pull the ground out from under the
- * chain that called it. Asked from there, the release happens as that
- * event handler unwinds - the first moment no frame of the protocol is
- * on the stack - and the state reads IDLE from then on. Asked from the
+ * DEFERRED: a callback runs in the middle of the slot chain, which goes
+ * on using the instance after the callback returns, so releasing
+ * anything at that point would pull the ground out from under the chain
+ * that called it. Asked from there, the release happens as that event
+ * handler unwinds - the first moment no frame of the protocol is on the
+ * stack - and the state reads IDLE from then on. Asked from the
  * notification of a beacon sent or of a first reception, or from a
- * payload's delivery, it also ends the slot chain there: nothing
- * further is committed, so the stop at the unwind finds the run holding
- * no action and nothing of it ahead, which in a build with a cipher is
- * where Core takes the FALSE write and the key goes. Everywhere else
- * the call is immediate. It is not legal from inside
- * rstx_bcast_start(), which has not finished taking what this would
- * give back.
+ * payload's delivery, it also ends the slot chain there: nothing further
+ * is committed, so the stop at the unwind finds the run holding no
+ * action and nothing of it ahead, which in a protected run is where Core
+ * takes the FALSE write and the key goes. Asked from a callback
+ * rstx_bcast_start() makes before it returns - the first beacon's
+ * payload, or the termination of first timeframes that ended the
+ * instance - it is deferred the same way, to the moment the start
+ * returns, and the start then runs no further callback of the instance.
+ * Everywhere else the call is immediate, the report of the running or
+ * scanning state the start makes as the last thing before it returns
+ * included.
  *
  * What it does NOT do is clear the timeframes a stalled instance
- * committed ahead of the clock, which stand in Core until they have run,
- * so the recovery from a stall runs rstx_core_init() between the stop
- * and the next start.
+ * committed ahead of the clock, which stand in Core until they have
+ * run, so the recovery from a stall runs rstx_core_init() between the
+ * stop and the next start.
  *
  * Implementation-level, not an OpenSTX primitive: the draft gives
  * the layer above no primitive that ends a protocol, and the stop is
@@ -892,7 +1096,7 @@ void rstx_bcast_stop(struct rstx_bcast *bcast);
 /**
  * @brief Read the current protocol state.
  *
- * Implementation-level, not an OpenSTX primitive.
+ * Implementation-level, not an OpenSTX primitive (toy protocol).
  *
  * @param bcast Protocol instance.
  *
@@ -901,9 +1105,26 @@ void rstx_bcast_stop(struct rstx_bcast *bcast);
 enum rstx_bcast_state rstx_bcast_state_get(const struct rstx_bcast *bcast);
 
 /**
- * @brief Copy the current protocol counters.
+ * @brief Read the action slot the instance runs.
+ *
+ * The configuration's `action_slot_tu` as the last rstx_bcast_start()
+ * that returned 0 took it, or, where that was 0, the slot the start
+ * derived: the least whole number of TU holding what an action slot
+ * has to on the Core and the build it runs on. 0 on an instance never
+ * started.
  *
  * Implementation-level, not an OpenSTX primitive.
+ *
+ * @param bcast Protocol instance.
+ *
+ * @return The action slot duration in TU.
+ */
+uint32_t rstx_bcast_action_slot_tu_get(const struct rstx_bcast *bcast);
+
+/**
+ * @brief Copy the current protocol counters.
+ *
+ * Implementation-level, not an OpenSTX primitive (toy protocol).
  *
  * @param bcast Protocol instance.
  * @param out   Destination for the counter snapshot.
@@ -919,14 +1140,16 @@ void rstx_bcast_stats_get(const struct rstx_bcast *bcast,
  * NULL check per timeframe. Recording itself is unconditional, so the
  * behaviour a trace shows is the behaviour every other build runs.
  *
- * Call it AFTER rstx_bcast_start(), which zeroes the instance - it
- * cannot read a registration out of memory the caller has not
- * initialized. Nothing is missed by doing so: the first record is
- * reported when the SECOND timeframe opens. A stall's documented
- * recovery is a stop and a re-init (rstx_bcast_stop), so an application
- * that restarts the protocol registers again.
+ * It may be called before rstx_bcast_start() or after it: the start
+ * keeps the registration the instance holds, so the records the start's
+ * own chain closes before it returns - a first timeframe Core refused
+ * whole, a stall inside the start - reach a callback registered before
+ * it, which one registered after it misses. A registration before the
+ * first start is made on a zero-initialised instance, which is the IDLE
+ * one the start takes. A stop keeps it too, so an application that
+ * restarts the protocol need not register again.
  *
- * Implementation-level, not an OpenSTX primitive.
+ * Implementation-level, not an OpenSTX primitive (toy protocol).
  *
  * @param bcast     Protocol instance.
  * @param cb        Callback, or NULL to stop reporting.
@@ -959,42 +1182,55 @@ struct rstx_bcast {
 
 	/**
 	 * Slot-0 CorePacket: the TS's beacon TX, a follower's scan and
-	 * slot-0 RX. @note internal
+	 * slot-0 RX. NULL before rstx_bcast_start() creates it and after a
+	 * stop deletes it. @note internal
 	 */
 	struct rstx_core_packet *packet;
 	/**
 	 * Flood TX CorePacket (both roles): the payload the relays carry
 	 * is written into it before each relay is committed, because the
-	 * bound RX CorePacket cannot back a second action.
-	 * One suffices - the chain keeps at most one action committed
-	 * per node. @note internal
+	 * bound RX CorePacket cannot back a second action. One
+	 * suffices - the chain keeps at most one action committed per
+	 * node. NULL before rstx_bcast_start() creates it and after a
+	 * stop deletes it.
+	 * @note internal
 	 */
 	struct rstx_core_packet *flood_packet;
 	/** TS: the CorePacket its listening slots use, kept apart from
-	 *  the beacon's. @note internal */
+	 *  the beacon's. NULL on a follower, and before rstx_bcast_start()
+	 *  creates it and after a stop deletes it. @note internal */
 	struct rstx_core_packet *flood_packet_alt;
-	/** Capture for the synchronously answered `coreTimeframeCounter`
-	 *  read: Core emits the end event into this instance's own sink,
-	 *  so the value is taken there and returned by
-	 *  core_timeframe_counter. @note internal */
-	uint64_t tfc_seen;
-	/** Capture for the synchronously answered `coreChannelMap` read,
-	 *  taken the way `tfc_seen` is: a map write that would change
-	 *  nothing is not issued at all. @note internal */
+	/** Capture for the synchronously answered `coreChannelMap` read:
+	 * Core emits the end event into this instance's own sink,
+	 *  so the value is taken there; a map write that would change
+	 *  nothing is not issued at all.
+	 *  @note internal */
 	uint64_t map_seen;
+	/** Capture for the synchronously answered `coreTimeframeCounter`
+	 *  read, taken the way `map_seen` is; set past
+	 *  the counter's end before each read, so a read nothing answered
+	 *  reads as a cycle that would wrap.
+	 *  @note internal */
+	uint64_t tfc_seen;
 	/** Capture for the synchronously answered `CORE_Tref_Get_Command`,
-	 *  taken the way `tfc_seen` is: the TREF a follower returning to
-	 *  scanning sets again to release the TFC its Core holds. Valid iff
-	 *  `tref_seen_valid`. @note internal */
+	 * taken the way `map_seen` is: the TREF a follower returning
+	 *  to scanning sets again to release the TFC its Core holds.
+	 * Valid iff `tref_seen_valid`. @note internal */
 	rstx_system_instant_t tref_seen;
 	/** The last `CORE_Tref_Get_Command` answered SUCCESS. @note internal */
 	bool tref_seen_valid;
+	/** A release of the held TFC the Core did not accept, owed until a
+	 *  `CORE_Tref_Set_Command` issued for it is accepted and issued
+	 *  again before each discovery window.
+	 *  @note internal */
+	bool tfc_release_owed;
 	/**
-	 * Short source address of the node that ORIGINATED the payload
-	 * this timeframe's relays carry, taken from the reception that
-	 * supplied it and passed as `src_addr` with every relay of it, so a
-	 * flood carries one identity however many hops it takes.
-	 * Meaningful only on a follower while `has_payload`. @note internal
+	 * Short source address of the node that ORIGINATED the payload this
+	 * timeframe's relays carry, taken from the reception that supplied
+	 * it and passed as `src_addr` with every relay of it, so a flood
+	 * carries one identity however many hops it takes. Meaningful only
+	 * on a follower while `has_payload`.
+	 * @note internal
 	 */
 	uint16_t relay_src_addr;
 	/**
@@ -1003,7 +1239,8 @@ struct rstx_bcast {
 	 * as `aux_sec`: a relay is sealed under the seed of the frame it
 	 * relays and airs that seed, so every frame of a flood carries the
 	 * originator's. Meaningful only while `has_payload` and
-	 * `relay_has_aux_sec`. @note internal
+	 * `relay_has_aux_sec`.
+	 * @note internal
 	 */
 	uint8_t relay_aux_sec[RSTX_RAL_CRYPTO_IV_LEN];
 	/** The reception that supplied the payload carried `Aux Sec`.
@@ -1013,11 +1250,12 @@ struct rstx_bcast {
 	 *  it goes on air, kept where a reception supplied it or, on the TS,
 	 *  where the beacon was written and before the beacon's commit,
 	 *  and written into flood_packet before every relay is committed:
-	 *  that packet is not the one the payload arrived in, so what it
-	 *  holds between relays is the previous timeframe's payload rather
-	 *  than this one's. Sized to the most a CorePacket can hold on any
-	 *  PHY, which bounds every length a start creates its CorePackets
-	 *  for. @note internal */
+	 *  that packet is not the one the payload arrived in, so between
+	 *  relays it holds what the node's last relay carried - the
+	 *  previous timeframe's payload, or this timeframe's before a later
+	 *  reception replaced it. Sized to the most a
+	 *  CorePacket can hold on any PHY, which bounds every length a start
+	 *  creates its CorePackets for. @note internal */
 	uint8_t flood_payload[RSTX_CORE_MAX_DATA_LEN_LIMIT];
 	uint8_t tx_pending;	/**< Transmissions spent in this timeframe, against cfg.ntx. @note internal */
 	rstx_core_handle_t rx_handle;	/**< Follower: handle of the outstanding RX. @note internal */
@@ -1029,35 +1267,46 @@ struct rstx_bcast {
 	 *  the RAL refused at intake, not one the radio ran, so it is not
 	 *  progress. @note internal */
 	uint8_t commit_depth;
-	/** Timeframe openings since the last action that reached the
-	 *  radio, the start's own included; the node stalls when it
-	 *  reaches `cfg.max_refused_timeframes`. @note internal */
+	/** Cycles opened since Core last reported the conclusion of one
+	 *  of this protocol's actions other than in processing one of its
+	 *  requests, the start's own included; the node stalls when it
+	 *  reaches `cfg.max_refused_timeframes`.
+	 *  @note internal */
 	uint8_t commit_attempts;
 	/** The flood chain is running inside the schedule command of the
 	 *  opening that started it: Core refused the timeframe's first
 	 *  action at its intake and the chain goes on from index 1 from
 	 *  there. A timeframe whose every action Core refuses ends inside
 	 *  that command, and the next opening it asks for is recorded in
-	 *  `reopen` rather than made underneath it. @note internal */
+	 *  `reopen` rather than made underneath it. @note
+	 *  internal */
 	bool chain_inline;
 	/** An opening asked for while `chain_inline` held, made by the
 	 *  opening in progress once its command has returned.
 	 *  @note internal */
 	bool reopen;
+	/** The ASC of the flood timeframe opened last terminated early: the
+	 *  budget spent or a replacement skip refused with actions of the
+	 *  flood left, or its first action's skip refused. Cleared by every
+	 *  timeframe Core accepts, so a discovery cycle clears it; read where
+	 *  the reserved interval ends. @note internal */
+	bool asc_early;
 	/** A transition that opens a cycle - a lock to SYNCED, a return to
 	 *  SCANNING - is reported once that cycle is open, and not where
-	 *  the opening ended the instance. @note internal */
+	 *  the opening ended the instance.
+	 *  @note internal */
 	bool announce;
 	/** Action requests this timeframe's flood chain has had refused.
 	 *  Reset when a timeframe opens, so it counts within a frame and
 	 *  not across the run; what crosses frames is `refused_frames`.
-	 *  @note internal */
+	 * @note internal */
 	uint8_t frame_refusals;
 	/** An action of this timeframe concluded with an outcome only a
 	 *  radio that ran reports - a transmission's SUCCESS, a
 	 *  reception's SUCCESS or ERROR_DETECTION_TIMEOUT. Reset when a
 	 *  timeframe opens; the remainder closing the timeframe carries
-	 *  the sleep permission only where it is set. @note internal */
+	 *  the sleep permission only where it is set.
+	 *  @note internal */
 	bool frame_ran;
 	/** The payload is held for the relays and may be transmitted. Set by
 	 *  a reception, and for the TS by its own beacon; cleared when a
@@ -1068,7 +1317,7 @@ struct rstx_bcast {
 	void *frame_user;	/**< Opaque pointer for frame_cb. @note internal */
 	/** The timeframe being executed; reported and cleared as the next
 	 *  one opens, which is the one place every timeframe passes
-	 *  through. @note internal */
+	 *  through (frame_open). @note internal */
 	struct rstx_bcast_frame frame;
 	bool frame_started;	/**< frame holds a timeframe that has begun. @note internal */
 	/**
@@ -1104,7 +1353,8 @@ struct rstx_bcast {
 	 *  `coreSecurityEnabled` write. @note internal */
 	bool key_written;
 	/** Frames of this protocol currently on the stack, counted at the
-	 *  Core event sink. The slot chain goes on using the instance
+	 *  Core event sink and across rstx_bcast_start's first cycle. The
+	 *  slot chain goes on using the instance
 	 *  after an application callback returns, so a stop asked from
 	 *  underneath it is deferred to the unwind. @note internal */
 	uint8_t event_depth;

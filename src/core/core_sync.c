@@ -1,20 +1,21 @@
 /*
- * ReadySTX - Core Synchronization Service (core-synchronization-service.md)
+ * Copyright (c) 2026 OpenSTX Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/**
+ * @file
+ * @brief ReadySTX - Core Synchronization Service (core-synchronization-service.md)
  *
  * TREF is kept simultaneously in system time and radio time.
  * Set-by-system-time samples the (system, radio) instant pair
  * back-to-back and extrapolates; sync-by-reception back-computes TREF
  * from the retained RX timestamp and header TUC, then recomputes the
  * system-time TREF from a fresh correspondence pair.
- *
- * Copyright (c) 2026 OpenSTX Foundation
- *
- * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <string.h>
-
-#include <readystx/os.h>
 
 #include "core_private.h"
 
@@ -23,13 +24,25 @@ rstx_system_instant_t rstx_core_system_now(const struct rstx_core *core)
 	return core->port->system_time_now(core->port);
 }
 
-/*
+/**
+ * @brief Sample the (system, radio) correspondence pair.
+ *
  * Sample the (system, radio) correspondence pair, waking a RAL in SLEEP
  * first so that the radio instant is one of a counter that is running.
- * The pair is read with interrupts locked, bounding the pairing error
- * to the system tick granularity (the quantization figure the
- * Overview's accuracy sentence states). Returns 0 on success, nonzero
- * when the RAL refused the wake.
+ * The pair is read with interrupts locked and its radio reading inside
+ * the system tick it is paired with, bounding the pairing error to the
+ * system tick granularity (the quantization figure the Overview's
+ * accuracy sentence states; ReadySTX scopes it to this case, which the
+ * specification does not yet do). Returns 0 on
+ * success, and nonzero where Core holds no pair: the RAL refused the
+ * wake, it answered the time read FAILURE, or Core cannot pair the
+ * reading with the system time tick within which it was taken, no
+ * attempt's two system readings agreeing.
+ *
+ * @param core The Core instance.
+ * @param sys_now Set to the system instant of the pair.
+ * @param radio_now Set to the radio instant of the pair.
+ * @return 0 on success, nonzero where Core holds no pair.
  */
 static int sample_time_pair(struct rstx_core *core,
 			    rstx_system_instant_t *sys_now,
@@ -41,26 +54,41 @@ static int sample_time_pair(struct rstx_core *core,
 	return rstx_core_time_pair(core, sys_now, radio_now);
 }
 
-/*
+/**
+ * @brief Move everything this node placed on the grid.
+ *
  * Move everything this node placed on the grid by `dradio` radio ticks
  * and `dsys` system ticks, the difference between a new reference and
  * the one it supersedes: the new TREF takes effect immediately
  * (core-synchronization-service.md), so a slot queued against the
- * superseded reference runs on the new grid and keeps its TUC.
- * The start of every timeframe scheduled is a grid instant too, which
- * is TREF once that timeframe begins. A slot already submitted to the
- * RAL keeps its target, its operation being the radio's; where its
- * timeframe sits on the grid moves all the same. Both commands that
- * establish a reference move the grid the same way, since both are what
- * a slot accepted before them is measured from; the caller moves the
- * reference the grid is placed from by the same difference.
+ * superseded reference runs on the new grid and keeps its TUC. The end
+ * of the latest skip accepted is a grid instant too, and the only one a
+ * skip leaves behind, and so is the start of every timeframe scheduled,
+ * which is TREF once that timeframe begins. A slot already submitted to
+ * the RAL keeps its target and the end of the interval it was
+ * allocated, its operation being the radio's, and keeps that end once
+ * its action has concluded, through every later move until its entry
+ * retires; where its timeframe sits on the grid moves all the same.
+ * Both commands that establish a reference move the grid the same way,
+ * since both are what a slot accepted before them is measured from; the
+ * caller moves the reference the grid is placed from by the same
+ * difference.
+ *
+ * @param core The Core instance.
+ * @param dradio The move in radio ticks.
+ * @param dsys The move in system ticks.
  */
 static void move_grid(struct rstx_core *core, uint64_t dradio, int64_t dsys)
 {
 	if (!core->tref_valid) {
 		return;
 	}
-	rstx_core_retarget_queued(core, dradio, dsys);
+	if (core->skip_pending) {
+		core->last_skip_end_sys += (rstx_system_instant_t)dsys;
+		core->last_skip_end_radio = rstx_core_mask_radio(core,
+				core->last_skip_end_radio + dradio);
+	}
+	rstx_core_retarget_queued(core, dradio, dsys, true);
 }
 
 int rstx_core_tref_set(struct rstx_core *core,
@@ -77,9 +105,12 @@ int rstx_core_tref_set(struct rstx_core *core,
 	int64_t dradio;
 
 	if (sample_time_pair(core, &sys_now, &radio_now) != 0) {
-		/* The RAL refused the wake, so there is no running
-		 * counter to read; the event vocabulary offers no
-		 * dedicated status for this condition, and Core
+		/* Core holds no pair - the RAL refused the wake, it answered
+		 * the time read FAILURE, or Core cannot pair the reading with
+		 * the system time tick within which it was taken, system time
+		 * turning inside every attempt - so there is no
+		 * correspondence to establish TREF from; the event vocabulary
+		 * offers no dedicated status for this condition, and Core
 		 * substitutes no instant derived from system time and the
 		 * clock ratio. */
 		evt.tref_set_end.command_status = RSTX_CORE_ERROR_INVALID_VALUE;
@@ -184,6 +215,11 @@ int rstx_core_tref_get(struct rstx_core *core)
 	return rstx_core_status_ret(evt.tref_get_end.command_status);
 }
 
+/*
+ * A synchronization adopts the TFC its frame carries and holds a TFC from
+ * then on, and from a frame carrying none it sets the TFC of no timeframe
+ * and begins no hold.
+ */
 int rstx_core_tref_sync(struct rstx_core *core,
 			rstx_core_handle_t command_handle)
 {
@@ -202,28 +238,21 @@ int rstx_core_tref_sync(struct rstx_core *core,
 		status = RSTX_CORE_ERROR_INVALID_ACTION;
 	} else if (!ex->has_tuc) {
 		status = RSTX_CORE_ERROR_NOT_SYNCHRONIZABLE;
-	} else if (ex->tuc >= ex->tf_duration_tu) {
-		/*
-		 * A TUC is a position inside a timeframe, counted from
-		 * TREF and restarting at 0 in each, so the positions the
-		 * reception's own timeframe holds are 0 to its
-		 * duration - 1.
-		 */
-		status = RSTX_CORE_ERROR_NOT_SYNCHRONIZABLE;
 	} else if (sample_time_pair(core, &sys_now, &radio_now) != 0) {
 		status = RSTX_CORE_ERROR_INVALID_VALUE;
 	} else {
 		/*
-		 * The sender's TREF for the reception's timeframe is
-		 * t_rx - tuc * coreTuSize, in radio time, and what the
-		 * reception says is how far that lies from where this
-		 * node's grid put the same timeframe. That correction is
-		 * applied to the reference the grid is placed from, the
-		 * start of the most recently scheduled timeframe, which is
-		 * the reception's own timeframe's when no later one has
-		 * been scheduled and the start of a later one otherwise: the
-		 * grid is one grid, so a correction measured on any of its
-		 * timeframes moves all of them.
+		 * The sender's TREF for the reception's timeframe is t_rx
+		 * less the TUC times `coreTuSize` as it stood at the
+		 * reception (`tuc_ticks`), in radio time, where that TUC has
+		 * not wrapped, and what the reception says is how far that
+		 * lies from where this node's grid put the same timeframe.
+		 * That correction is applied to the reference the grid is
+		 * placed from, the start of the most recently scheduled
+		 * timeframe, which is the reception's own timeframe's when
+		 * no later one has been scheduled and the start of a later
+		 * one otherwise: the grid is one grid, so a correction
+		 * measured on any of its timeframes moves all of them.
 		 */
 		tref_radio = rstx_core_mask_radio(core, core->tref_radio +
 				rstx_core_mask_radio(core, ex->t_rx -
@@ -241,9 +270,12 @@ int rstx_core_tref_sync(struct rstx_core *core,
 		core->tref_radio = tref_radio;
 		core->tref_valid = true;
 		/* Every timeframe's start is expressed in system time from
-		 * the same pair, as the reference is, so the TREF the
-		 * command reports and every one a later timeframe begins
-		 * at stand where their radio instants are. */
+		 * the same pair, as the reference is, rather than moved by
+		 * the reference's own system-time difference, which would
+		 * carry the rounding of the expression it moves: the TREF
+		 * the command reports and every one a later timeframe
+		 * begins at then differ from their radio instants by one
+		 * conversion each. */
 		for (uint8_t i = 0; i < core->up_count; i++) {
 			struct rstx_core_entry *marker = rstx_core_up_at(core, i);
 
@@ -269,34 +301,34 @@ int rstx_core_tref_sync(struct rstx_core *core,
 		core->confirm_valid = true;
 		/*
 		 * The frame placed this node inside its sender's
-		 * timeframe, so the number that timeframe carries is
-		 * the number of the timeframe this node is now in: the
-		 * sync adopts both, and the next transition advances
-		 * both ends together. A frame carrying a TUC and no
-		 * timeframe counter synchronizes and adopts nothing, the
-		 * format making an absent field a legal frame - that is
-		 * not the TUC's own refusal above, which is what
+		 * timeframe, so the number that timeframe carries is the
+		 * number of the timeframe this node is now in: the sync
+		 * adopts both, and the next transition advances both
+		 * ends together. A frame carrying a TUC and no timeframe
+		 * counter synchronizes and adopts nothing, the format
+		 * making an absent field a legal frame - that is not the
+		 * TUC's own refusal above, which is what
 		 * ERROR_NOT_SYNCHRONIZABLE names.
 		 */
 		if (ex->has_tfc) {
-			/* The frame's counter is its own timeframe's,
-			 * and the most recently scheduled timeframe is as
-			 * many numbers further on as timeframes have been
+			/* The frame's counter is its own timeframe's, and the
+			 * most recently scheduled timeframe is as many
+			 * numbers further on as timeframes have been
 			 * scheduled since. A reception already queued takes
-			 * the TFC of its timeframe when Core submits it, and
-			 * a transmission already accepted keeps the TFC it
-			 * was accepted with, in its header and in the channel
-			 * it uses. */
+			 * the TFC of its timeframe where Core builds its
+			 * nonce and checks its header, and a transmission
+			 * already accepted keeps the TFC it was accepted
+			 * with, in its header and in the channel it uses. */
 			core->tf_counter = (ex->tfc +
 					    (core->tf_gen - ex->tf_gen)) &
 					   (RSTX_CORE_TFC_LIMIT - 1u);
 			/* And Core holds a TFC from then on. */
 			core->tfc_held = true;
 		}
-		/* The IV seed is not the network's: a synchronization
-		 * takes none, and Core's own is the one it draws for the
-		 * frames it seals with no `aux_sec` supplied, a relay passing
-		 * the seed of the frame it relays as `aux_sec`. */
+		/* The IV seed is not the network's: a synchronization takes
+		 * none, and Core's own is the one it draws for the frames it
+		 * seals with no `aux_sec` supplied, a relay passing the seed
+		 * of the frame it relays as `aux_sec`. */
 
 		status = RSTX_CORE_SUCCESS;
 		/* The new TREF, the start of the current timeframe as the
