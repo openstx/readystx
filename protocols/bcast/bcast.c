@@ -107,9 +107,9 @@
  * intake samples radio time for the first action - Core's Tref_Set, the
  * first timeframe's opening, the beacon's payload, and Core's
  * acceptance and submission of the beacon, its channel write included.
- * Measured on the nRF52840 in each configuration that adds work inside
- * the window, four on each PHY, at the slot each then derived, that window is
- * at most 208.9 us, and the twelve ticks' 366 us stand 157 us above it.
+ * Measured on the nRF52840 in eight configurations, four on each PHY,
+ * at the slot each then derived, that window is at most 258.0 us, and
+ * the twelve ticks' 366 us stand 108 us above it.
  * Core's draw of a protected beacon's IV seed is not in it: Core draws
  * the seed when the start turns protection on, before the clock read,
  * and only a start whose draw there failed draws at the beacon, inside

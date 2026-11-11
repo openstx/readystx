@@ -137,8 +137,8 @@ extern "C" {
  * span above, because the offset is unsigned and is left the
  * non-negative remainder: the TXEN-to-ADDRESS span measured on
  * three nRF52840 DKs, plus the PHY header's airtime,
- * rounded down to whole microseconds - 95 us, 624 ns under that
- * population's span. The ADDRESS event marks the radio's own progress
+ * rounded down to whole microseconds - 95 us, 623 ns under that
+ * population's mean span. The ADDRESS event marks the radio's own progress
  * through the frame, which the antenna follows rather than leads, so a
  * span measured to it bounds the span to the antenna from below. It is
  * a bound for the population measured and for the one nRF52832 measured
@@ -387,8 +387,8 @@ extern "C" {
 
 /** Transmit lead for this PHY, on the rule and for the population the
  * Bluetooth one states: the measured TXEN-to-ADDRESS span plus the PHR's
- * airtime, rounded down to whole microseconds - 212 us, 498.5 ns under
- * the measured span. It is 20 us short of the nominal span because the
+ * airtime, rounded down to whole microseconds - 212 us, 497 ns under
+ * the measured mean span. It is 20 us short of the nominal span because the
  * ADDRESS event comes that much sooner after TXEN than the nominal
  * ramp-up and sync header predict. A pin span cannot tell how much of
  * that is the sync header reaching the air sooner and how much the event

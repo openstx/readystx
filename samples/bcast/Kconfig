@@ -90,9 +90,10 @@ config READYSTX_SAMPLE_TX_POWER
 	  port answers INVALID_VALUE outside that span, where the sample
 	  stops. Reading phyMaxTxPower gives the ceiling at runtime.
 
-	  Every node of a network need NOT agree on this - power is a
-	  per-node property - but a flood measurement usually wants them
-	  equal.
+	  Every node of a network need NOT agree on this: power is a
+	  per-node property. Where two relays reach a receiver at equal
+	  strength, the receiver may decode neither; a follower a few dB
+	  lower than the other lets the stronger relay through.
 
 config READYSTX_SAMPLE_TRACE
 	bool "Emit a per-slot trace of every timeframe"
