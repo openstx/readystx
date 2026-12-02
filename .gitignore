@@ -13,3 +13,9 @@ twister-out*/
 *.hex
 *.bin
 *.map
+
+*.pyc
+__pycache__/
+
+# The bcast sample's trace viewer writes here when -o is not given
+slotview.html

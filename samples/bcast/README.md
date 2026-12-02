@@ -98,8 +98,12 @@ field that counts what the node SENT rather than what it heard: a
 follower that never relays still hears the timesync node's
 transmissions, and the timesync node still hears the other followers'
 relays, so every other counter reads it as a follower that relays. The
-per-slot trace (`CONFIG_READYSTX_SAMPLE_TRACE` in `Kconfig`) is what
-carries each of a node's slots, one record per slot.
+per-slot trace (`CONFIG_READYSTX_SAMPLE_TRACE` in `Kconfig`, which
+`trace.conf` turns on) is what carries each of a node's slots, one
+record per slot, and `viewer/` beside this file draws it: every node,
+every slot and what each one did with it, as one self-contained HTML
+page from recorded consoles, or served live from boards while they run.
+`viewer/README.md` says how.
 
 ## Variants
 
@@ -189,6 +193,11 @@ compose: `-Dbcast_EXTRA_CONF_FILE="ts.conf;calibrated.conf"`.
                       carries by default: a SHORT source derived from
                       the part, in every build, and under sec.conf a
                       non-broadcast PAN of its own
+    trace.conf        emit the per-slot trace as base64 `trc` blocks
+                      beside the ordinary lines, for `viewer/`; it
+                      declares the longer callback time its blocks
+                      take, which the network's slot still holds, so a
+                      traced node floods with an untraced one
     nolog.conf        print no reports and keep the console: the
                       module log level at 2, warnings and errors only
     quiet.conf        no UART and no console, so the radio-off state is

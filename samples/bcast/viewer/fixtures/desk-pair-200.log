@@ -1,0 +1,38 @@
+# The console of the timesync node of a two-board desk run (Bluetooth LE
+# 1M, channel 14, 12 slots, 6 transmissions per node, ts.conf and
+# trace.conf among its fragments): its boot, its first eight trace blocks
+# and its report lines for 40 s. desk-pair-101.log is its follower; draw
+# the two together:
+#     python3 slotview.py fixtures/desk-pair-*.log -o run.html
+
+*** Booting nRF Connect SDK v3.4.0-99553055607b ***
+*** Using Zephyr OS v4.4.0-bf801e4e3d19 ***
+[00:00:00.369,903] [0m<inf> bcast_sample: ReadySTX bcast, role: timesync[0m
+[00:00:00.369,903] [0m<inf> bcast_sample: rmarker calibration: rx=169 tx=10 ticks[0m
+[00:00:00.371,307] [0m<inf> bcast_sample: channel 14[0m
+[00:00:00.371,307] [0m<inf> bcast_sample: tx power 8 dBm (upper bound)[0m
+[00:00:00.371,337] [0m<inf> bcast_sample: corePanId 0x7070[0m
+[00:00:00.371,368] [0m<inf> bcast_sample: coreShortAddress 0x2ad6, frames carry it as source[0m
+[00:00:00.371,368] [0m<inf> bcast_sample: report every 160 timeframes[0m
+[00:00:00.371,398] [0m<inf> bcast_sample: flood: 12 slots, 6 tx per node, glossy[0m
+[00:00:00.371,429] [0m<inf> bcast_sample: payload: 4 octets[0m
+[00:00:00.371,429] [0m<inf> bcast_sample: reserved interval: 4294967295 TU[0m
+[00:00:00.372,070] [0m<inf> bcast_sample: running, no beacon sent yet (rearms=0)[0m
+[00:00:00.372,100] [0m<inf> bcast_sample: period: 1024 TU, flood 768 TU, off 256 TU[0m
+[00:00:00.372,100] [0m<inf> bcast_sample: trace v1: 12 slots per record, 192 octet blocks[0m
+[00:00:01.173,339] [0m<inf> bcast_sample: trc AQwZAQAAAAAAAAAAAEFERERERAFBREREREQBQUREREREAUFERERERAFBREREREQBQUREREREAUFERERERAFBREREREQBQUREREREAUFERERERAFBREREREQBQUREREREAUFERERERAFBREREREQBQUREREREAUFERERERAEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQ==[0m
+[00:00:01.953,857] [0m<inf> bcast_sample: trc AQwZARkAAAAZAAAAACEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQ==[0m
+[00:00:02.734,344] [0m<inf> bcast_sample: trc AQwZATIAAAAyAAAAACEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQ==[0m
+[00:00:03.514,801] [0m<inf> bcast_sample: trc AQwZAUsAAABLAAAAACEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQ==[0m
+[00:00:04.295,318] [0m<inf> bcast_sample: trc AQwZAWQAAABkAAAAACEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQ==[0m
+[00:00:05.075,805] [0m<inf> bcast_sample: trc AQwZAX0AAAB9AAAAACEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQ==[0m
+[00:00:05.337,066] [0m<inf> bcast_sample: tx beacon 159 (echoes=715 rearms=0)[0m
+[00:00:05.856,292] [0m<inf> bcast_sample: trc AQwZAZYAAACWAAAAACEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQ==[0m
+[00:00:06.636,779] [0m<inf> bcast_sample: trc AQwZAa8AAACvAAAAACEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQEhISEhIQEBISEhISEBASEhISEhAQ==[0m
+[00:00:10.332,183] [0m<inf> bcast_sample: tx beacon 319 (echoes=1515 rearms=0)[0m
+[00:00:15.327,301] [0m<inf> bcast_sample: tx beacon 479 (echoes=2315 rearms=0)[0m
+[00:00:20.322,418] [0m<inf> bcast_sample: tx beacon 639 (echoes=3115 rearms=0)[0m
+[00:00:25.317,535] [0m<inf> bcast_sample: tx beacon 799 (echoes=3915 rearms=0)[0m
+[00:00:30.312,652] [0m<inf> bcast_sample: tx beacon 959 (echoes=4715 rearms=0)[0m
+[00:00:35.307,769] [0m<inf> bcast_sample: tx beacon 1119 (echoes=5515 rearms=0)[0m
+[00:00:40.302,917] [0m<inf> bcast_sample: tx beacon 1279 (echoes=6315 rearms=0)[0m

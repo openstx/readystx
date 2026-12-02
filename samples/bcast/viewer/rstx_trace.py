@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 OpenSTX Foundation
+# SPDX-License-Identifier: Apache-2.0
+"""The per-slot trace channel of samples/bcast, and how to read it.
+
+One console format, one decoder: `slotview.py` beside this file draws
+the picture of a finished run, and `slotlive.py` draws it from consoles
+still running; both read the `trc` lines through this module.
+
+The format description below is duplicated from the firmware
+deliberately. A decoder must be able to read a console captured by a
+firmware that no longer exists, so it carries the format rather than
+deriving it from the build it happens to sit next to.
+
+Line framing. A block reaches a console as one log line containing the
+word `trc` followed by a space and the block in standard base64
+(`A-Z a-z 0-9 + / =`). Everything else on the line is the logging
+system's - a timestamp, a level, a module name - and everything else in
+the console is ignored, so a decoder needs no agreement with whatever
+collected it. One line carries exactly one block.
+
+Block format, written by samples/bcast (version 1, little-endian):
+
+    0      format version
+    1      slots per record (1 to 32)
+    2      records in this block
+    3      flags, bit 0 = timesync node; bits 1-7 reserved, written 0
+           and ignored on read, so a later firmware may define one
+           without invalidating this decoder
+    4-7    frame index of the first record, u32
+    8-11   beacon counter of the first record, u32
+    12..   per record: a counter-delta octet (255 escapes to a full
+           u32), then the slot outcomes packed two per octet, low
+           nibble first
+
+`decode_block` checks the version and reads the flags without returning
+them, so a consumer that needs the role reads it from the console's boot
+banner, as both tools here do - which is worth knowing if a console
+arrives without one.
+
+Every record's slot area is the same width, so a decoder never guesses
+where the next one starts once it has read the delta octet - which is
+one octet, or five when it is the escape below. A block lost to the
+collection costs its own timeframes and nothing after them.
+
+Per-record arithmetic, all of it modulo 2^32:
+
+  * The frame index increments by one per record from the header's
+    value. It counts the FRAMES the node has completed since the
+    protocol started, so it is monotonic and LOCAL: two nodes' indexes
+    are not comparable, and their beacon counters are. A frame is one
+    network timeframe for a node on the grid and a whole scan cycle -
+    a discovery window plus the step that slides the scan grid - for
+    one that is not, so an index is not a timeframe count across a
+    stretch of scanning.
+  * The beacon counter accumulates the delta octet. The first record of
+    a block carries delta 0, so it restates the header's counter; a
+    delta of 255 is not a delta but an escape, and the four octets
+    after it are the counter itself. What a still counter means depends
+    on the role in the header's flags: on a follower it is a timeframe
+    that brought no reception, and on the timesync node, whose counter
+    is its own beacon sequence, a beacon whose transmission did not
+    conclude.
+  * A slot outcome is one nibble, and the slot area is
+    `ceil(nslots / 2)` octets: two outcomes per octet, low nibble first,
+    with the unused high nibble of the last octet written 0 when
+    `nslots` is odd. The codes are the OUTCOMES table below, appended to
+    and never renumbered, because a stored console carries numbers
+    rather than names; a nibble this decoder does not know is not a
+    corrupt block and reads as its number.
+
+Corruption. A block that does not parse - shorter than its own header,
+a wrong version, an impossible slot count, or an end reached inside a
+record - is dropped whole and counted, never half-decoded into records
+that would look real.
+
+The two golden vectors that pin all of this are in `selftest()`, which
+`slotview.py --selftest` runs: hand-built octets in the format above
+rather than a capture, so they check a decoder against the FORMAT and a
+reimplementation can check itself against them without a board. Only a
+console from a real image checks a decoder against the encoder.
+"""
+
+import base64
+import re
+import struct
+
+TRACE_VERSION = 1
+HDR = 12
+
+# enum rstx_bcast_slot (protocols/bcast/bcast.h). Codes are stable and
+# appended to, never renumbered, because a stored console carries the
+# numbers and not the names. The colour belongs to the name it colours,
+# so the whole vocabulary stays in one table even though only the
+# picture paints with it.
+OUTCOMES = [
+    # code, short label, long name, colour
+    (0, "",   "idle",                       "#f4f4f4"),
+    (1, "T",  "transmitted",                "#3b7dd8"),
+    (2, "R",  "received",                   "#2e9e4f"),
+    (3, "RS", "received and synchronized",  "#1d6b33"),
+    (4, "L",  "listened, nothing arrived",  "#b9b9b9"),
+    (5, "E",  "reception failed",           "#d23b3b"),
+    (6, "TE", "transmission failed",        "#8c2020"),
+    (7, "X",  "refused at intake",          "#e08a1e"),
+    (8, "S",  "scan window, nothing",       "#d6d6d6"),
+    (9, "SS", "scan window, joined",        "#15803d"),
+    (10, "RD", "received, declined as stale", "#a855f7"),
+    (11, "SR", "scan window, sync refused",   "#e879a6"),
+]
+
+# The flood receptions. A hop count reads these alone: a scan window is
+# the whole of its record, so its slot index is not a distance, and a
+# declined reception (STALE_CODE) did not put this node on the grid the
+# frame came from.
+RX_CODES = (2, 3)
+# A reception this node declined as a synchronization source, so it was
+# not synchronized from and not relayed: its header announced no
+# timeframe counter at all, or - on a flood reception - Core refused the
+# sync it was offered to.
+# It is a reception for the purpose of saying the radio heard something
+# and NOT one for the purpose of saying the node is on the network.
+STALE_CODE = 10
+# The scan window that caught a frame, offered it to Core as a
+# synchronization source and joined on it, so its counter is the beacon
+# it heard. `received` below reads it as the node present for that
+# timeframe.
+JOIN_CODE = 9
+# The scan window that caught a frame and did not join on it: Core
+# refused the synchronization or the map that follows it, and the node
+# stays scanning, or the frame's counter left no room for the timeframe a
+# join would open on a run that protects its frames, and the node
+# terminates at its next opening. Either way the record carries the
+# counter the node already held.
+# Like SCAN_IDLE_CODE it is a scan cycle rather than a network timeframe.
+SCAN_REFUSED_CODE = 11
+# The discovery window that heard nothing. It and SCAN_REFUSED_CODE are
+# the record kinds that are not a network timeframe: a scanning node's
+# cycle is a timeframe plus the scan step that slides its discovery grid,
+# so counting these as timeframes puts every record beside them further
+# from the truth than the last. The window a node joined in is JOIN_CODE,
+# and its counter is the beacon that places it exactly.
+SCAN_IDLE_CODE = 8
+
+RE_TRC = re.compile(r"\btrc ([A-Za-z0-9+/=]+)")
+
+
+def first_rx_slot(slots):
+    """The slot a record first received in, or None for a timeframe with
+    no flood reception in it.
+
+    A flood relays in slot k+1 what it received in slot k, so this is a
+    hop count: how many retransmissions away from the timesync node the
+    record was taken. Scanned with bytes.find rather than a Python loop
+    because a 48-node half-hour run is some 2.8 million records.
+    """
+    hits = [i for i in (slots.find(c) for c in RX_CODES) if i >= 0]
+    return min(hits) if hits else None
+
+
+def received(slots):
+    """Whether the timeframe carried anything at all, scan window included.
+
+    The complement is what a loss figure counts: a timeframe the network
+    ran and this node was not present for.
+    """
+    return first_rx_slot(slots) is not None or slots.find(JOIN_CODE) >= 0
+
+
+def decode_block(blob):
+    """One base64-decoded block -> [(index, counter, [outcome per slot])].
+
+    Raises ValueError on anything it cannot read: a truncated or
+    corrupted block is dropped with a count rather than half-decoded
+    into records that would look real.
+    """
+    if len(blob) < HDR:
+        raise ValueError("shorter than a header")
+    version, nslots, count, _flags = blob[0], blob[1], blob[2], blob[3]
+    if version != TRACE_VERSION:
+        raise ValueError("format version %d, this decoder reads %d"
+                         % (version, TRACE_VERSION))
+    if not 1 <= nslots <= 32:
+        raise ValueError("slots per record %d" % nslots)
+    index, counter = struct.unpack_from("<II", blob, 4)
+    width = (nslots + 1) // 2
+    out = []
+    pos = HDR
+    for _ in range(count):
+        if pos >= len(blob):
+            raise ValueError("block ends inside record %d" % len(out))
+        delta = blob[pos]
+        pos += 1
+        if delta == 255:
+            if pos + 4 > len(blob):
+                raise ValueError("block ends inside a counter escape")
+            counter = struct.unpack_from("<I", blob, pos)[0]
+            pos += 4
+        else:
+            # The firmware writes 0 for a block's first record, so this
+            # is the header's counter unchanged. Applied unconditionally
+            # rather than special-cased, so decoder and encoder agree by
+            # construction instead of by agreement.
+            counter = (counter + delta) & 0xFFFFFFFF
+        if pos + width > len(blob):
+            raise ValueError("block ends inside the slots of record %d"
+                             % len(out))
+        slots = bytearray()
+        for i in range(width):
+            octet = blob[pos + i]
+            slots.append(octet & 0x0F)
+            if len(slots) < nslots:
+                slots.append((octet >> 4) & 0x0F)
+        pos += width
+        # bytes, not a list of ints: a 48-node half-hour run decodes to
+        # some 2.8 million records, where the difference is hundreds of
+        # megabytes.
+        out.append((index, counter, bytes(slots[:nslots])))
+        index = (index + 1) & 0xFFFFFFFF
+    return out
+
+
+def trace_blocks(text):
+    """Yield each `trc` block of a console as its decoded records.
+
+    Yields None for a block that cannot be read, so a caller counts what
+    the collection cost it instead of silently skipping it: an
+    unreadable block is missing timeframes, and missing timeframes are
+    exactly the ones a loss figure is about.
+    """
+    for m in RE_TRC.finditer(text):
+        try:
+            yield decode_block(base64.b64decode(m.group(1), validate=True))
+        except Exception:                         # noqa: BLE001
+            yield None
+
+
+def selftest():
+    """Round-trip the block format against hand-built octets.
+
+    The vectors are written the way the firmware writes them, so this
+    checks the decoder against the FORMAT. It cannot check the decoder
+    against the encoder - only a console from a real image does that,
+    which is why the tools print what they decoded rather than assuming.
+    """
+    # Two records, 6 slots: a scan window that joined, then a flood
+    # frame that received in slot 0 and relayed in slot 1.
+    body = struct.pack("<BBBB", TRACE_VERSION, 6, 2, 0)
+    body += struct.pack("<II", 41, 1000)
+    body += bytes([0])                       # first record, delta unused
+    body += bytes([9, 0, 0])                 # SS, then idle
+    body += bytes([1])                       # counter +1
+    body += bytes([3 | (1 << 4), 4 | (4 << 4), 4 | (4 << 4)])
+    got = decode_block(body)
+    assert got == [
+        (41, 1000, bytes([9, 0, 0, 0, 0, 0])),
+        (42, 1001, bytes([3, 1, 4, 4, 4, 4])),
+    ], got
+
+    # The counter escape carries an absolute value, which is what a
+    # rejoin after a long silence needs.
+    esc = struct.pack("<BBBB", TRACE_VERSION, 2, 2, 1)
+    esc += struct.pack("<II", 7, 5)
+    esc += bytes([0, 1 | (1 << 4)])
+    esc += bytes([255]) + struct.pack("<I", 900) + bytes([2 | (2 << 4)])
+    assert decode_block(esc) == [(7, 5, bytes([1, 1])),
+                                 (8, 900, bytes([2, 2]))]
+
+    for bad, why in ((b"", "empty"),
+                     (struct.pack("<BBBB", 99, 6, 1, 0) + b"\0" * 12,
+                      "version"),
+                     (struct.pack("<BBBB", TRACE_VERSION, 6, 4, 0) +
+                      struct.pack("<II", 0, 0) + b"\0", "truncated")):
+        try:
+            decode_block(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("accepted a %s block" % why)
+
+    # A console carries blocks among ordinary lines, and an unreadable
+    # one is reported rather than skipped.
+    console = ("[00:00:01.000,000] <inf> bcast_sample: trc %s\n"
+               "[00:00:02.000,000] <inf> bcast_sample: rx beacon 7\n"
+               "[00:00:03.000,000] <inf> bcast_sample: trc AAAA\n"
+               % base64.b64encode(body).decode())
+    assert [b is None for b in trace_blocks(console)] == [False, True]
+
+    # A hop is the first FLOOD reception; a scan window is a whole
+    # timeframe and its slot index is not a distance, so it has no hop
+    # and still counts as a timeframe the node was present for.
+    assert first_rx_slot(bytes([4, 4, 2, 1, 4, 3])) == 2
+    assert first_rx_slot(bytes([4, 3, 2])) == 1        # RS counts, and first
+    assert first_rx_slot(bytes([1, 4, 4])) is None
+    assert first_rx_slot(bytes([9, 0, 0])) is None
+    assert received(bytes([9, 0, 0]))
+    assert not received(bytes([8, 0, 0]))
+    assert not received(bytes([11, 0, 0]))       # a refused sync: no join
+    # Every code the firmware writes has a label; 11 is the last.
+    assert [c for c, *_ in OUTCOMES] == list(range(12))
+    assert not received(bytes([4, 1, 4, 1]))
+
+
+if __name__ == "__main__":
+    # Runnable on its own so the decoder can be checked without either
+    # tool and without a run: `python3 rstx_trace.py`.
+    selftest()
+    print("rstx_trace selftest ok")

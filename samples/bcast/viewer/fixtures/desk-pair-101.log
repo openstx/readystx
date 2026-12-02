@@ -1,0 +1,39 @@
+# The console of the follower of a two-board desk run (Bluetooth LE 1M,
+# channel 14, 12 slots, 6 transmissions per node, trace.conf among its
+# fragments): its boot, its first eight trace blocks and its report
+# lines for 40 s. desk-pair-200.log is the timesync node of the same
+# run; draw the two together:
+#     python3 slotview.py fixtures/desk-pair-*.log -o run.html
+
+*** Booting nRF Connect SDK v3.4.0-99553055607b ***
+*** Using Zephyr OS v4.4.0-bf801e4e3d19 ***
+[00:00:00.375,610] [0m<inf> bcast_sample: ReadySTX bcast, role: follower[0m
+[00:00:00.375,610] [0m<inf> bcast_sample: rmarker calibration: rx=169 tx=10 ticks[0m
+[00:00:00.377,014] [0m<inf> bcast_sample: channel 14[0m
+[00:00:00.377,014] [0m<inf> bcast_sample: tx power 8 dBm (upper bound)[0m
+[00:00:00.377,044] [0m<inf> bcast_sample: corePanId 0x7070[0m
+[00:00:00.377,075] [0m<inf> bcast_sample: coreShortAddress 0x78da, frames carry it as source[0m
+[00:00:00.377,075] [0m<inf> bcast_sample: report every 160 timeframes[0m
+[00:00:00.377,105] [0m<inf> bcast_sample: flood: 12 slots, 6 tx per node, glossy[0m
+[00:00:00.377,136] [0m<inf> bcast_sample: payload: 4 octets[0m
+[00:00:00.377,136] [0m<inf> bcast_sample: reserved interval: 4294967295 TU[0m
+[00:00:00.378,051] [0m<inf> bcast_sample: scanning (resyncs=0 rearms=0)[0m
+[00:00:00.378,051] [0m<inf> bcast_sample: period: 1024 TU, flood 768 TU, off 256 TU[0m
+[00:00:00.378,082] [0m<inf> bcast_sample: trace v1: 12 slots per record, 192 octet blocks[0m
+[00:00:00.398,803] [0m<inf> bcast_sample: rx beacon 15 (total=1 lost=0 frs=255 fx=0 relays=0 stale=0 rearms=0)[0m
+[00:00:01.200,439] [0m<inf> bcast_sample: trc AQwZAAAAAAAPAAAAAAkAAAAAAAETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEg==[0m
+[00:00:01.980,926] [0m<inf> bcast_sample: trc AQwZABkAAAAoAAAAABMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEg==[0m
+[00:00:02.761,413] [0m<inf> bcast_sample: trc AQwZADIAAABBAAAAABMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEg==[0m
+[00:00:03.541,900] [0m<inf> bcast_sample: trc AQwZAEsAAABaAAAAABMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEg==[0m
+[00:00:04.322,387] [0m<inf> bcast_sample: trc AQwZAGQAAABzAAAAABMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEg==[0m
+[00:00:05.102,874] [0m<inf> bcast_sample: trc AQwZAH0AAACMAAAAABMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEg==[0m
+[00:00:05.393,554] [0m<inf> bcast_sample: rx beacon 175 (total=161 lost=0 frs=0 fx=955 relays=954 stale=0 rearms=0)[0m
+[00:00:05.883,331] [0m<inf> bcast_sample: trc AQwZAJYAAAClAAAAABMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEg==[0m
+[00:00:06.663,818] [0m<inf> bcast_sample: trc AQwZAK8AAAC+AAAAABMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEg==[0m
+[00:00:10.388,671] [0m<inf> bcast_sample: rx beacon 335 (total=321 lost=0 frs=0 fx=1915 relays=1914 stale=0 rearms=0)[0m
+[00:00:15.383,758] [0m<inf> bcast_sample: rx beacon 495 (total=481 lost=0 frs=0 fx=2875 relays=2874 stale=0 rearms=0)[0m
+[00:00:20.378,875] [0m<inf> bcast_sample: rx beacon 655 (total=641 lost=0 frs=0 fx=3835 relays=3834 stale=0 rearms=0)[0m
+[00:00:25.373,992] [0m<inf> bcast_sample: rx beacon 815 (total=801 lost=0 frs=0 fx=4795 relays=4794 stale=0 rearms=0)[0m
+[00:00:30.369,140] [0m<inf> bcast_sample: rx beacon 975 (total=961 lost=0 frs=0 fx=5755 relays=5754 stale=0 rearms=0)[0m
+[00:00:35.364,227] [0m<inf> bcast_sample: rx beacon 1135 (total=1121 lost=0 frs=0 fx=6715 relays=6714 stale=0 rearms=0)[0m
+[00:00:40.359,344] [0m<inf> bcast_sample: rx beacon 1295 (total=1281 lost=0 frs=0 fx=7675 relays=7674 stale=0 rearms=0)[0m

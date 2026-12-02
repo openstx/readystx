@@ -110,7 +110,8 @@ config READYSTX_SAMPLE_TRACE
 	  The option sets neither the longer callback time its blocks
 	  take nor the larger log buffer they need: an image that sets
 	  it also sets READYSTX_SAMPLE_CALLBACK_NS to 168188 and
-	  CONFIG_LOG_BUFFER_SIZE to 4096.
+	  CONFIG_LOG_BUFFER_SIZE to 4096, as trace.conf beside this file
+	  does. samples/bcast/viewer/ draws the blocks.
 
 	  It answers what the counters cannot. They say a node received;
 	  this says in WHICH slot, so a flood's propagation is visible
