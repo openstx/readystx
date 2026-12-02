@@ -524,45 +524,55 @@ enum rstx_bcast_slot {
 	RSTX_BCAST_SLOT_REFUSED = 7,	/**< Core refused the action at intake, so the
 					 *   ASC ended there with a skip.
 					 */
-	RSTX_BCAST_SLOT_SCAN = 8,	/**< Whole-timeframe scan window, nothing arrived. */
+	RSTX_BCAST_SLOT_SCAN = 8,	/**< Whole-timeframe scan window: nothing arrived, or the reception failed. */
 	RSTX_BCAST_SLOT_SCAN_SYNC = 9,	/**< Scan window that caught a frame,
 					 *   offered it to Core as a
 					 *   synchronization source, and JOINED on
-					 *   it. A window whose sync, or whose
-					 *   restore of the network's map after
-					 *   it, Core refused is
-					 *   RSTX_BCAST_SLOT_SCAN_REFUSED, and a
-					 *   scan reception this node itself
-					 *   declined - for carrying no timeframe
-					 *   counter, or a payload shorter than
-					 *   this protocol's - is
-					 *   RSTX_BCAST_SLOT_RX_STALE. */
-	RSTX_BCAST_SLOT_SCAN_REFUSED = 11, /**< Scan window that caught a frame and
-					 *   offered it, and whose
-					 *   `CORE_Tref_Sync_Command` Core refused
-					 *   for a rule of its own, or whose
-					 *   restore of the network's map Core
-					 *   refused after that synchronization,
-					 *   which the node then released.
-					 *   The node did NOT join: it stays
-					 *   scanning and is met by the flood again.
-					 *   Separate from SCAN_SYNC because a
-					 *   reader counting joins out of a stored
-					 *   record would otherwise count this one,
-					 *   and separate from RX_STALE because
-					 *   what declined it was Core and not this
-					 *   node. Counted in
-					 *   rstx_bcast_stats.stale_syncs like
-					 *   every other declined reception.
-					 */
-	RSTX_BCAST_SLOT_RX_STALE = 10,	/**< Received a frame this node declined as
-					 *   a synchronization source, so it was not
+					 *   it. A window whose frame was delivered
+					 *   and not joined on is
+					 *   RSTX_BCAST_SLOT_SCAN_REFUSED or
+					 *   RSTX_BCAST_SLOT_SCAN_STALE. */
+	RSTX_BCAST_SLOT_RX_STALE = 10,	/**< Received a frame in a flood slot that
+					 *   this node declined as a
+					 *   synchronization source, so it was not
 					 *   synchronized from and not relayed: its
 					 *   header announced no timeframe counter,
 					 *   or its payload is shorter than this
-					 *   protocol's, or - on a flood reception -
-					 *   Core refused the sync it was offered
-					 *   to. Counted in
+					 *   protocol's, or Core refused the sync
+					 *   it was offered to. Counted in
+					 *   rstx_bcast_stats.stale_syncs.
+					 */
+	RSTX_BCAST_SLOT_SCAN_REFUSED = 11, /**< Scan window that caught one of
+					 *   this protocol's frames and did not
+					 *   join on it: Core refused its
+					 *   `CORE_Tref_Sync_Command`, or the
+					 *   restore of the network's map after
+					 *   that synchronization, which the node
+					 *   then released - it stays scanning and
+					 *   is met by the flood again - or, on a
+					 *   run that protects its frames, the
+					 *   frame's timeframe counter leaves no
+					 *   room for the flood timeframe after
+					 *   it, and the node terminates at its
+					 *   next opening. Separate from SCAN_SYNC
+					 *   because a reader counting joins out of
+					 *   a stored record would otherwise count
+					 *   this one. Counted in
+					 *   rstx_bcast_stats.stale_syncs like
+					 *   every other declined reception.
+					 */
+	RSTX_BCAST_SLOT_SCAN_STALE = 12, /**< Scan window that caught a frame
+					 *   this node declined as not one of this
+					 *   protocol's: its header announced no
+					 *   timeframe counter, or its payload is
+					 *   not this protocol's length. The node
+					 *   did not join and stays scanning.
+					 *   Separate from RX_STALE because a
+					 *   scan window is a whole cycle and not a
+					 *   network timeframe, and a reader
+					 *   placing stored records on the
+					 *   network's clock tells the two apart by
+					 *   this code. Counted in
 					 *   rstx_bcast_stats.stale_syncs.
 					 */
 };

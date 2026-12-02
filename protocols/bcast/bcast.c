@@ -1674,11 +1674,13 @@ static void scan_on_rx_end(struct rstx_bcast *bcast,
 	 * that delivers such a frame, and this tree's Core never does.
 	 * A counter is declined for nothing else: which frame a node may
 	 * synchronize from is its Core's, and a scanning node's Core holds
-	 * no TFC, so it takes whatever it is offered. */
+	 * no TFC, so it takes whatever it is offered. The window is
+	 * recorded as a declined scan window rather than as a declined
+	 * flood reception: it is a whole cycle and not a network timeframe. */
 	if (!event->schedule_rx_end.has_tfc ||
 	    pkt->data_len != frame_len(bcast)) {
 		bcast->stats.stale_syncs++;
-		frame_mark(bcast, 0u, RSTX_BCAST_SLOT_RX_STALE);
+		frame_mark(bcast, 0u, RSTX_BCAST_SLOT_SCAN_STALE);
 		frame_open(bcast);
 		return;
 	}

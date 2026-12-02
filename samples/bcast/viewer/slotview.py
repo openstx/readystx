@@ -36,19 +36,22 @@ import zipfile
 # leaves off the path.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from rstx_trace import (OUTCOMES, RX_CODES, SCAN_IDLE_CODE,  # noqa: E402
-                        SCAN_REFUSED_CODE, selftest, trace_blocks)
+                        SCAN_REFUSED_CODE, SCAN_STALE_CODE, selftest,
+                        trace_blocks)
 
 
 def scan_idle(slots):
     """A discovery window the node did not join in: one that heard
-    nothing (rstx_trace.SCAN_IDLE_CODE), or one whose synchronization was
-    refused (rstx_trace.SCAN_REFUSED_CODE), which carries the counter the
-    node already held.
+    nothing (rstx_trace.SCAN_IDLE_CODE), one whose synchronization was
+    refused (rstx_trace.SCAN_REFUSED_CODE), or one whose frame the node
+    declined (rstx_trace.SCAN_STALE_CODE); the last two carry the counter
+    the node already held.
 
     Slot 0 is the whole record for a scanning node: a scan window is one
     allocated slot and the rest of the record is idle.
     """
-    return bool(slots) and slots[0] in (SCAN_IDLE_CODE, SCAN_REFUSED_CODE)
+    return bool(slots) and slots[0] in (SCAN_IDLE_CODE, SCAN_REFUSED_CODE,
+                                        SCAN_STALE_CODE)
 
 RE_ANSI = re.compile(r"\x1b\[[0-9;]*[mDJ]")
 # A testbed archive names a console log_<node>.txt; a file captured by
@@ -129,8 +132,8 @@ class Node:
         than a made-up one.
 
         One record kind is dropped rather than placed: a discovery
-        window the node did NOT join in, whether it heard nothing or
-        its synchronization was refused. A scanning node's cycle is a
+        window the node did NOT join in, whether it heard nothing, its
+        synchronization was refused or it declined the frame. A scanning node's cycle is a
         timeframe plus the scan step that slides its discovery grid,
         so such a record is not a network timeframe and
         counting it as one puts every record beside it further from the
@@ -139,9 +142,7 @@ class Node:
         so is every flood frame, which is one timeframe whether or not
         anything arrived in it. What the dropped ones say is how many
         windows a node opened before it joined, which the caller
-        reports as a count. A scan window whose frame the node itself
-        declined (`RD` in slot 0) is the one its record does not tell
-        apart from a flood frame, so it is placed as one.
+        reports as a count.
         """
         anchor = None
         prev = None
@@ -272,6 +273,13 @@ def epochs_selftest():
                (15, [3, 1, 4])])
     assert sorted(sr.epochs()) == [14, 15], sorted(sr.epochs())
     assert sr.scan_idle_records() == 2
+
+    # So is a window whose frame the node declined (no counter, or a
+    # payload of another length).
+    sd = node([(0, [12, 0, 0]), (0, [8, 0, 0]), (14, [9, 0, 0]),
+               (15, [3, 1, 4])])
+    assert sorted(sd.epochs()) == [14, 15], sorted(sd.epochs())
+    assert sd.scan_idle_records() == 2
 
     # A node that joined in its FIRST window keeps that window: its
     # counter is the beacon it heard, so the record before the anchor is

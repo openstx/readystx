@@ -57,11 +57,17 @@ A cell's letter is the outcome of that slot:
           was skipped
     S     scan window, nothing heard
     SS    scan window in which the node joined
-    SR    scan window that caught a frame whose synchronization was
-          refused, so the node did not join
+    SR    scan window that caught a frame of the network and did not
+          join on it: the synchronization was refused, or, on a
+          protected network, the frame's timeframe counter is too
+          close to its end to follow
+    SD    scan window that caught a frame the node declined (its
+          header carried no timeframe counter, or its payload is
+          shorter than the network's), so the node did not join
     RD    received, declined as stale: heard, but not used as a
           synchronization source (its header carried no timeframe
-          counter, or the synchronization was refused)
+          counter, its payload is shorter than the network's, or the
+          synchronization was refused)
     (blank)  an idle slot the node recorded
     .        no record for this node in this timeframe
 
@@ -79,11 +85,8 @@ first timeframe in which any node joined.
 A row starts at the node's first reception: that is what places its
 records on the network's clock, the beacon counter the timesync node
 sends. A node that has heard nothing yet has no row, and scan windows
-that heard nothing (`S`) or whose synchronization was refused (`SR`)
-are counted rather than drawn, since a scan cycle is longer than a
-timeframe. A scan window in which the node declined what it heard
-(`RD` in the first slot) cannot be told from a timeframe by its record,
-and is drawn as one.
+in which the node did not join (`S`, `SR`, `SD`) are counted rather than
+drawn, since a scan cycle is longer than a timeframe.
 
 The header line describes the run:
 

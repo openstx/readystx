@@ -106,7 +106,8 @@ OUTCOMES = [
     (8, "S",  "scan window, nothing",       "#d6d6d6"),
     (9, "SS", "scan window, joined",        "#15803d"),
     (10, "RD", "received, declined as stale", "#a855f7"),
-    (11, "SR", "scan window, sync refused",   "#e879a6"),
+    (11, "SR", "scan window, not joined",     "#e879a6"),
+    (12, "SD", "scan window, declined",       "#c4b5fd"),
 ]
 
 # The flood receptions. A hop count reads these alone: a scan window is
@@ -114,10 +115,11 @@ OUTCOMES = [
 # declined reception (STALE_CODE) did not put this node on the grid the
 # frame came from.
 RX_CODES = (2, 3)
-# A reception this node declined as a synchronization source, so it was
-# not synchronized from and not relayed: its header announced no
-# timeframe counter at all, or - on a flood reception - Core refused the
-# sync it was offered to.
+# A reception in a flood slot this node declined as a synchronization
+# source, so it was not synchronized from and not relayed: its header
+# announced no timeframe counter, its payload is not the protocol's
+# length, or Core refused the sync it was offered to. A scan window's
+# declined frame is SCAN_STALE_CODE instead.
 # It is a reception for the purpose of saying the radio heard something
 # and NOT one for the purpose of saying the node is on the network.
 STALE_CODE = 10
@@ -134,8 +136,13 @@ JOIN_CODE = 9
 # counter the node already held.
 # Like SCAN_IDLE_CODE it is a scan cycle rather than a network timeframe.
 SCAN_REFUSED_CODE = 11
-# The discovery window that heard nothing. It and SCAN_REFUSED_CODE are
-# the record kinds that are not a network timeframe: a scanning node's
+# The scan window that caught a frame the node declined as not one of the
+# protocol's: no timeframe counter, or a payload of another length. The
+# node did not join and stays scanning, and the record carries the
+# counter it already held. Like SCAN_IDLE_CODE it is a scan cycle rather
+SCAN_STALE_CODE = 12
+# The discovery window that heard nothing. It, SCAN_REFUSED_CODE and
+# SCAN_STALE_CODE are the record kinds that are not a network timeframe: a scanning node's
 # cycle is a timeframe plus the scan step that slides its discovery grid,
 # so counting these as timeframes puts every record beside them further
 # from the truth than the last. The window a node joined in is JOIN_CODE,
@@ -159,10 +166,13 @@ def first_rx_slot(slots):
 
 
 def received(slots):
-    """Whether the timeframe carried anything at all, scan window included.
+    """Whether the node was on the network for this record: a flood
+    reception in it, or the scan window it joined in.
 
-    The complement is what a loss figure counts: a timeframe the network
-    ran and this node was not present for.
+    A scan window that caught a frame and did not join (SR, SD) is not:
+    the radio heard something, and the node stayed off the grid. The
+    complement is what a loss figure counts: a timeframe the network ran
+    and this node was not present for.
     """
     return first_rx_slot(slots) is not None or slots.find(JOIN_CODE) >= 0
 
@@ -296,8 +306,10 @@ def selftest():
     assert received(bytes([9, 0, 0]))
     assert not received(bytes([8, 0, 0]))
     assert not received(bytes([11, 0, 0]))       # a refused sync: no join
-    # Every code the firmware writes has a label; 11 is the last.
-    assert [c for c, *_ in OUTCOMES] == list(range(12))
+    assert not received(bytes([12, 0, 0]))       # a declined frame: no join
+    assert first_rx_slot(bytes([12, 0, 0])) is None
+    # Every code the firmware writes has a label; 12 is the last.
+    assert [c for c, *_ in OUTCOMES] == list(range(13))
     assert not received(bytes([4, 1, 4, 1]))
 
 
