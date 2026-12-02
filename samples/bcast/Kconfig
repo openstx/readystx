@@ -32,7 +32,10 @@ config READYSTX_SAMPLE_NETWORK_KEY
 
 	  Exactly 32 hexadecimal characters, read in order as sixteen
 	  octets, each pair of characters one octet with its first
-	  character the high half; anything else fails the build.
+	  character the high half; anything else fails the build. The
+	  octets are parsed from it for each start and set to zero after
+	  it, so no copy of them stays in RAM across a run; a production
+	  image refuses every key a file of this sample commits.
 
 config READYSTX_SAMPLE_ROLE_TS
 	bool "Act as the timesync (beacon) node"
@@ -98,12 +101,16 @@ config READYSTX_SAMPLE_TX_POWER
 config READYSTX_SAMPLE_TRACE
 	bool "Emit a per-slot trace of every timeframe"
 	default n
+	select BASE64
 	help
 	  Adds a machine-readable channel: what this node
 	  did with every slot of every timeframe, as base64 blocks on
 	  `trc` lines. The human-readable lines are unchanged and still
-	  say everything they said, so a console stays readable and the
-	  existing report still parses.
+	  say everything they said, so a console stays readable.
+	  The option sets neither the longer callback time its blocks
+	  take nor the larger log buffer they need: an image that sets
+	  it also sets READYSTX_SAMPLE_CALLBACK_NS to 168188 and
+	  CONFIG_LOG_BUFFER_SIZE to 4096.
 
 	  It answers what the counters cannot. They say a node received;
 	  this says in WHICH slot, so a flood's propagation is visible
@@ -137,11 +144,11 @@ config READYSTX_SAMPLE_TRACE_BYTES
 	  A block is emitted as one log line from the work-item handoff's
 	  context, and Zephyr's deferred logging packages the string on
 	  the CALLER's stack - so this number is charged to the system
-	  workqueue stack, which an image that turns the trace on sizes
-	  for the default: 3072 octets of
-	  CONFIG_SYSTEM_WORKQUEUE_STACK_SIZE, with CONFIG_BASE64, a
-	  4096-octet CONFIG_LOG_BUFFER_SIZE and a READYSTX_SAMPLE_CALLBACK_NS
-	  of 168188 beside it. A larger block needs a larger stack with
+	  workqueue stack, which the sample sizes for the default whether
+	  or not the trace is on: SYSTEM_WORKQUEUE_STACK_SIZE in prj.conf,
+	  3072 octets on either PHY, with a traced image setting
+	  a 4096-octet CONFIG_LOG_BUFFER_SIZE and a
+	  READYSTX_SAMPLE_CALLBACK_NS of 168188 beside it. A larger block needs a larger stack with
 	  it, and getting that wrong is an MPU fault rather than a
 	  truncated line.
 
@@ -248,9 +255,18 @@ config READYSTX_SAMPLE_HOP
 
 config READYSTX_SAMPLE_HOP_PARK_ON
 	bool "One member of that map, never hopping"
+	help
+	  A control for a hopping network: a node parked on the map's
+	  middle member hears the network only in slots whose sequence
+	  lands on that member.
 
 config READYSTX_SAMPLE_HOP_PARK_OFF
 	bool "One channel between its members, never hopping"
+	help
+	  The other half of that control: a node parked between two
+	  members must hear nothing, which says a reception on the
+	  parked member was the sequence rather than adjacent-channel
+	  leakage.
 
 endchoice
 
@@ -390,14 +406,15 @@ config READYSTX_SAMPLE_CALLBACK_NS
 	  coreActionLead. An application bounds what it owns, so the
 	  figure is this sample's and not the protocol's.
 
-	  The default is the deepest measured duration of the one callback
-	  that does work there, the report line the notification callback
-	  logs on a timeframe's first reception or beacon, 41.3 us on the
-	  nRF52840 at the shipped log level, and 15 per cent more. An
-	  image with the per-slot trace declares its own, 168188 ns: the
-	  callbacks of one end event, the record callback flushing a block
-	  and the payload source, 146.25 us at their deepest, and 15 per
-	  cent more.
+	  The default is the deepest measured duration of the report line
+	  the notification callback logs on a timeframe's first reception
+	  or beacon, 41.3 us on the nRF52840 at the shipped log level, and
+	  15 per cent more; the timesync node's notification also hands
+	  down the next payload, a copy of a few octets the figure was not
+	  measured with. An image with the per-slot trace declares its own,
+	  168188 ns: the callbacks of one end event, the record callback
+	  flushing a block among them, 146.25 us at their deepest as
+	  measured, and 15 per cent more.
 
 	  The start holds the network's action slot (READYSTX_SAMPLE_SLOT_TU)
 	  to this node's floor with it in, and refuses a slot short of
@@ -498,5 +515,220 @@ config READYSTX_SAMPLE_TX_RMARKER
 	  since this count cannot move the compare later. The intake
 	  adds the value to the lead a command must give, so it spends
 	  none of the port's arm margin.
+
+config READYSTX_SAMPLE_TFC_PERSIST
+	bool "Keep the TFC across a reboot, in flash"
+	select FLASH
+	select FLASH_PAGE_LAYOUT
+	select FLASH_MAP
+	select NVS
+	select SETTINGS
+	select CRC
+	imply NVS_LOOKUP_CACHE
+	imply SETTINGS_NVS_NAME_CACHE
+	help
+	  The protocol's TFC store kept in flash through Zephyr's settings
+	  subsystem on NVS (persist.conf). Without it a rebooted node is a
+	  new node: it keeps no TFC, installs its key again and declares it
+	  fresh, and its nonces stay unique only by the IV seed its Core
+	  draws anew at every enable.
+
+	  With it flash holds a record: a base S, whether the store can
+	  say what the device carried, and a CRC-32 of the two, so a
+	  record whose data octets lost bits fails its check rather than
+	  reading as a lower clean base. Its invariant: no TFC the device
+	  carried under the key reaches what the store answers, S + R - 1
+	  at a boot, R being READYSTX_SAMPLE_TFC_PERSIST_RESERVE, but for
+	  the residuals below. A binding requirement: at boot, before the
+	  RAL and Core are initialised, the sample reads the settings
+	  partition for writes, mounts it, loads the record, rotates the
+	  active NVS sector where it cannot take
+	  READYSTX_SAMPLE_TFC_PERSIST_WRITES more writes and the unknown
+	  mark, and writes S + R as the new base before anything airs.
+	  The start after a reserved interval takes the same step with
+	  the protocol stopped, so every erase falls at boot or at that
+	  step, while the protocol is stopped. The timesync node raises
+	  Core's coreTimeframeCounter to the step's TFC, which Core takes
+	  only before its first timeframe, so at a restart on a Core
+	  initialised again over the RAL it ran on. While it runs,
+	  once half a reserve is spent the TFC becomes the next base,
+	  written on a low-priority work queue of its own after a flood
+	  ends and only while the off phase leaves the next arm a
+	  millisecond clear past READYSTX_SAMPLE_TFC_PERSIST_WRITE_US;
+	  nothing is erased while the protocol runs, so a base the active
+	  sector cannot take, with room for the unknown mark after it, is
+	  not made, the store staying clean and no base due again until
+	  the next step. The timesync node is held below the reserve: a
+	  TFC at or above it ends the protocol before that timeframe,
+	  logged as the store's end, and the node starts again behind the
+	  step, as after a reserved interval. A follower handed a network
+	  TFC its base does not cover writes that TFC as its base before
+	  it relays it; one the active sector cannot take, or that fails,
+	  latches the store unknown, its mark written at the first later
+	  flood whose window check admits it, and the follower relays
+	  on. Every clean write asks room for itself and the mark, so
+	  the mark always fits, and a
+	  persisting follower's start is refused on a layout that leaves
+	  no write window, or on an action slot of 0, which the start
+	  derives and the window cannot be read ahead of.
+
+	  A record the store cannot read, one whose check fails included,
+	  a partition that holds writes and no record the store reads - a
+	  settings name entry or value lost to damage included - or a
+	  write that fails latches the store unknown, written so to flash
+	  where it can be: from then on, across every later boot once its
+	  mark is written, a start as the timesync node under the key
+	  needs a key declared fresh, or the settings partition erased. A
+	  follower relays on. An image updated from a store whose record
+	  carried no check reads that record as failing it, so its
+	  timesync start needs the same. So does a device reset during
+	  its first boot, from the start of the mount's write to an
+	  erased partition until the first record's write, or among the
+	  name count, the value and the name settings writes for the
+	  first record, in that order: its partition holds writes and no
+	  record, so it answers unknown from then on although it carried
+	  nothing.
+
+	  Residuals. Where the unknown state is not written - the write
+	  failing or its turn not yet come - the last clean record
+	  stands, and a boot answers from it. So a follower whose
+	  covering write failed, or whose mark's turn had not come,
+	  resumes below TFCs it relayed, without bound; the timesync
+	  node, held below the clean record's reserve, does not. And
+	  damage to the header of the latest record's NVS entry makes NVS
+	  return the record before it - where the latest is an unknown
+	  mark, the clean record at the same base - which no reading
+	  through the storage's interface tells from the latest one: a
+	  clean base R lower where the latest was a boot's step, at least
+	  R/2 and less than R lower where it was a write while the node
+	  ran, and lower by any amount where it was a follower's covering
+	  write. So a timesync node's boot can resume up to R - 1 below a
+	  TFC it carried, and a follower's without bound.
+
+	  An erased settings partition - a chip erase, or the recovery an
+	  APPROTECT-locked board needs - holds no record: the device then
+	  counts from 0 again under a key it may have carried TFC values
+	  under, and its nonces stay apart only by its IV seed. Has an
+	  effect only where the image protects its frames
+	  (READYSTX_SECURITY).
+
+config READYSTX_SAMPLE_TFC_PERSIST_RESERVE
+	int "TFC values one written base reserves, R"
+	depends on READYSTX_SAMPLE_TFC_PERSIST
+	default 65536
+	range 64 1073741824
+	help
+	  R: a base reserves R TFC values, and a new one is due once half
+	  of them are spent, so the writer has R/2 timeframes, each with an
+	  off phase, to land it. A reboot, or a start after a reserved
+	  interval, skips at most R values, and 2^32 timeframes hold some
+	  65 000 of them at the default. A run
+	  between two boots, or between a boot and the start after a
+	  reserved interval, which takes the boot's step, holds at least K
+	  writes,
+	  the step's included, K being
+	  READYSTX_SAMPLE_TFC_PERSIST_WRITES, so the timesync node's store
+	  lasts at least (K + 1) x R/2 timeframes before it stops at its
+	  reserve, where the layout's off phase holds the write's
+	  budget, and longer by R/2 for every write the active sector
+	  takes past K: at the default 128 writes and 65536, at least
+	  4 227 072 timeframes, past the
+	  2^32 TU reserved interval the sample runs for - 4 194 304
+	  timeframes of 1024 TU, some 36.4 h at the 31.232 ms timeframe -
+	  so at the defaults the run ends at its interval first, and the
+	  start after it takes a reserve of its own. A shorter
+	  timeframe, or a longer run between restarts, wants R scaled with
+	  it. Writes are R/2 timeframes apart, one every 17 minutes at the
+	  default; the nRF52 parts' flash endures 10 000 erase cycles per
+	  page (Product Specification, NVMC, Electrical specification) and
+	  NVS erases a sector only at that step's rotation or once its
+	  records are spent.
+
+config READYSTX_SAMPLE_TFC_PERSIST_WRITES
+	int "Writes the active NVS sector holds between two boots, K"
+	depends on READYSTX_SAMPLE_TFC_PERSIST
+	default 128
+	range 1 150
+	help
+	  K: at boot the active sector is rotated where it cannot take K
+	  more writes of the record and the unknown mark, twenty-four
+	  octets each with its allocation table entry, and its room is
+	  checked again after the rotation, so the run's writes never
+	  close a sector and never erase. A fresh 4 KiB sector holds some
+	  170 of them by size, and 168 were measured once its own entries
+	  and the settings name and name count take their room; the range
+	  stops at 150 to leave the entries a rotation copies and the
+	  sector's own bookkeeping.
+
+config READYSTX_SAMPLE_TFC_PERSIST_WRITE_US
+	int "Time one write of the TFC record takes, budgeted, in microseconds"
+	depends on READYSTX_SAMPLE_TFC_PERSIST
+	depends on SOC_NRF52840 || SOC_NRF52832
+	default 431 if SOC_NRF52840
+	default 2028 if SOC_NRF52832
+	help
+	  The budget a write of the record is given inside an off phase,
+	  the CPU being halted for its flash operations: the larger of
+	  the Product Specification's maximum tWRITE, the time to write
+	  one 32-bit word, times the six words one record write takes,
+	  and the longest write read on the board's pins, from just after
+	  the window check to just before the scheduler is unlocked, the
+	  record's CRC-32 included, stretched by the CPU clock's
+	  tolerance both ways: the reading at a clock that tolerance fast,
+	  the budget at one that tolerance slow. The window check ahead of
+	  the write is not measured and not priced; it stands inside the
+	  millisecond the window leaves before the next arm. A write
+	  while the protocol runs names a record NVS already holds, so
+	  settings writes its value alone, no name and no name count: the
+	  sixteen octets of the record, four words at the flash's four-octet write block, and its
+	  eight-octet allocation table entry, two words, NVS_DATA_CRC being
+	  off. On the nRF52840 tWRITE is 41 us where HFXO runs and varies
+	  with HFINT's accuracy otherwise (nRF52840 Product Specification
+	  v1.11, 4.3.10.1 Flash programming, page 31); the off phase may
+	  release HFXO, so the figure is taken at HFINT's tolerance of 8
+	  % at most (5.4.4.1 64 MHz internal oscillator (HFINT), page
+	  171), 41 / 0.92 us a word, 268 us for the six words rounded up.
+	  The longest of 235 writes between floods read 367.0 us on the
+	  pins, and 367.0 x 1.08 / 0.92 = 430.8 us, rounded up to 431 us, is
+	  the budget. On the nRF52832 tWRITE is 338 us with no clock
+	  condition (nRF52832 Product Specification v1.9, 11.8.1 Flash
+	  programming, page 34), 2028 us, which is the budget: the longest
+	  of 238 writes read 500.5 us there, which taken the same way at
+	  that part's HFINT tolerance of 6 % at most (nRF52832 Product
+	  Specification v1.9, 19.4.1 64 MHz internal oscillator (HFINT),
+	  page 112) is 500.5 x 1.06 / 0.94 = 564.4 us, under the 2028 us.
+	  No other part offers the option: its Product Specification has
+	  not been read for it.
+
+config READYSTX_SAMPLE_TFC_PERSIST_STACK_SIZE
+	int "Stack of the TFC store's writer queue, in octets"
+	depends on READYSTX_SAMPLE_TFC_PERSIST
+	default 1536
+	help
+	  The thread of the low-priority work queue the record is written
+	  on: settings, NVS and the SoC flash driver.
+
+config READYSTX_SAMPLE_PRODUCTION
+	bool "Build the production image"
+	select READYSTX_SAMPLE_TFC_PERSIST
+	help
+	  A production image keeps its TFC across a reboot
+	  (READYSTX_SAMPLE_TFC_PERSIST), and the build refuses it unless it
+	  protects its frames (READYSTX_SECURITY), carries a network key
+	  no file of this sample commits, draws its IV seed from the
+	  part's hardware generator, carries none of the debug-pin,
+	  diagnostic, measuring or trace instrumentation and locks the
+	  debug port
+	  (NRF_APPROTECT_LOCK). A board that runs it can no longer be read
+	  or programmed through its debug port until it is recovered,
+	  which erases it, the TFC mark with it; only the production
+	  image sets the lock.
+
+	  It does not make a deployment: the key is still compiled into
+	  the image rather than provisioned, and the short address is the
+	  one READYSTX_SAMPLE_SHORT_ADDR gives or the part's device
+	  identifier derives, which nothing holds unique across a network.
+	  Both are the work of a provisioning or join step this tree does
+	  not have.
 
 source "Kconfig.zephyr"

@@ -35,6 +35,8 @@
 
 #include <readystx/ral_port.h>
 
+#include "nrf52_bridge.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -63,6 +65,72 @@ extern "C" {
  * @param us The duration, in whole microseconds.
  */
 #define RSTX_NRF52_US_TICKS(us) ((us) * RSTX_NRF52_TICKS_PER_US)
+
+/** How long the bridge's closing pin may wait for its compare, in
+ * microseconds, counted from the pin's entry. The compare is set
+ * RSTX_NRF52_BRIDGE_PIN_LEAD_TICKS ticks of the 32.768 kHz counter after
+ * the read its target is taken from, one more where that tick is a
+ * narrow counter's wrap (rstx_nrf52_bridge_pin_target), and the driver
+ * reports the next tick on the last tick before a wrap, which puts
+ * the target four ticks past the wrap and so never on one; the two cannot
+ * hold together, so it fires at most five ticks, 152.6 us, after that
+ * read; the rest, to 170 us, is the read's own distance from the entry,
+ * one TIMER capture and the set. A set the driver refuses is taken again
+ * from a fresh read, and the allowance does not reserve for it: a pin
+ * whose compare a refusal pushes past the allowance ends on the software
+ * capture. The handler's delivery is not in it either: at the allowance
+ * a compare the counter, read before the abort, shows fired is read off
+ * the counter (rstx_nrf52_bridge_pin_fired), and only one that has not
+ * fired is closed on the software capture. */
+#define RSTX_NRF52_BRIDGE_CLOSE_PIN_US 170U
+/** @brief The closing pin's allowance in radio ticks. */
+#define RSTX_NRF52_BRIDGE_CLOSE_PIN_TICKS \
+	RSTX_NRF52_US_TICKS(RSTX_NRF52_BRIDGE_CLOSE_PIN_US)
+
+/** The rest of the wakeup's path past the crystal and the closing pin,
+ * in microseconds: the one poll step the crystal wait can overrun its
+ * bound by, 10 us (RSTX_NRF52_HFXO_POLL_STEP_US); the radio's power
+ * cycle and configuration, measured at 12 to 13 us on each of three
+ * nRF52840 DKs and an nRF52 DK;
+ * and the software capture a closing pin past its allowance falls back
+ * to, a few attempts of a few microseconds each, given the 7 us the
+ * poll step and the longest configuration leave of 30 us. A
+ * wake that fails spends the poll step and the request's withdrawal
+ * past the crystal's bound, inside the same figure. */
+#define RSTX_NRF52_WAKE_REST_US 30U
+
+/** The longest the port's wakeup takes beyond its wait for the HF
+ * crystal to start, in microseconds: the closing pin's allowance and
+ * the rest of the path, 200 us. */
+#define RSTX_NRF52_WAKE_PATH_US \
+	(RSTX_NRF52_BRIDGE_CLOSE_PIN_US + RSTX_NRF52_WAKE_REST_US)
+
+/** What the crystal wait's bound is divided by for the time the wait
+ * runs past it. The bound counts the busy-waits alone, and each step's
+ * fetch of the request's result and its loop come on top: a crystal
+ * that never started was waited on up to 2242 us for a counted 2000 us
+ * on the nRF52840 and 2209 us on the nRF52832, 12.1 percent over at
+ * most, so an eighth of the bound is allowed for it; at 530 us the
+ * fixed part of that time is more than the eighth, and the eighth and
+ * the rest of the wakeup's path together hold it. */
+#define RSTX_NRF52_HFXO_WAIT_OVERRUN_DIV 8U
+
+/**
+ * @brief The longest the port's wakeup takes, in radio ticks, for a
+ *        bound on the crystal's start: the bound, the time the counted
+ *        wait runs past it, and the rest of the wakeup's path.
+ *
+ * The RAL emits the wake's end event once the wakeup returns, so this
+ * bounds the interval `wakeupDuration` states, for a wake that succeeds
+ * and for one that fails.
+ *
+ * @param timeout_us The bound on the crystal's start, in whole
+ *        microseconds.
+ */
+#define RSTX_NRF52_WAKE_BOUND_TICKS(timeout_us) \
+	RSTX_NRF52_US_TICKS((timeout_us) + \
+			    (timeout_us) / RSTX_NRF52_HFXO_WAIT_OVERRUN_DIV + \
+			    RSTX_NRF52_WAKE_PATH_US)
 
 /** Airtime of one octet at 1 Mbps (8 us). */
 #define RSTX_NRF52_OCTET_1M_TICKS RSTX_NRF52_US_TICKS(8U)
@@ -101,7 +169,7 @@ extern "C" {
 
 /*
  * Shape constants of the BLE 1M PHY, in on-air octets. The port
- * descriptor's psdu_offset / min_schedule_lead and the PHY descriptor
+ * descriptor's rsdu_offset / min_schedule_lead and the PHY descriptor
  * below are both composed from these, so the two can never disagree.
  *
  *   sync header : 1 preamble octet + 4 access-address octets
@@ -160,13 +228,16 @@ extern "C" {
  * integrity code begins among the octets the radio fetches before its
  * bit counter starts, behind one authenticated octet and one encrypted
  * one, so that its whole tag - five AES blocks - is due when the radio
- * starts, plus at least 8 us - 118 us.
+ * starts, on the slowest code layout measured, plus at least 8 us -
+ * 128 us. The need moves with where the image places the code the path
+ * calls, by up to 2.5 us between layouts of one source: the figure is the
+ * slow layout's, not the layout of one image.
  */
-#define RSTX_NRF52_BLE_TX_PATH_TICKS RSTX_NRF52_US_TICKS(118U)
+#define RSTX_NRF52_BLE_TX_PATH_TICKS RSTX_NRF52_US_TICKS(128U)
 
 /** Port min_schedule_lead for this PHY: the longer of what the receive
  * arm needs, the arm-to-PTA span plus the arm margin (116 us), and
- * what the transmit arm needs, its lead plus the transmit path (213
+ * what the transmit arm needs, its lead plus the transmit path (223
  * us). One bound serves both schedule commands, so it is the transmit
  * one. */
 #define RSTX_NRF52_BLE_SCHEDULE_LEAD                                      \
@@ -198,20 +269,35 @@ extern "C" {
  * the port's bound is what the RAL rejects a transmission against, and
  * the PHY's is what the radio's MAXLEN is programmed from.
  *
- * PHY_MAX_PSDU_LENGTH is not the LENGTH field's range: a fixed-header
- * profile is legal only over the payload lengths its own PDU kind
- * admits. A Data Physical Channel PDU's payload is at most 251 octets
- * (Bluetooth Core 6.3, Vol 6 Part B, section 2.4), so the bound is the
- * payload's, and no PSDU of 252 to 255 octets is a payload any Data PDU
- * may carry. The MIC a secured frame of this binding airs counts inside
- * the bound, as on every PHY: the complete on-air PSDU is `psdu_length`
- * plus `micSize` and may not exceed PHY_MAX_PSDU_LENGTH (ral-overview.md
- * "PSDULength"), so a secured PSDU is at most 251 less the MIC and its
- * Length field at most 251. The bound is this binding's pick.
+ * The longest Length field this profile states is not the field's
+ * range: a fixed-header profile is legal only over the payload lengths
+ * its own PDU kind admits. A Data Physical Channel PDU's payload is at
+ * most 251 octets (Bluetooth Core 6.3, Vol 6 Part B, section 2.4), so
+ * the bound is the payload's, and no Length of 252 to 255 octets is a
+ * payload any Data PDU may carry. The Payload field carries the RSDU and
+ * a secured frame's MIC, and the CRC follows it, so this is the
+ * profile's `rsduMaxLength` too (RSTX_NRF52_BLE_RSDU_MAX): a secured
+ * RSDU is at most 251 less the MIC (ral-overview.md "RSDU Length"). The
+ * bound is this binding's pick.
  */
 #define RSTX_NRF52_BLE_MAX_PSDU     251U
-/** The CRC follows the PDU, so the PSDU carries no check field of its own
- * (the port's `psdu_fcs_octets`). */
+/** `rsduMaxLength` on the Bluetooth PHY: the longest Length field, since
+ * the Length counts the RSDU and the MIC and no CRC
+ * (RSTX_NRF52_BLE_PSDU_FCS_OCTETS). */
+#define RSTX_NRF52_BLE_RSDU_MAX     RSTX_NRF52_BLE_MAX_PSDU
+
+/**
+ * `phyMaxPacketSize` on the Bluetooth PHY: the largest Payload field of
+ * a Data Physical Channel PDU, which the Bluetooth Core Specification
+ * bounds at 251 octets, the MIC outside it (Version 6.3, Vol 6, Part B,
+ * Section 2.4, printed page 3020). That Payload field carries the RAL's
+ * RSDU and any MIC on this PHY; the PSDU bound above is the same figure, counting the
+ * MIC inside it, so a secured RSDU of this binding is shorter than the
+ * standard's largest Payload field by its MIC.
+ */
+#define RSTX_NRF52_BLE_MAX_PACKET_SIZE 251U
+/** The CRC follows the PDU and the Length field does not count it, so
+ * the length field counts no check field (the port's `psdu_fcs_octets`). */
 #define RSTX_NRF52_BLE_PSDU_FCS_OCTETS 0U
 
 /**
@@ -243,6 +329,17 @@ extern "C" {
 /** @brief S0 octet of a frame whose Length is below
  *  RSTX_NRF52_BLE_PROFILE_S0_MIN_LENGTH: LLID 0b01. */
 #define RSTX_NRF52_BLE_PROFILE_S0_SHORT 0x01U
+/**
+ * @brief The CP field of the S0 octet: bit 5 of the Header field's first
+ *        octet, set where a CTEInfo field follows the Length field.
+ *
+ * A received PDU with it set carries the CTEInfo field as the last octet
+ * of its Header field (Bluetooth Core 6.3, Vol 6 Part B, 2.4), so its
+ * Payload field, and the PSDU with it, begins one octet later than on
+ * every PDU this profile airs; the port refuses such a PDU
+ * (rstx_nrf52_phy_rx_header_refused).
+ */
+#define RSTX_NRF52_BLE_HDR_CP 0x20U
 /** The first Length the profile airs under RSTX_NRF52_BLE_PROFILE_S0. */
 #define RSTX_NRF52_BLE_PROFILE_S0_MIN_LENGTH 4U
 
@@ -254,7 +351,7 @@ extern "C" {
 #define RSTX_NRF52_BLE_DETECT_TICKS RSTX_NRF52_US_TICKS(100U)
 
 /** The two accuracy bounds this port DECLARES, its
- * TX_PLACEMENT_ACCURACY and TRX_MEASUREMENT_ACCURACY; what each
+ * radioTxPlacementAccuracy and radioRxMeasurementTolerance; what each
  * bound means - the residual with calibration in effect, total error
  * random term included - and the provenance rule are ReadySTX's, not
  * yet the specification's; the populations behind the terms are the
@@ -283,9 +380,9 @@ extern "C" {
  * calibrated `phyTxRmarkerOffset` and `phyRxRmarkerOffset` measured for
  * each part, which the bcast sample's board fragments write. */
 #define RSTX_NRF52_TX_PLACEMENT_ACCURACY_TICKS  RSTX_NRF52_US_TICKS(2U)
-/** @brief The TRX_MEASUREMENT_ACCURACY bound this port declares, in radio
+/** @brief The radioRxMeasurementTolerance bound this port declares, in radio
  *  ticks. */
-#define RSTX_NRF52_TRX_MEASUREMENT_ACCURACY_TICKS RSTX_NRF52_US_TICKS(1U)
+#define RSTX_NRF52_RX_MEASUREMENT_TOLERANCE_TICKS RSTX_NRF52_US_TICKS(1U)
 
 /* ------------------------------------------------------------------ */
 /* IEEE 802.15.4 250K (2450 MHz O-QPSK)                                */
@@ -322,10 +419,10 @@ extern "C" {
  * part. */
 #define RSTX_NRF52_IEEE_RAM_HDR_OCTETS 2U
 
-/** The FCS is the PSDU's own last two octets on this PHY: the MAC Footer
- * of the frame the PSDU is (the port's `psdu_fcs_octets`). The radio
- * computes it on transmit and the port delivers the received one there
- * (rstx_nrf52_phy_fcs_octets). */
+/** The PHR's Frame Length counts the FCS that ends the PSDU on this PHY,
+ * the MAC Footer (the port's `psdu_fcs_octets`). The FCS is no RSDU
+ * octet: the radio computes it on transmit and checks the received one
+ * (CRCSTATUS), and the port places none of it in buffer_data. */
 #define RSTX_NRF52_IEEE_PSDU_FCS_OCTETS RSTX_NRF52_IEEE_FCS_OCTETS
 
 /** PacketBuffer head reservation: the PHR as the RADIO stores it, its
@@ -333,28 +430,40 @@ extern "C" {
 #define RSTX_NRF52_IEEE_PSDU_OFFSET RSTX_NRF52_IEEE_RAM_HDR_OCTETS
 
 /**
- * The margin is the stored PHR - its Frame Length octet and its
- * Reserved-bit octet - and nothing else. In 802.15.4 mode the RADIO
- * stores the PHR, the octets it counts less the FCS, and then a
- * link-quality octet where the FCS would begin (nRF52840 PS "Receive
- * sequence"; nrf_802154_core.c, which stores the PHR as one octet, reads
- * it at data[data[0] - 1], and behind this port's two stored PHR octets
- * it lands at buffer_data[buffer_data[0]]). That is the PSDU's own first
- * FCS octet, which the port overwrites with the received FCS when the
- * reception concludes, so nothing is written past the PSDU. PCNF1.MAXLEN
- * is compared against the on-air Frame Length, and the PSDU counts the
- * octets it does, so a buffer of PSDU plus bufferSpaceMargin affords a
- * MAXLEN equal to its PSDU bound.
+ * The margin is everything besides the RSDU the RADIO places in
+ * buffer_data: the stored PHR - its Frame Length octet and its
+ * Reserved-bit octet - ahead of the RSDU, and the two octets the FCS
+ * occupies on air behind the RSDU and a protected frame's MIC. In
+ * 802.15.4 mode the RADIO writes, behind the stored PHR, as many octets
+ * as the Frame Length it admits counts: the octets ahead of the FCS,
+ * then a link-quality octet where the FCS begins; and where it
+ * truncates a frame at PCNF1.MAXLEN, MAXLEN octets, the last two of
+ * them the check field, as the buffer-overrun fixture measured. So a
+ * buffer of RSDU plus bufferSpaceMargin affords a MAXLEN of its RSDU
+ * bound and the FCS, and the RADIO writes nothing past it.
  */
-#define RSTX_NRF52_IEEE_BUFFER_MARGIN RSTX_NRF52_IEEE_PSDU_OFFSET
+#define RSTX_NRF52_IEEE_BUFFER_MARGIN                                    \
+	(RSTX_NRF52_IEEE_PSDU_OFFSET + RSTX_NRF52_IEEE_PSDU_FCS_OCTETS)
 
 /**
- * PHY_MAX_PSDU_LENGTH. IEEE 802.15.4-2024 bounds the PSDU at 127
- * octets for this PHY (phyMaxPacketSize, 12.3.2, Table 12-2, printed
- * page 601), the FCS among them, and the RAL PSDU is that
- * standard's.
+ * The longest Frame Length this PHY states. IEEE 802.15.4-2024 bounds
+ * the PSDU at 127 octets for this PHY (phyMaxPacketSize, 12.3.2, Table
+ * 12-2, printed page 601), the FCS among them.
  */
 #define RSTX_NRF52_IEEE_MAX_PSDU 127U
+
+/** `rsduMaxLength` on this PHY: the 127-octet PSDU less the 2-octet FCS
+ * that ends it, which is no RSDU octet - 125. A protected RSDU is at most
+ * 125 less the MIC (ral-overview.md "RSDU Length"). */
+#define RSTX_NRF52_IEEE_RSDU_MAX                                         \
+	(RSTX_NRF52_IEEE_MAX_PSDU - RSTX_NRF52_IEEE_PSDU_FCS_OCTETS)
+
+/**
+ * `phyMaxPacketSize` on the IEEE 802.15.4 PHY: 127, what Table 12-2
+ * (printed page 601) gives the 2450 MHz O-QPSK PHY, the same figure as
+ * its PSDU bound above.
+ */
+#define RSTX_NRF52_IEEE_MAX_PACKET_SIZE 127U
 
 /** The widest PSDU and the widest PHY header shell as EasyDMA reads it
  * across the PHYs this port binds, which is what a frame this port
@@ -397,13 +506,14 @@ extern "C" {
 #define RSTX_NRF52_IEEE_TX_LEAD_TICKS RSTX_NRF52_US_TICKS(212U)
 
 /** The transmit path on this PHY, on the rule the Bluetooth one states
- * and measured on the same part: its slowest frame shape is the
- * integrity code behind two authenticated octets and one encrypted one,
- * all three fetched before the bit counter starts here - 121 us. */
-#define RSTX_NRF52_IEEE_TX_PATH_TICKS RSTX_NRF52_US_TICKS(121U)
+ * and measured on the same part and layouts: its slowest frame shapes
+ * are the integrity code behind three octets fetched before the bit
+ * counter starts here, authenticated or encrypted, which need within a
+ * few ticks of each other - 128 us. */
+#define RSTX_NRF52_IEEE_TX_PATH_TICKS RSTX_NRF52_US_TICKS(128U)
 
 /** Port min_schedule_lead for this PHY: the longer of the receive arm's
- * 252 us and the transmit arm's 333 us, so 333 us. */
+ * 252 us and the transmit arm's 340 us, so 340 us. */
 #define RSTX_NRF52_IEEE_SCHEDULE_LEAD                                     \
 	RSTX_NRF52_LEAD_MAX(RSTX_NRF52_IEEE_LEAD_TICKS +                   \
 				    RSTX_NRF52_ARM_MARGIN_TICKS,           \
@@ -499,7 +609,7 @@ struct rstx_nrf52_phy {
 	 * that carries an L2CAP message from below: an LL Data PDU under
 	 * LLID 0b10 may not have Length 0 and should not have one below
 	 * 4, and the kind that may is LLID 0b01, whose Length 0 case is
-	 * the Empty PDU. The RAL accepts every PSDU length from zero, so
+	 * the Empty PDU. The RAL accepts every RSDU length from zero, so
 	 * the choice is made here per transmission, from the Length the
 	 * frame airs, rather than refused at intake.
 	 */
@@ -515,19 +625,20 @@ struct rstx_nrf52_phy {
 	uint8_t s0_short;
 	uint8_t s0_min_length; /**< First length field value s0_value
 				*   airs under. */
+	/** The S0 bits a received frame is refused for: the Bluetooth CP
+	 *  field (RSTX_NRF52_BLE_HDR_CP); 0 on a PHY with no S0 octet. */
+	uint8_t s0_refused;
 
 	/* CRC (the checksum never covers the sync header). */
 	uint8_t crc_len;    /**< CRC octets. */
 	uint8_t crc_addr_mode; /**< CRCCNF.SKIPADDR (nrf_radio_crc_addr_t). */
 	bool crc_in_length; /**< PCNF0.CRCINC: the on-air LENGTH octet
 			     *   counts the CRC octets (802.15.4 PHR). */
-	/** Octets of the CRC that are the PSDU's own last octets, because
-	 *  the PHY's standard counts its checksum inside its PSDU (the
-	 *  802.15.4 FCS, the MAC Footer) rather than after it. What the
-	 *  PSDU counts rather than what the length field counts, which is
-	 *  crc_in_length's and what PCNF0.CRCINC is programmed from; the
-	 *  port descriptor publishes the same constant as
-	 *  `psdu_fcs_octets`. */
+	/** Octets of the CRC the length field counts (the 802.15.4 FCS,
+	 *  the MAC Footer), which crc_in_length programs PCNF0.CRCINC from;
+	 *  the port descriptor publishes the same constant as
+	 *  `psdu_fcs_octets`. None of them is an RSDU octet, and the RADIO
+	 *  stores none of them. */
 	uint8_t psdu_fcs_octets;
 	uint32_t crc_poly;  /**< CRCPOLY register value. */
 	uint32_t crc_init;  /**< CRCINIT register value. */
@@ -542,12 +653,13 @@ struct rstx_nrf52_phy {
 	uint32_t sfd;
 
 	/**
-	 * Octets EasyDMA writes AFTER the received PSDU: PacketBuffer
-	 * tailroom the port must keep free. 0 on both PHYs this port
-	 * binds: the link-quality octet the radio writes in 802.15.4 mode
-	 * lands on the PSDU's own first FCS octet (nRF52840 PS "Receive
-	 * sequence", and nrf_802154_core.c reads it at data[data[0] - 1]),
-	 * which the port then overwrites with the received FCS.
+	 * Octets EasyDMA writes AFTER the octets the received length
+	 * field counts: PacketBuffer tailroom the port must keep free
+	 * beyond them. 0 on both PHYs this port binds: the link-quality
+	 * octet the radio writes in 802.15.4 mode lands where the FCS
+	 * begins (nRF52840 PS "Receive sequence", and nrf_802154_core.c
+	 * reads it at data[data[0] - 1]), in the two octets the FCS
+	 * occupies and bufferSpaceMargin funds.
 	 */
 	uint8_t rx_tail_octets;
 
@@ -555,7 +667,7 @@ struct rstx_nrf52_phy {
 	 * Airtime and lead. The receive CC fires rampup + sync header +
 	 * PHY header ticks before rx_min_at and the transmit CC
 	 * tx_lead_ticks before tx_at, so on both paths the instant named
-	 * is the PSDU's start on air and not the sync header's - the
+	 * is the RSDU's start on air and not the sync header's - the
 	 * anchor conversion, expressed per PHY.
 	 */
 	uint16_t octet_ticks;         /**< Air time of one PSDU octet. The
@@ -570,7 +682,13 @@ struct rstx_nrf52_phy {
 	uint16_t detect_ticks;        /**< Detection interval, PHY part. */
 
 	/* Limits and channel plan. */
-	uint16_t phy_max_psdu_length; /**< PHY_MAX_PSDU_LENGTH. */
+	uint16_t rsdu_max_length; /**< The longest length field the
+				       *   PHY states in a frame of this
+				       *   binding: rsduMaxLength and the
+				       *   FCS octets the field counts. */
+	/** `phyMaxPacketSize`, the value the standard defining the PHY
+	 *  gives it; the port descriptor serves the same constant. */
+	uint16_t phy_max_packet_size;
 	/** Lowest channel number the PHY's profile accepts. */
 	uint16_t channel_min;
 	/** Highest channel number the PHY's profile accepts. */
@@ -592,7 +710,7 @@ struct rstx_nrf52_phy {
  * @brief Arm-to-PTA span of a PHY, in radio ticks.
  *
  * Arm-to-PTA span of a PHY: the lead the receive CC fires before
- * rx_min_at, so the radio is listening when a PSDU the window names
+ * rx_min_at, so the radio is listening when an RSDU the window names
  * can begin. The port's min_schedule_lead is the longer of this plus the
  * arm margin and the transmit lead plus the PHY's transmit path,
  * expressed for the bound PHY as a compile-time constant
@@ -641,7 +759,8 @@ static inline uint32_t rstx_nrf52_phy_tx_lead(const struct rstx_nrf52_phy *phy)
  * is exact for any instant less than 2^64 ticks past the origin:
  * over 36,000 years at the port's 16 MHz, which no reception
  * outlives. The window's own edges are distances from the same
- * origin:
+ * origin, and so are the deadlines hung from its end, each exact
+ * however far past 2^64 ticks it lies (struct rstx_nrf52_ticks):
  *
  *  - `min` is rx_min_at's, exact because intake admits rx_min_at at
  *    most half a period after the sample it takes, and the arm
@@ -649,8 +768,8 @@ static inline uint32_t rstx_nrf52_phy_tx_lead(const struct rstx_nrf52_phy *phy)
  *  - `max` is the window's END: the first instant at or after rx_min_at
  *    carrying rx_max_at's value, `min` increased by (rx_max_at -
  *    rx_min_at) modulo 2^64. Every span is a window, the zero span
- *    included, and one that would end 2^64 or more ticks past the
- *    origin is held at the last distance a 64-bit count names.
+ *    included, and one ending 2^64 or more ticks past the origin ends
+ *    there, at its whole distance.
  *
  * Ordering captures and deadlines by these distances rather than by
  * signed differences of counter values is what lets a window end, and
@@ -663,24 +782,8 @@ struct rstx_nrf52_phy_window {
 	/** rx_min_at, as its distance from `origin`. */
 	uint64_t min;
 	/** The window's end, as its distance from `origin`. */
-	uint64_t max;
+	struct rstx_nrf52_ticks max;
 };
-
-/**
- * @brief Saturating sum of two tick distances.
- *
- * A sum of two tick distances, held at UINT64_MAX where it would pass
- * it: the last distance a 64-bit count names, and one no reception
- * reaches (struct rstx_nrf52_phy_window).
- *
- * @param a The first distance, in ticks.
- * @param b The second distance, in ticks.
- * @return `a` + `b`, or UINT64_MAX where the sum would pass it.
- */
-static inline uint64_t rstx_nrf52_phy_ticks_add(uint64_t a, uint64_t b)
-{
-	return (b > UINT64_MAX - a) ? UINT64_MAX : a + b;
-}
 
 /**
  * @brief The window a receive arm declares.
@@ -700,7 +803,8 @@ rstx_nrf52_phy_window(uint64_t now, uint64_t rx_min_at, uint64_t rx_max_at)
 
 	w.origin = now - RSTX_NRF52_PHY_WINDOW_BACK_TICKS;
 	w.min = rx_min_at - w.origin;
-	w.max = rstx_nrf52_phy_ticks_add(w.min, rx_max_at - rx_min_at);
+	w.max = rstx_nrf52_ticks_add(rstx_nrf52_ticks_of(w.min),
+				     rx_max_at - rx_min_at);
 	return w;
 }
 
@@ -723,20 +827,30 @@ rstx_nrf52_phy_window(uint64_t now, uint64_t rx_min_at, uint64_t rx_max_at)
  * none such, since it rejects a reception whose compare it cannot arm
  * ahead of the counter.
  *
+ * A frame is detected at its PTA as the reception determines it, which
+ * is phyRxRmarkerOffset before the radio's capture places it, so a frame
+ * determined at the interval's end is captured that offset after it:
+ * the deadline waits the offset out, as the interval the RAL serves as
+ * phyDetectionInterval counts it.
+ *
  * @param phy The PHY descriptor, read for detect_ticks.
  * @param w The receive window.
  * @param now The sample of the radio counter.
+ * @param rx_offset The stored phyRxRmarkerOffset, in ticks.
  * @return The window's span left after `now`, 0 where its end has passed, plus
- *         detect_ticks, held at UINT64_MAX.
+ *         detect_ticks and `rx_offset`, exact.
  */
-static inline uint64_t
+static inline struct rstx_nrf52_ticks
 rstx_nrf52_phy_detect_dt(const struct rstx_nrf52_phy *phy,
-			 const struct rstx_nrf52_phy_window *w, uint64_t now)
+			 const struct rstx_nrf52_phy_window *w, uint64_t now,
+			 uint32_t rx_offset)
 {
 	uint64_t pos = now - w->origin;
-	uint64_t remain = (w->max > pos) ? w->max - pos : 0U;
+	struct rstx_nrf52_ticks dt =
+		rstx_nrf52_ticks_add(rstx_nrf52_deadline_remain(w->max, pos),
+				     phy->detect_ticks);
 
-	return rstx_nrf52_phy_ticks_add(remain, phy->detect_ticks);
+	return rstx_nrf52_ticks_add(dt, rx_offset);
 }
 
 /**
@@ -752,8 +866,8 @@ rstx_nrf52_phy_detect_dt(const struct rstx_nrf52_phy *phy,
  * detected after the interval and before the deadline is reported;
  * judged on its own instant, it is no frame detected within the
  * interval, and the reception ends ERROR_DETECTION_TIMEOUT as it would
- * had the deadline been reported first. The end is held at the last
- * distance a 64-bit count names, as the window sums are.
+ * had the deadline been reported first. The end is placed at its
+ * whole distance, as the window's own end is.
  *
  * @param w The receive window.
  * @param t_detect The instant the frame was detected, in radio ticks.
@@ -766,8 +880,33 @@ static inline bool
 rstx_nrf52_phy_detect_past_interval(const struct rstx_nrf52_phy_window *w,
 				    uint64_t t_detect, uint64_t detect_ticks)
 {
-	return t_detect - w->origin >
-	       rstx_nrf52_phy_ticks_add(w->max, detect_ticks);
+	return rstx_nrf52_ticks_past(t_detect - w->origin,
+				     rstx_nrf52_ticks_add(w->max,
+							  detect_ticks));
+}
+
+/**
+ * @brief Whether a locked frame was detected after a scan = FALSE
+ *        reception's detection interval ended.
+ *
+ * Judged on the instant the frame is detected, which is its PTA as the
+ * reception determines it: `t_rx`, the ADDRESS capture moved by the PHY
+ * header's airtime and corrected by phyRxRmarkerOffset, the one
+ * determination every comparison of the reception is made at. The
+ * detection deadline waits the offset out (rstx_nrf52_phy_detect_dt), so
+ * every frame this judges inside the interval is captured before it.
+ *
+ * @param phy The PHY descriptor, read for detect_ticks.
+ * @param w The receive window.
+ * @param t_rx The PTA the reception determined, in radio ticks.
+ * @return True where `t_rx` lies past the detection interval's end.
+ */
+static inline bool
+rstx_nrf52_phy_lock_detected_late(const struct rstx_nrf52_phy *phy,
+				  const struct rstx_nrf52_phy_window *w,
+				  uint64_t t_rx)
+{
+	return rstx_nrf52_phy_detect_past_interval(w, t_rx, phy->detect_ticks);
 }
 
 /**
@@ -783,7 +922,7 @@ rstx_nrf52_phy_detect_past_interval(const struct rstx_nrf52_phy_window *w,
  * @param w The receive window.
  * @return The window's end, as its distance from the window's origin.
  */
-static inline uint64_t
+static inline struct rstx_nrf52_ticks
 rstx_nrf52_phy_frame_anchor(const struct rstx_nrf52_phy_window *w)
 {
 	return w->max;
@@ -794,29 +933,66 @@ rstx_nrf52_phy_frame_anchor(const struct rstx_nrf52_phy_window *w)
  *
  * The frame deadline of a locked reception as its distance from the
  * window's origin: the anchor above increased by frame_timeout, added
- * unwrapped and held at the last distance a 64-bit count names, where
- * frame_timeout is an interval the RAL admits over the whole of
- * RalInstant's range and 0 means the client asked for no deadline at
- * all.
+ * unwrapped and exact past 2^64 ticks, where frame_timeout is an
+ * interval the RAL admits over the whole of RalInstant's range and 0
+ * means the client asked for no deadline at all.
  *
  * @param w The receive window.
  * @param frame_timeout The client's frame timeout, in ticks; 0 asks for no
  *                      deadline.
  * @return The anchor increased by `frame_timeout`, as a distance from the
- *         window's origin, held at UINT64_MAX.
+ *         window's origin, exact.
  */
-static inline uint64_t
+static inline struct rstx_nrf52_ticks
 rstx_nrf52_phy_frame_deadline(const struct rstx_nrf52_phy_window *w,
 			      uint64_t frame_timeout)
 {
-	return rstx_nrf52_phy_ticks_add(rstx_nrf52_phy_frame_anchor(w),
-					frame_timeout);
+	return rstx_nrf52_ticks_add(rstx_nrf52_phy_frame_anchor(w),
+				    frame_timeout);
+}
+
+/**
+ * @brief The frame deadline of a locked reception, where the part's
+ *        captures place it.
+ *
+ * The frame deadline of a locked reception as the radio's captures place
+ * it: the deadline above increased by phyRxRmarkerOffset, exact. The
+ * deadline bounds where the PPDU ends on air, and the port locates that
+ * end as it locates the PTA (nrf52_rx_pta), from the part's capture less
+ * phyRxRmarkerOffset, since the capture of the frame's end lags it by the
+ * same receive chain as the capture its PTA is located from. So a PPDU
+ * ending on air at the deadline is captured that offset after it, and
+ * every judgement of a capture or a sample against the deadline -
+ * at the frame lock, on the END capture and for the octets announced -
+ * compares it with this instant: the END capture less the offset
+ * against rx_max_at increased by frame_timeout, read without a
+ * subtraction that could pass below the window's origin. A PPDU whose PTA
+ * lies at rx_max_at and whose part after the PTA lasts frame_timeout is
+ * received within its interval.
+ *
+ * @param w The receive window.
+ * @param frame_timeout The client's frame timeout, in ticks.
+ * @param rx_offset The stored phyRxRmarkerOffset, in ticks.
+ * @return The frame deadline increased by `rx_offset`, as a distance from
+ *         the window's origin, exact.
+ */
+static inline struct rstx_nrf52_ticks
+rstx_nrf52_phy_frame_deadline_captured(const struct rstx_nrf52_phy_window *w,
+				       uint64_t frame_timeout,
+				       uint32_t rx_offset)
+{
+	return rstx_nrf52_ticks_add(rstx_nrf52_phy_frame_deadline(w,
+								  frame_timeout),
+				    rx_offset);
 }
 
 /**
  * @brief Ticks from a sample to the frame deadline of a locked reception.
  *
- * Ticks from `now` to the frame deadline of a locked reception.
+ * Ticks from `now` to the frame deadline of a locked reception, where
+ * the part's captures place it (rstx_nrf52_phy_frame_deadline_captured),
+ * which is what the deadline compare is armed for: a frame unfinished at
+ * the sample ends on air after the sample less phyRxRmarkerOffset.
  * Sampled at the frame lock, which may be past the deadline itself,
  * since a client is free to pass a frame_timeout shorter than the
  * frame it then hears. A deadline already reached returns 0, and
@@ -832,16 +1008,17 @@ rstx_nrf52_phy_frame_deadline(const struct rstx_nrf52_phy_window *w,
  * @param w The receive window.
  * @param now The sample of the radio counter, taken at the frame lock.
  * @param frame_timeout The client's frame timeout, in ticks.
+ * @param rx_offset The stored phyRxRmarkerOffset, in ticks.
  * @return The ticks left to the deadline, or 0 where it is already reached.
  */
-static inline uint64_t
+static inline struct rstx_nrf52_ticks
 rstx_nrf52_phy_frame_dt(const struct rstx_nrf52_phy_window *w, uint64_t now,
-			uint64_t frame_timeout)
+			uint64_t frame_timeout, uint32_t rx_offset)
 {
-	uint64_t pos = now - w->origin;
-	uint64_t deadline = rstx_nrf52_phy_frame_deadline(w, frame_timeout);
-
-	return (deadline > pos) ? deadline - pos : 0U;
+	return rstx_nrf52_deadline_remain(
+		rstx_nrf52_phy_frame_deadline_captured(w, frame_timeout,
+						       rx_offset),
+		now - w->origin);
 }
 
 /**
@@ -849,9 +1026,12 @@ rstx_nrf52_phy_frame_dt(const struct rstx_nrf52_phy_window *w, uint64_t now,
  *        deadline.
  *
  * Whether a locked reception's END capture landed past the frame
- * deadline, anchor + frame_timeout - the same deadline the frame
- * deadline compare is armed for (rstx_nrf52_phy_frame_deadline,
- * rstx_nrf52_phy_frame_dt), judged on the exact capture. Both place the
+ * deadline, anchor + frame_timeout (rstx_nrf52_phy_frame_deadline),
+ * judged on the exact capture less phyRxRmarkerOffset, which is where
+ * the frame ended on air: the capture is compared with the deadline
+ * increased by the offset (rstx_nrf52_phy_frame_deadline_captured), the
+ * instant the frame deadline compare is armed for
+ * (rstx_nrf52_phy_frame_dt). Both place the
  * capture and the deadline by their distances from the window's origin,
  * so a frame cannot be admitted by one rule at the lock and condemned
  * by the other at its end. The edge is inclusive on the conforming
@@ -863,15 +1043,18 @@ rstx_nrf52_phy_frame_dt(const struct rstx_nrf52_phy_window *w, uint64_t now,
  * @param t_end The END capture, in radio ticks.
  * @param frame_timeout The client's frame timeout, in ticks; callers pass a
  *                      nonzero one.
- * @return True where `t_end` lies past the deadline; false where it lies at or
- *         before it.
+ * @param rx_offset The stored phyRxRmarkerOffset, in ticks.
+ * @return True where `t_end` less `rx_offset` lies past the deadline; false
+ *         where it lies at or before it.
  */
 static inline bool
 rstx_nrf52_phy_end_past_deadline(const struct rstx_nrf52_phy_window *w,
-				 uint64_t t_end, uint64_t frame_timeout)
+				 uint64_t t_end, uint64_t frame_timeout,
+				 uint32_t rx_offset)
 {
-	return t_end - w->origin >
-	       rstx_nrf52_phy_frame_deadline(w, frame_timeout);
+	return rstx_nrf52_ticks_past(t_end - w->origin,
+				     rstx_nrf52_phy_frame_deadline_captured(
+					     w, frame_timeout, rx_offset));
 }
 
 /*
@@ -884,7 +1067,8 @@ rstx_nrf52_phy_end_past_deadline(const struct rstx_nrf52_phy_window *w,
  * and no compare the kernel's RTC driver moves. A deadline the counter
  * reaches before its write holds is reported once the counter is there
  * and not before (rstx_nrf52_timer_reached in nrf52_bridge.h), so it is
- * never early either. What follows the compare is the handoff - the
+ * never early either, except a deadline the port can no longer place
+ * once radio time is lost, which is reported at once. What follows the compare is the handoff - the
  * TIMER interrupt, at the RADIO's priority, to the k_work item that
  * stops the radio and concludes the reception with its end event - and
  * the served interval bounds that end event: a reception that detects
@@ -925,10 +1109,10 @@ rstx_nrf52_phy_end_past_deadline(const struct rstx_nrf52_phy_window *w,
  */
 
 /** The worst handoff measured from a receive deadline's compare
- * target to the RAL's RX end event, in radio ticks: 98.38 us over
- * 270300 deadlines on the nRF52840 and 105.12 us over 154566 on the
+ * target to the RAL's RX end event, in radio ticks: 105.19 us over
+ * 329506 deadlines on the nRF52840 and 105.12 us over 154566 on the
  * nRF52832. */
-#define RSTX_NRF52_DETECT_HANDOFF_TICKS_NRF52840 1574U
+#define RSTX_NRF52_DETECT_HANDOFF_TICKS_NRF52840 1683U
 /** @brief The worst handoff measured on the nRF52832, in radio ticks. */
 #define RSTX_NRF52_DETECT_HANDOFF_TICKS_NRF52832 1682U
 
@@ -949,14 +1133,15 @@ rstx_nrf52_phy_end_past_deadline(const struct rstx_nrf52_phy_window *w,
  * its request - the radio ISR, the work item, the RAL's conclusion and
  * Core's end handling up to that delivery, and Core's intake of the
  * request, its issue and the RAL's intake up to its sample. Per PHY and
- * protection: the deepest clean share measured on every image at the
- * head, hopping and log images measured as images; plus the placement
- * term, the worst-minus-best spread of the open follower's binding share
- * over one full 16-octet period of the pad sweep, the larger part's;
- * plus one system-clock interrupt, the longest cost one interrupt put on
- * an issue path; every term rounded up to the tenth of a microsecond;
- * the sum raised by 15 per cent and rounded up to a radio tick. A clean
- * share excludes the records an interrupt hit, located by fitting each
+ * protection: the deepest clean share measured on every image, hopping
+ * and log images measured as images, at each head the shares have been
+ * read at, so a re-read raises a figure and never lowers it; plus the
+ * placement term, the worst-minus-best spread of the open follower's
+ * binding share over one full 16-octet period of the pad sweep, the
+ * larger part's; plus one system-clock interrupt, the longest cost one
+ * interrupt put on an issue path; every term rounded up to the tenth of
+ * a microsecond; the sum raised by 15 per cent and rounded up to a
+ * radio tick. A clean share excludes the records an interrupt hit, located by fitting each
  * interrupt's train. The 15 per cent is the margin one rebuild's shift
  * of a segment reached.
  *
@@ -970,7 +1155,7 @@ rstx_nrf52_phy_end_past_deadline(const struct rstx_nrf52_phy_window *w,
  * PHYs, open and protected. The placement term is one because the
  * module's functions are 16-octet aligned while the kernel and the C
  * library code this path runs move with whatever is linked before them,
- * and that moves the path on the nRF52832's instruction cache by up to
+ * and that moves the path on either part's instruction cache by up to
  * the term; the share of an image is read at one placement and the term
  * covers every other. The system-clock interrupt is a term of its own
  * because the kernel's RTC1 interrupt may preempt the work item anywhere
@@ -992,27 +1177,29 @@ rstx_nrf52_phy_end_past_deadline(const struct rstx_nrf52_phy_window *w,
 	   RSTX_NRF52_ISSUE_PATH_MARGIN_PERCENT) + \
 	  (RSTX_NRF52_ISSUE_PATH_SCALE - 1U)) / RSTX_NRF52_ISSUE_PATH_SCALE)
 
-/** Bluetooth LE 1M, unprotected: 317.2 us, the nRF52832 follower's beacon
- * conclusion hopping with the log on, 34.0 us of placement (33.937
- * measured) and 41.4 us of interrupt (41.375 measured) - 392.6 us, 7224
- * ticks. */
+/** Bluetooth LE 1M, unprotected: 319.2 us, the nRF52840 follower's beacon
+ * conclusion with the log on (319.188 measured), 29.2 us of placement
+ * (29.189 measured) and 52.2 us of interrupt (52.189 measured) -
+ * 400.6 us, 7372 ticks. */
 #define RSTX_NRF52_BLE_ISSUE_PATH_TICKS \
-	RSTX_NRF52_ISSUE_PATH_MARGIN_TICKS(3926U)
-/** Bluetooth LE 1M, protected: 401.0 us, the nRF52840 follower's beacon
- * conclusion protected under Robust Flooding with the log off, 400.939 us
- * rounded up, with the same two terms - 476.4 us, 8766 ticks. */
+	RSTX_NRF52_ISSUE_PATH_MARGIN_TICKS(4006U)
+/** Bluetooth LE 1M, protected: 434.0 us, the nRF52832 follower's
+ * reception conclusion protected and hopping with the log off, read at a
+ * later head than the other three (433.937 measured), with the same two
+ * terms - 515.4 us, 9484 ticks. */
 #define RSTX_NRF52_BLE_SEC_ISSUE_PATH_TICKS \
-	RSTX_NRF52_ISSUE_PATH_MARGIN_TICKS(4764U)
-/** IEEE 802.15.4, unprotected: 290.2 us, the nRF52840 follower's beacon
- * conclusion hopping with the log off, with the same two terms -
- * 365.6 us, 6728 ticks. The PHY is the nRF52840's alone. */
+	RSTX_NRF52_ISSUE_PATH_MARGIN_TICKS(5154U)
+/** IEEE 802.15.4, unprotected: 320.2 us, the nRF52840 follower's beacon
+ * conclusion with the log off, under Glossy and Robust Flooding alike
+ * (320.126 measured), with the same two terms - 401.6 us, 7390 ticks.
+ * The PHY is the nRF52840's alone. */
 #define RSTX_NRF52_IEEE_ISSUE_PATH_TICKS \
-	RSTX_NRF52_ISSUE_PATH_MARGIN_TICKS(3656U)
-/** IEEE 802.15.4, protected: 425.4 us, the nRF52840 follower's beacon
- * conclusion hopping and protected with the log off, with the same two
- * terms - 500.8 us, 9215 ticks. */
+	RSTX_NRF52_ISSUE_PATH_MARGIN_TICKS(4016U)
+/** IEEE 802.15.4, protected: 433.8 us, the nRF52840 follower's beacon
+ * conclusion hopping and protected with the log off (433.751 measured),
+ * with the same two terms - 515.2 us, 9480 ticks. */
 #define RSTX_NRF52_IEEE_SEC_ISSUE_PATH_TICKS \
-	RSTX_NRF52_ISSUE_PATH_MARGIN_TICKS(5008U)
+	RSTX_NRF52_ISSUE_PATH_MARGIN_TICKS(5152U)
 
 /** The figure of the image built for `ieee` and `protected`, each 0 or 1:
  * what the port's Core binding declares as `issue_path_ticks`
@@ -1059,7 +1246,7 @@ static inline bool
 rstx_nrf52_phy_pta_past_window(const struct rstx_nrf52_phy_window *w,
 			       uint64_t t_rx)
 {
-	return t_rx - w->origin > w->max;
+	return rstx_nrf52_ticks_past(t_rx - w->origin, w->max);
 }
 
 /**
@@ -1122,28 +1309,36 @@ rstx_nrf52_phy_lock_disregards(const struct rstx_nrf52_phy_window *w,
  * announced: that is where the PPDU ends, counted from the ADDRESS
  * capture across the PHY header, the octets the length field announced
  * and the check field behind them where the field does not count it.
- * Raw like the END capture it stands in for; no rmarker enters either.
+ * Counted from the ADDRESS capture, that end carries the ADDRESS
+ * capture's latency and not the residual by which the END capture lags
+ * more - 0 to 4 ticks on IEEE 802.15.4, within a tick on Bluetooth LE
+ * 1M - so it can stand that residual ahead of the END
+ * capture the same frame arriving whole gives, the residual to within
+ * which the deadline's edge holds on the part for every frame.
+ * Raw like the END capture it stands in for: phyRxRmarkerOffset enters
+ * through the deadline it is compared with
+ * (rstx_nrf52_phy_frame_deadline_captured), as it does for the capture.
  *
  * @param phy The PHY descriptor.
  * @param t_end The END capture, in radio ticks.
  * @param t_address The ADDRESS capture, in radio ticks.
- * @param psdu_length The decoded length field.
+ * @param rsdu_length The decoded length field.
  * @param room The longest length field the reception admits whole
  *             (rstx_nrf52_phy_rx_admitted()).
- * @return `t_end` where `psdu_length` is at most `room`, otherwise the end of
+ * @return `t_end` where `rsdu_length` is at most `room`, otherwise the end of
  *         the PPDU the length field announced, counted from `t_address`.
  */
 static inline uint64_t rstx_nrf52_phy_frame_end(const struct rstx_nrf52_phy *phy,
 						uint64_t t_end,
 						uint64_t t_address,
-						uint16_t psdu_length,
+						uint16_t rsdu_length,
 						uint16_t room)
 {
-	if (psdu_length <= room) {
+	if (rsdu_length <= room) {
 		return t_end;
 	}
 	return t_address + phy->hdr_air_ticks +
-	       ((uint64_t)psdu_length +
+	       ((uint64_t)rsdu_length +
 		(phy->crc_in_length ? 0U : phy->crc_len)) * phy->octet_ticks;
 }
 
@@ -1171,6 +1366,31 @@ static inline bool rstx_nrf52_phy_end_waits_for_the_deadline(
 }
 
 /**
+ * @brief Whether the ADDRESS capture finds a locked frame's deadline spent.
+ *
+ * Whether the ADDRESS capture of a locked reception concludes it
+ * ERROR_FRAME_TIMEOUT: the deadline is spent at the software sample
+ * taken there (`dt`, rstx_nrf52_phy_frame_dt) and the frame has not
+ * ended by it. The interrupt that services the capture can run after
+ * the deadline with the frame's END latched beside it, and a frame that
+ * ended is judged on its END capture, the interval closed at its end
+ * (rstx_nrf52_phy_end_past_deadline), not by when its interrupt ran.
+ * The port reads whether END has latched after it takes the sample, so
+ * a frame whose END has not latched by then ends after the sample.
+ *
+ * @param dt rstx_nrf52_phy_frame_dt() at the sample.
+ * @param end_latched Whether the frame's END had latched, read after the
+ *                    sample.
+ * @return True where the capture concludes ERROR_FRAME_TIMEOUT.
+ */
+static inline bool
+rstx_nrf52_phy_lock_deadline_spent(struct rstx_nrf52_ticks dt,
+				   bool end_latched)
+{
+	return rstx_nrf52_ticks_zero(dt) && !end_latched;
+}
+
+/**
  * What a reception was found to be at an instant the port can conclude
  * it - its ADDRESS capture or its END capture - one
  * flag per condition able to conclude it. Each site fills what it can
@@ -1184,11 +1404,19 @@ struct rstx_nrf52_phy_end_judgement {
 	 * later sites pass it as false. */
 	bool pta_late;
 	/** The frame deadline is spent: at the capture, the anchor
-	 * increased by frame_timeout is not after now; at END,
-	 * where the frame ends (rstx_nrf52_phy_frame_end) lies past it. */
+	 * increased by frame_timeout is not after now less
+	 * phyRxRmarkerOffset and the frame's END has not latched
+	 * (rstx_nrf52_phy_lock_deadline_spent); at END, where the frame
+	 * ends (rstx_nrf52_phy_frame_end) less that offset lies past it
+	 * (rstx_nrf52_phy_frame_deadline_captured). */
 	bool deadline_past;
 	/** The radio's checksum verified over what it stored. */
 	bool crc_ok;
+	/** The stored PHY header refuses the frame
+	 * (rstx_nrf52_phy_rx_header_refused). Known at END; the ADDRESS
+	 * capture, which precedes the header's octets, passes it as
+	 * false. */
+	bool header_refused;
 };
 
 /**
@@ -1208,6 +1436,11 @@ struct rstx_nrf52_phy_end_judgement {
  *     report, and it has to reach the verdict the report would have,
  *     whatever the rungs below then say.
  *  3. The checksum.
+ *  4. The PHY header. A Bluetooth PDU whose Header field has the CP
+ *     field set, received whole with nothing above concluding it,
+ *     concludes ERROR_FRAME_REJECTED: its PSDU would begin behind a
+ *     CTEInfo field. A frame one of the rungs above ends keeps that
+ *     status.
  *
  * A PTA before rx_min_at has no rung: such a PPDU concludes nothing
  * (rstx_nrf52_phy_lock_disregards). Nor does the length field: the
@@ -1219,8 +1452,9 @@ struct rstx_nrf52_phy_end_judgement {
  * a host test can execute it.
  *
  * @param j What the reception was found to be.
- * @return ERROR_PTA_TIMEOUT, ERROR_FRAME_TIMEOUT or ERROR_FRAME_CORRUPTED for
- *         the first condition that holds, in that order, otherwise SUCCESS.
+ * @return ERROR_PTA_TIMEOUT, ERROR_FRAME_TIMEOUT, ERROR_FRAME_CORRUPTED or
+ *         ERROR_FRAME_REJECTED for the first condition that holds, in that
+ *         order, otherwise SUCCESS.
  */
 static inline enum rstx_ral_status
 rstx_nrf52_phy_end_status(const struct rstx_nrf52_phy_end_judgement *j)
@@ -1234,19 +1468,22 @@ rstx_nrf52_phy_end_status(const struct rstx_nrf52_phy_end_judgement *j)
 	if (!j->crc_ok) {
 		return RSTX_RAL_ERROR_FRAME_CORRUPTED;
 	}
+	if (j->header_refused) {
+		return RSTX_RAL_ERROR_FRAME_REJECTED;
+	}
 	return RSTX_RAL_SUCCESS;
 }
 
 /**
- * @brief RADIO.BCC for a PSDU trigger index.
+ * @brief RADIO.BCC for an RSDU trigger index.
  *
- * RADIO.BCC for the PSDU trigger index psdu_index: the bit count, from
+ * RADIO.BCC for the RSDU trigger index rsdu_index: the bit count, from
  * the instant the ADDRESS_BCSTART short starts the bit counter, at
  * which that octet has been received.
  *
  * The counter starts at the same anchor as everything else in this
  * port, the end of the sync header, so the PHY header lies INSIDE the
- * count: hdr_octets header octets and psdu_index + 1 PSDU octets. Those
+ * count: hdr_octets header octets and rsdu_index + 1 RSDU octets. Those
  * are the header's octets ON AIR, not the head reservation it occupies
  * in RAM, which is wider where a field narrower than an octet is stored
  * in an octet of its own (802.15.4's one-bit S1, ram_hdr_octets). The
@@ -1254,19 +1491,19 @@ rstx_nrf52_phy_end_status(const struct rstx_nrf52_phy_end_judgement *j)
  * writes it.
  *
  * The caller has an index the RAL already bounded below
- * phy_max_psdu_length, so the widest value this can produce is
- * hdr_octets + phy_max_psdu_length octets - 257 on the Bluetooth PHY,
+ * rsdu_max_length, so the widest value this can produce is
+ * hdr_octets + rsdu_max_length octets - 257 on the Bluetooth PHY,
  * 2056 bits: comfortably inside BCC's 32-bit range, and inside uint32
  * arithmetic throughout.
  *
  * @param phy The PHY descriptor.
- * @param psdu_index The PSDU trigger index, below phy_max_psdu_length.
- * @return The bit count (hdr_octets + `psdu_index` + 1) * 8.
+ * @param rsdu_index The RSDU trigger index, below rsdu_max_length.
+ * @return The bit count (hdr_octets + `rsdu_index` + 1) * 8.
  */
 static inline uint32_t rstx_nrf52_phy_trigger_bcc(const struct rstx_nrf52_phy *phy,
-						  uint16_t psdu_index)
+						  uint16_t rsdu_index)
 {
-	return ((uint32_t)phy->hdr_octets + psdu_index + 1U) * RSTX_NRF52_OCTET_BITS;
+	return ((uint32_t)phy->hdr_octets + rsdu_index + 1U) * RSTX_NRF52_OCTET_BITS;
 }
 
 /**
@@ -1313,10 +1550,45 @@ static inline uint32_t rstx_nrf52_phy_tx_deadline_bcc(
 }
 
 /**
+ * @brief One past the last octet that shares a transmitted octet's commit
+ *        deadline.
+ *
+ * One past the last PSDU octet whose commit deadline is the one octet
+ * `k`'s is (rstx_nrf52_phy_tx_deadline_bcc), bounded by `limit`, the
+ * end of the octets that have a commit deadline at all: the frame
+ * content, and on a protected transmission its MIC behind it. A
+ * transmission stopped at `k`'s deadline has every one of them due and
+ * not held final, since what the port holds final is a prefix. Past
+ * the first few octets each deadline is one octet of air after the
+ * last, so the range is `k` alone; the octets whose fetch point lies
+ * inside the aired PHY header share the instant the radio starts, and
+ * a stop at any of them has all of them from `k` on due together.
+ *
+ * @param phy The PHY descriptor.
+ * @param k The PSDU octet the radio was stopped at, below `limit`.
+ * @param limit One past the last octet with a commit deadline.
+ * @return One past the last octet due with `k`, greater than `k` and at
+ *         most `limit`.
+ */
+static inline uint16_t rstx_nrf52_phy_tx_due_end(
+	const struct rstx_nrf52_phy *phy, uint16_t k, uint16_t limit)
+{
+	uint32_t end = (uint32_t)k + 1U;
+
+	if (rstx_nrf52_phy_tx_deadline_bcc(phy, k) == 0U) {
+		/* hdr_octets + k is at most the fetch depth here, and the
+		 * first octet whose fetch point lies past the counter's
+		 * start is the one past it. */
+		end = RSTX_NRF52_TX_FETCH_OCTETS + 1U - phy->hdr_octets;
+	}
+	return (uint16_t)((end < limit) ? end : limit);
+}
+
+/**
  * @brief On-air LENGTH octet for a frame.
  *
  * On-air LENGTH octet for a frame that airs air_len octets after its
- * header - the PSDU, and the MIC of a protected transmission. The field
+ * header - the RSDU, and the MIC of a protected transmission. The field
  * states exactly those octets on both PHYs: the Bluetooth Length counts
  * the payload and the MIC and no CRC, and the 802.15.4 PHR is the
  * PSDU's length, the FCS in its last two octets included
@@ -1341,9 +1613,9 @@ static inline uint8_t rstx_nrf52_phy_len_encode(const struct rstx_nrf52_phy *phy
  * @brief On-air S0 octet for a frame.
  *
  * On-air S0 octet for a frame whose length field is air_len - the
- * octets after the PHY header, the PSDU and the MIC behind it where the
+ * octets after the PHY header, the RSDU and the MIC behind it where the
  * frame carries one - where the PHY has an S0 octet at all. The value
- * is keyed on that field rather than on the PSDU because the field is
+ * is keyed on that field rather than on the RSDU because the field is
  * what the standard constrains: on Bluetooth an LL Data PDU under LLID
  * 0b10 should not have a Length below 4, so a shorter frame takes
  * s0_short (LLID 0b01), and Length 0 is then the Empty PDU. A PHY whose
@@ -1374,6 +1646,30 @@ static inline uint8_t rstx_nrf52_phy_s0_encode(const struct rstx_nrf52_phy *phy,
 static inline uint8_t rstx_nrf52_phy_len_index(const struct rstx_nrf52_phy *phy)
 {
 	return phy->s0len;
+}
+
+/**
+ * @brief Whether a received frame's stored PHY header refuses it.
+ *
+ * Whether the PHY header the RADIO stored at the head of the
+ * PacketBuffer refuses the frame: on Bluetooth, a Header field whose CP
+ * field is set (s0_refused), read from the S0 octet, which the RADIO
+ * stores ahead of the LENGTH octet and of the PSDU. A PHY with no S0
+ * octet refuses nothing here. The port asks it before every RSDU
+ * position it reports and at the frame's end, so such a frame reports
+ * no position and concludes ERROR_FRAME_REJECTED where nothing else
+ * concludes it (rstx_nrf52_phy_end_status).
+ *
+ * @param phy The PHY descriptor.
+ * @param hdr The head of the PacketBuffer the frame was received into,
+ *            where its first stored header octet is.
+ * @return True where the stored header refuses the frame.
+ */
+static inline bool
+rstx_nrf52_phy_rx_header_refused(const struct rstx_nrf52_phy *phy,
+				 const uint8_t *hdr)
+{
+	return phy->s0len > 0U && (hdr[0] & phy->s0_refused) != 0U;
 }
 
 /**
@@ -1412,16 +1708,16 @@ static inline void rstx_nrf52_phy_hdr_encode(const struct rstx_nrf52_phy *phy,
  *
  * The widest run of octets this PHY's length field describes after its
  * header in a frame of this binding: the PSDU bound, which counts a
- * protected frame's MIC on every PHY, since the RAL keeps the PSDU and
+ * protected frame's MIC on every PHY, since the RAL keeps the RSDU and
  * its MIC inside it together. What a transmission's MAXLEN admits, and
  * what a received length field may state.
  *
  * @param phy The PHY descriptor.
- * @return The PHY's phy_max_psdu_length.
+ * @return The PHY's rsdu_max_length.
  */
 static inline uint16_t rstx_nrf52_phy_air_max(const struct rstx_nrf52_phy *phy)
 {
-	return phy->phy_max_psdu_length;
+	return phy->rsdu_max_length;
 }
 
 /**
@@ -1458,60 +1754,65 @@ static inline uint16_t rstx_nrf52_phy_len_field(const struct rstx_nrf52_phy *phy
  * PHY ends with, or above what the length field may state in a frame of
  * this binding (rstx_nrf52_phy_air_max). Such a frame delivers no octet
  * a trigger position could name, so the trigger chain reads it as no
- * length at all, *psdu_length being 0 then; what the reception concludes
+ * length at all, *rsdu_length being 0 then; what the reception concludes
  * is the RAL's, which refuses the length the field states.
  *
  * @param phy The PHY descriptor.
  * @param len_octet The received LENGTH octet.
- * @param psdu_length Set to the length, or to 0 where it is refused.
+ * @param rsdu_length Set to the length, or to 0 where it is refused.
  * @return False where the length is below psdu_fcs_octets or above
  *         rstx_nrf52_phy_air_max().
  */
 static inline bool rstx_nrf52_phy_len_decode(const struct rstx_nrf52_phy *phy,
 					     uint8_t len_octet,
-					     uint16_t *psdu_length)
+					     uint16_t *rsdu_length)
 {
 	int32_t len = (int32_t)rstx_nrf52_phy_len_field(phy, len_octet);
 
 	if (len < (int32_t)phy->psdu_fcs_octets) {
-		*psdu_length = 0U;
+		*rsdu_length = 0U;
 		return false;
 	}
 	if (len > (int32_t)rstx_nrf52_phy_air_max(phy)) {
-		*psdu_length = 0U;
+		*rsdu_length = 0U;
 		return false;
 	}
-	*psdu_length = (uint16_t)len;
+	*rsdu_length = (uint16_t)len;
 	return true;
 }
 
 /**
- * @brief Room a PacketBuffer leaves for a received PSDU.
+ * @brief The longest length field a PacketBuffer affords a reception.
  *
- * Room a PacketBuffer leaves for a received PSDU: what follows the
- * head reservation, less the octets EasyDMA writes AFTER the PSDU
- * (rx_tail_octets, none on the PHYs this port binds). Both are counted
- * in bufferSpaceMargin, so a buffer sized to the RAL's contract always
- * has them; a smaller one yields correspondingly less, and never
- * wraps.
+ * The longest length field a reception into a PacketBuffer can store
+ * without EasyDMA writing past the buffer: what follows the head
+ * reservation, less the octets EasyDMA writes AFTER the octets the
+ * length field counts (rx_tail_octets, none on either shipped PHY). The
+ * octets the length field counts are all written to RAM, the FCS's
+ * among them: on 802.15.4 the RADIO writes the link-quality octet where
+ * the FCS begins and, on a frame it truncates, the check field into the
+ * last two octets MAXLEN admits. The head reservation and those octets
+ * are counted in bufferSpaceMargin, so a buffer sized to the RAL's
+ * contract always has them; a smaller one yields correspondingly less,
+ * and never wraps.
  *
  * @param phy The PHY descriptor.
  * @param buffer_size The PacketBuffer's size, in octets.
- * @param psdu_offset The head reservation, in octets.
- * @return `buffer_size` less `psdu_offset` and rx_tail_octets, or 0 where they
- *         do not fit in it.
+ * @param rsdu_offset The head reservation, in octets.
+ * @return `buffer_size` less `rsdu_offset` and rx_tail_octets, or 0
+ *         where the reservation and the tail do not fit in it.
  */
 static inline uint16_t rstx_nrf52_phy_rx_capacity(
 	const struct rstx_nrf52_phy *phy, uint16_t buffer_size,
-	uint16_t psdu_offset)
+	uint16_t rsdu_offset)
 {
 	uint16_t room;
 
-	if (buffer_size <= psdu_offset) {
+	if (buffer_size <= rsdu_offset) {
 		return 0U;
 	}
-	room = (uint16_t)(buffer_size - psdu_offset);
-	if (room <= phy->rx_tail_octets) {
+	room = (uint16_t)(buffer_size - rsdu_offset);
+	if (room < phy->rx_tail_octets) {
 		return 0U;
 	}
 	return (uint16_t)(room - phy->rx_tail_octets);
@@ -1524,11 +1825,11 @@ static inline uint16_t rstx_nrf52_phy_rx_capacity(
  * @brief PCNF1.MAXLEN for an operation.
  *
  * PCNF1.MAXLEN, given the octets after the PHY header the operation may
- * carry (psdu_bound - the PSDU and a protected frame's MIC together,
+ * carry (psdu_bound - the RSDU and a protected frame's MIC together,
  * rstx_nrf52_phy_air_max) and the octets of
  * RAM available for them (capacity - on a receive, the buffer past the
  * head reservation less the PHY's tailroom; on a transmit, where the RAL
- * has already validated the PSDU against the buffer, simply the
+ * has already validated the RSDU against the buffer, simply the
  * register's own range).
  *
  * The register is compared against the ON-AIR LENGTH field (a bench
@@ -1541,10 +1842,11 @@ static inline uint16_t rstx_nrf52_phy_rx_capacity(
  *
  * The capacity clamp stays regardless. What the measurement settles is
  * how MAXLEN is COMPARED, not how many octets EasyDMA then writes, and
- * a register bound above the RAM behind it would be a memory-safety bet
- * on the second question. A caller who sizes a buffer below the
- * contract gets the clamp, loses frames it had no room for, and never
- * an overrun.
+ * a frame the register truncates is written to its full MAXLEN, the
+ * check field in its last two octets, as the buffer-overrun fixture
+ * measured, so a register bound above the RAM behind it would overrun
+ * the buffer. A caller who sizes a buffer below the contract gets the
+ * clamp, loses frames it had no room for, and never an overrun.
  *
  * @param phy The PHY descriptor, unused.
  * @param psdu_bound Octets after the PHY header the operation may carry.
@@ -1591,40 +1893,31 @@ static inline uint16_t rstx_nrf52_phy_rx_admitted(const struct rstx_nrf52_phy *p
 }
 
 /**
- * @brief PSDU positions below which a reception's octets are in RAM as they
+ * @brief RSDU positions below which a reception's octets are in RAM as they
  *        arrive.
  *
- * PSDU positions below which a reception's octets are in RAM, where they
+ * RSDU positions below which a reception's octets are in RAM, where they
  * stay, as they arrive - the bound a trigger position is reported
  * against while the frame is still on air. `len` is the decoded length
  * field, clamped to what the reception stores, and `mic_len` the MIC a
- * protected reception carries, 0 otherwise.
- *
- * Every position below it on a PHY whose PSDU carries no FCS. On one
- * whose PSDU does, the FCS is the PSDU's last octets and the radio
- * writes a link-quality octet where it begins, so those positions are
- * the port's to fill at the conclusion (rstx_nrf52_phy_fcs_octets); and
- * a protected frame's MIC arrives where the FCS will stand and moves
- * behind the PSDU then, so a position there is deferred too. The
- * deferral is the one ral-execution-service.md allows: never later than
- * the end event.
+ * protected reception carries, 0 otherwise: the RADIO stores the octets
+ * the length field counts less the FCS, the RSDU and the MIC in the
+ * order they aired, so every position below `len` less psdu_fcs_octets
+ * is the frame's own as it arrives. The RAL announces only the RSDU's
+ * positions of them.
  *
  * @param phy The PHY descriptor.
  * @param len The decoded length field, clamped to what the reception stores.
- * @param mic_len The MIC a protected reception carries, 0 otherwise.
- * @return `len` on a PHY whose PSDU carries no FCS, otherwise `len` less
- *         psdu_fcs_octets and `mic_len`, or 0 where that is negative.
+ * @param mic_len The MIC a protected reception carries, 0 otherwise; the
+ *                bound does not depend on it.
+ * @return `len` less psdu_fcs_octets, or 0 where that is negative.
  */
 static inline uint16_t rstx_nrf52_phy_rx_arrival_bound(
 	const struct rstx_nrf52_phy *phy, uint16_t len, uint16_t mic_len)
 {
-	uint16_t held;
-
-	if (phy->psdu_fcs_octets == 0U) {
-		return len;
-	}
-	held = (uint16_t)(phy->psdu_fcs_octets + mic_len);
-	return (len > held) ? (uint16_t)(len - held) : 0U;
+	(void)mic_len;
+	return (len > phy->psdu_fcs_octets) ?
+		(uint16_t)(len - phy->psdu_fcs_octets) : 0U;
 }
 
 /**
@@ -1636,8 +1929,10 @@ static inline uint16_t rstx_nrf52_phy_rx_arrival_bound(
  * may still be crossing EasyDMA, and never past `bound` - the arrival
  * bound of the decoded length and of what the reception stores
  * (rstx_nrf52_phy_rx_arrival_bound). A reception cut short at its frame
- * deadline reports a trigger for every listed position below it before
- * its end event: those octets reached RAM before the cut. It errs short
+ * deadline reports a trigger for every listed position below it and
+ * below what was on air by the deadline
+ * (rstx_nrf52_phy_rx_octets_by_deadline) before its end event: those
+ * octets reached RAM before the cut. It errs short
  * by construction, so no position it covers is one the radio had not
  * yet written: it counts one fewer than the octet times passed.
  *
@@ -1661,63 +1956,79 @@ static inline uint16_t rstx_nrf52_phy_rx_octets_by(
 }
 
 /**
- * @brief PSDU positions below which a concluding reception's octets are the
+ * @brief PSDU octets of a locked frame on air by its frame deadline.
+ *
+ * How many of a locked frame's PSDU octets had arrived whole by its frame
+ * deadline, rx_max_at increased by frame_timeout: the PHY header's air
+ * from the ADDRESS capture first, the capture and the deadline both
+ * placed where the part captures them
+ * (rstx_nrf52_phy_frame_deadline_captured), then one octet per octet_ticks, each
+ * counted where its last bit arrives, and an octet completing exactly at
+ * the deadline counted, the interval being closed at its end. A
+ * reception that ends ERROR_FRAME_TIMEOUT announces no listed position
+ * at or past it, however late the port stops the radio or concludes:
+ * an octet the radio delivers after the deadline arrived after the
+ * interval its reception was bounded by. Both platforms count it the
+ * way the simulator places a trigger, at the RSDU's start increased by
+ * one octet time per octet through the position. A frame_timeout of 0
+ * sets no deadline and bounds nothing.
+ *
+ * @param phy The PHY descriptor.
+ * @param w The receive window.
+ * @param t_address The ADDRESS capture, in radio ticks.
+ * @param frame_timeout The client's frame timeout, in ticks; 0 asks for no
+ *                      deadline.
+ * @param rx_offset The stored phyRxRmarkerOffset, in ticks.
+ * @return The octets on air by the deadline, UINT16_MAX for no deadline.
+ */
+static inline uint16_t rstx_nrf52_phy_rx_octets_by_deadline(
+	const struct rstx_nrf52_phy *phy, const struct rstx_nrf52_phy_window *w,
+	uint64_t t_address, uint64_t frame_timeout, uint32_t rx_offset)
+{
+	struct rstx_nrf52_ticks left;
+	uint64_t n;
+
+	if (frame_timeout == 0U) {
+		return UINT16_MAX;
+	}
+	left = rstx_nrf52_deadline_remain(
+		rstx_nrf52_phy_frame_deadline_captured(w, frame_timeout,
+						       rx_offset),
+		t_address - w->origin);
+	if (left.hi > 0U) {
+		return UINT16_MAX;
+	}
+	if (left.lo <= phy->hdr_air_ticks || phy->octet_ticks == 0U) {
+		return 0U;
+	}
+	n = (left.lo - phy->hdr_air_ticks) / phy->octet_ticks;
+	return (n < UINT16_MAX) ? (uint16_t)n : UINT16_MAX;
+}
+
+/**
+ * @brief RSDU positions below which a concluding reception's octets are the
  *        frame's own.
  *
- * PSDU positions below which a concluding reception's octets are the
- * frame's own: the whole decoded length where the frame arrived whole,
- * with the FCS placed in the PSDU's last octets; for a frame the radio
- * truncated, what it stored ahead of the check field it wrote at the
- * truncation, which is no octet of the frame
- * (rstx_nrf52_phy_rx_admitted). On a PHY whose PSDU carries no FCS the
- * two are the same.
+ * RSDU positions below which a concluding reception's octets are the
+ * frame's own: the decoded length less the FCS octets it counts, which
+ * the RADIO does not store - for a frame that arrived whole the RSDU and
+ * the MIC, and for a frame the radio truncated what it stored ahead of
+ * the check field it wrote at the truncation, which is no octet of the
+ * frame (rstx_nrf52_phy_rx_admitted). On a PHY whose length field
+ * counts no FCS the bound is the length.
  *
  * @param phy The PHY descriptor.
  * @param len The decoded length field, clamped to what the reception stores.
- * @param whole Whether the radio stored the frame whole.
- * @return `len` where `whole`, otherwise `len` less psdu_fcs_octets, or 0 where
- *         that is negative.
+ * @param whole Whether the radio stored the frame whole; the bound does
+ *              not depend on it.
+ * @return `len` less psdu_fcs_octets, or 0 where that is negative.
  */
 static inline uint16_t rstx_nrf52_phy_rx_sweep_bound(
 	const struct rstx_nrf52_phy *phy, uint16_t len, bool whole)
 {
-	if (whole) {
-		return len;
-	}
+	(void)whole;
 	return (len > phy->psdu_fcs_octets) ?
 		(uint16_t)(len - phy->psdu_fcs_octets) : 0U;
-}
-
-/**
- * @brief The received FCS as the octets the PSDU carries it in.
- *
- * The received FCS as the octets the PSDU carries it in, from the
- * radio's RXCRC register: the order IEEE 802.15.4-2024 7.2.11 airs it
- * in. The register holds the remainder with the coefficient the standard
- * transmits first in its most significant bit - the convention CRCPOLY
- * is written in - and the radio airs each octet least significant bit
- * first (PCNF1.ENDIAN little), so the first FCS octet carries the
- * register's top eight bits in reverse order, and so on down. Writes
- * psdu_fcs_octets octets to `out`, none on a PHY whose PSDU carries no
- * FCS.
- *
- * @param phy The PHY descriptor.
- * @param rxcrc The RADIO's RXCRC register value.
- * @param out Receives psdu_fcs_octets octets.
- */
-static inline void rstx_nrf52_phy_fcs_octets(const struct rstx_nrf52_phy *phy,
-					     uint32_t rxcrc, uint8_t *out)
-{
-	for (uint8_t i = 0U; i < phy->psdu_fcs_octets; i++) {
-		uint8_t octet = (uint8_t)(rxcrc >>
-			(RSTX_NRF52_OCTET_BITS * (uint32_t)(phy->psdu_fcs_octets - 1U - i)));
-		uint8_t rev = 0U;
-
-		for (uint8_t b = 0U; b < RSTX_NRF52_OCTET_BITS; b++) {
-			rev = (uint8_t)((rev << 1) | ((octet >> b) & 1U));
-		}
-		out[i] = rev;
-	}
 }
 
 /**

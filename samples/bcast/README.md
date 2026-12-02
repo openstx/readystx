@@ -83,9 +83,15 @@ A follower that has been synced for a while therefore prints a low
 `frs` (0 when the beacon slot itself reaches it) and an `fx` that grows
 with every timeframe. A timesync node prints `tx beacon` with the
 echoes it heard back instead. `STALLED` is the liveness report: a node
-that could not commit anything is off the air and stays there, which is
+whose requests Core went on refusing, or that ended with Core refusing
+the skip closing its last timeframe, is off the air and stays there, which is
 deliberate: the line says why the node went quiet, and nothing restarts
-it behind the reader's back.
+it behind the reader's back. Only a run whose reserved interval has
+ended, some 36 hours in, is started again on its own, numbering on from
+its counter; with `persist.conf` it takes the store's boot step first,
+so its store lasts as long again, and a timesync node whose store's
+reserve ended its run `TFC_SPENT` is started again the same way. A
+`TFC_SPENT` at a protected counter's end is final.
 
 `relays` is `relays_tx` of `struct rstx_bcast_stats`, and it is the one
 field that counts what the node SENT rather than what it heard: a
@@ -129,6 +135,18 @@ compose: `-Dbcast_EXTRA_CONF_FILE="ts.conf;calibrated.conf"`.
                       integrity code on either PHY, so a protected
                       image runs the period and the slot an open one
                       does
+    persist.conf      on top of sec.conf: keep the TFC across a reboot
+                      in flash, resuming above the mark it wrote
+    production.conf   on top of sec.conf: the production image, which
+                      keeps the TFC and is refused at the build without
+                      protection, under a key any file of the sample
+                      commits - it sets none, so a deployment supplies
+                      its own in a fragment outside it - without the
+                      hardware seed, with instrumentation, or with the
+                      debug port open; it locks that port
+    seed-cc310.conf   on top of sec.conf, nRF52840 only: draw the IV
+                      seed from CryptoCell's CTR_DRBG instead of the RNG
+                      peripheral
     hop.conf          change channel over the bound PHY's sample map:
                       Bluetooth LE data channels 10, 21 and 36, IEEE
                       802.15.4 channels 15, 20 and 25 - the fragment
@@ -189,16 +207,53 @@ placeholder to forget: there is no provisioning and no rekeying, so a
 deployment has confidentiality against nobody until
 `CONFIG_READYSTX_SAMPLE_NETWORK_KEY` is something that is not published.
 
-A secured timesync node keeps nothing across a reboot: every start
-after one begins the timeframe counter where Core's initialisation
-leaves it. Each such return of the counter to a value it has taken
-makes the node's Core draw a new IV seed, so its nonces repeat only
-where two of its draws are equal; a frame recorded before the reboot
-still passes the check when it is replayed in its own slot. Nor does
-the counter wrap, secured or not: a node of either role whose next
-cycle would take its Core's counter past the last value its four octets
-hold stops there, reported as an early termination, and a start that
-would is refused.
+By default a rebooted secured node is a new node: it keeps no TFC, so
+every start after a reboot begins the timeframe counter at 0, where
+Core's initialisation leaves it. Each such return of the counter to a
+value it has taken makes the node's Core draw a new 4-octet IV seed at
+the enable, so its nonces repeat only where two of its draws are equal;
+a frame recorded before the reboot still passes the check when it is
+replayed in its own slot. `persist.conf` keeps the TFC across a reboot
+instead: a base in flash that reserves
+`CONFIG_READYSTX_SAMPLE_TFC_PERSIST_RESERVE` values ahead of the
+counter, mounted, written and its sector rotated before the radio is
+brought up and again at the start after a reserved interval or the
+store's reserve, with the
+protocol stopped, and rewritten between floods only, never erasing
+while the protocol runs; the timesync node resumes above it and is held below
+the reserve, so but for the residuals the option's help states it is
+held above every TFC it carried under the key,
+and its store lasts at least one more than
+`CONFIG_READYSTX_SAMPLE_TFC_PERSIST_WRITES` times half the reserve
+from each such step, where the layout's off phase holds the write's
+budget, and as long as the active sector takes its
+writes, before the node's run ends at its reserve and starts again
+behind the step. A failed write, a stored record it cannot read or
+whose CRC-32 fails, or a settings partition holding writes and no
+record, leaves the
+store unable to say what was carried, across every later boot once its
+mark is written: a start
+as the timesync node under that key then needs a key declared fresh, or
+the settings partition erased. So does a device reset during its first
+boot, from the start of the mount's write to an erased partition until
+its first record is written, although it carried nothing. A
+persisting follower's start is refused on a layout that leaves no write
+window between floods, or on an action slot of 0, so every base it
+writes to cover the network's TFC has one. An
+erased settings partition - a chip erase, or the recovery a locked
+board needs - holds no mark, and the node then counts from 0 again,
+its nonces apart only by its IV seed. `production.conf` builds
+the production image, which keeps the TFC, refuses the shipped example
+key, requires protection and the hardware seed, carries no
+instrumentation, and locks the debug port: a board running it is
+recovered, and erased, before it can be programmed again. A secured
+node does not let the counter wrap: no node of either role opens a
+timeframe numbered 2^32 - 1, and one whose next cycle would stops there,
+reported as an early termination, and a start that would is refused; an
+open image's counter wraps to 0 and the node runs on. Starting a
+counter over under a fresh IV seed, and assigning each node a short
+address and a provisioned key, are the work of a provisioning step this
+tree does not have.
 
 The flood layout belongs to the protocol rather than to the sample:
 `CONFIG_READYSTX_BCAST_NSLOTS` and `_NTX` (default 12 slots, 6

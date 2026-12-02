@@ -16,18 +16,22 @@
  * attribute marked "+" and `phyMaxPacketSize` is answered by the service
  * itself on every binding; every other attribute's support is per
  * attribute ("If the indicated `attribute` is not supported"). Two
- * attributes the snapshot lists without the read-only mark hold one value
- * on each bound PHY, and the service validates a write of either against
- * it: `phyCurrentCode`, zero on every PHY this tree binds, and
- * `phyMaxPacketSize`, the bound PHY's `PHY_MAX_PSDU_LENGTH`. The standard
+ * attributes hold one value on each bound PHY: `phyCurrentCode`, zero and
+ * read-only on every PHY this tree binds, and `phyMaxPacketSize`, the
+ * value the standard defining the bound PHY gives it, which the snapshot
+ * lists without the read-only mark and the service validates a write of
+ * against that value; the bound PHY's maximum RSDU length is
+ * `rsduMaxLength`.
+ * A read-only attribute the RAL supports is one no value is valid for, so
+ * its write fails validation. The standard
  * the port declares is what gates the Bluetooth group, whose attributes
  * only a Bluetooth binding answers, and a read needs no prior write,
  * since the service asks the port the same way before a write as after
  * for port-owned values. Set and Get are rejected while a command is
- * active. The three attributes the snapshot keys on the FCS and the
- * cipher are the service's own: `fcsLength` from the port descriptor, and
- * `nonceSize` and `micSize` from whether the image binds a cipher
- * backend, `micSize` holding the width the instance was last written.
+ * active. The two attributes the snapshot keys on the cipher are the
+ * service's own, `nonceSize` and `micSize`, from whether the image binds
+ * a cipher backend, `micSize` holding the width the instance was last
+ * written.
  */
 
 #include <readystx/ral.h>
@@ -55,18 +59,23 @@ static enum rstx_ral_status port_err_status(int err)
 	return RSTX_RAL_ERROR_NOT_ALLOWED;
 }
 
+static enum rstx_ral_status conf_read_from_port(const struct rstx_ral_port *port,
+						enum rstx_ral_conf_attr attribute,
+						rstx_ral_conf_value_t *value);
+
 int rstx_ral_conf_set(struct rstx_ral *ral, enum rstx_ral_conf_attr attribute,
 		      rstx_ral_conf_value_t value)
 {
 	const struct rstx_ral_port *port = ral->port;
 	enum rstx_ral_status status;
+	rstx_ral_conf_value_t held;
 	struct rstx_ral_event evt = {
 		.id = RSTX_RAL_EVT_CONF_SET_END,
 	};
 
 	if (rstx_ral_has_active(ral)) {
-		/* "action ACTIVE or PENDING" read as RAL state
-		 * PENDING or RUNNING. */
+		/* Refused while the RAL state is ACTIVE, as the Set's
+		 * description states (ral-config-service.md). */
 		status = RSTX_RAL_ERROR_NOT_ALLOWED;
 	} else {
 		switch (attribute) {
@@ -88,8 +97,22 @@ int rstx_ral_conf_set(struct rstx_ral *ral, enum rstx_ral_conf_attr attribute,
 					port, attribute, value));
 			}
 			break;
-		case RSTX_RAL_ATTR_PHY_CURRENT_CHANNEL_INFO:
 		case RSTX_RAL_ATTR_PHY_RX_RMARKER_OFFSET:
+			/* The detection interval a reception waits out is the
+			 * port's increased by this offset, and
+			 * phyDetectionInterval serves that sum, so an offset
+			 * whose sum the attribute cannot carry is refused. */
+			if ((uint64_t)port->rx_detect_ticks + value >
+			    (uint64_t)UINT32_MAX) {
+				status = RSTX_RAL_ERROR_INVALID_VALUE;
+			} else if (port->ops->conf_apply == NULL) {
+				status = RSTX_RAL_ERROR_NOT_ALLOWED;
+			} else {
+				status = port_err_status(port->ops->conf_apply(
+					port, attribute, value));
+			}
+			break;
+		case RSTX_RAL_ATTR_PHY_CURRENT_CHANNEL_INFO:
 		case RSTX_RAL_ATTR_PHY_TX_POWER:
 		case RSTX_RAL_ATTR_PHY_TX_RMARKER_OFFSET:
 			if (port->ops->conf_apply == NULL) {
@@ -99,22 +122,49 @@ int rstx_ral_conf_set(struct rstx_ral *ral, enum rstx_ral_conf_attr attribute,
 					port, attribute, value));
 			}
 			break;
+		case RSTX_RAL_ATTR_PHY_MAX_TX_POWER:
+			/* Read-only, and supported where the port's reader
+			 * serves it, as its Get is: there the write fails
+			 * validation, and elsewhere the attribute is not
+			 * supported. The port's setter is never asked. */
+			status = (conf_read_from_port(port, attribute, &held) ==
+				  RSTX_RAL_SUCCESS)
+					 ? RSTX_RAL_ERROR_INVALID_VALUE
+					 : RSTX_RAL_ERROR_NOT_ALLOWED;
+			break;
+		case RSTX_RAL_ATTR_RADIO_TIME_FREQUENCY:
+		case RSTX_RAL_ATTR_RADIO_TIME_COUNTER_WIDTH:
+		case RSTX_RAL_ATTR_WAKEUP_DURATION:
+		case RSTX_RAL_ATTR_RADIO_SCHEDULING_LEAD:
+		case RSTX_RAL_ATTR_PHY_DETECTION_INTERVAL:
+		case RSTX_RAL_ATTR_RADIO_TX_PLACEMENT_ACCURACY:
+		case RSTX_RAL_ATTR_RADIO_RX_MEASUREMENT_TOLERANCE:
+		case RSTX_RAL_ATTR_PHY_PRE_PTA_DURATION:
+		case RSTX_RAL_ATTR_BUFFER_SPACE_MARGIN:
+		case RSTX_RAL_ATTR_BUFFER_CAPACITY_TCPB:
+		case RSTX_RAL_ATTR_NONCE_SIZE:
+		case RSTX_RAL_ATTR_RSDU_MAX_LENGTH:
+			/* Read-only attributes the service serves on every
+			 * binding: supported, and no value meets the
+			 * constraint of a read-only attribute, so a write
+			 * fails validation, answered by the service so every
+			 * platform answers alike. */
+			status = RSTX_RAL_ERROR_INVALID_VALUE;
+			break;
 		case RSTX_RAL_ATTR_PHY_CURRENT_CODE:
-			/* Writable, as the snapshot lists it without the
-			 * read-only mark, and validated against the one
-			 * value the attribute has on every PHY this tree
-			 * binds: zero. Zero is accepted and changes
-			 * nothing; any other value fails validation. */
-			status = (value == 0U) ? RSTX_RAL_SUCCESS
-					       : RSTX_RAL_ERROR_INVALID_VALUE;
+			/* Read-only on every PHY but the HRP UWB and CSS
+			 * PHYs, as the item under the attribute states, and
+			 * this tree binds neither: a write of any value, the
+			 * zero it holds included, fails validation. */
+			status = RSTX_RAL_ERROR_INVALID_VALUE;
 			break;
 		case RSTX_RAL_ATTR_PHY_MAX_PACKET_SIZE:
-			/* Writable on the same ground, and validated against
-			 * the bound PHY's PHY_MAX_PSDU_LENGTH, the one value
-			 * ReadySTX gives it there, not yet specified:
-			 * that value is accepted and changes nothing, any
-			 * other fails validation. */
-			status = (value == port->phy_max_psdu_length)
+			/* Writable, as the snapshot lists it without the
+			 * read-only mark, and validated against the one value
+			 * the import gives it on the bound PHY: that value is
+			 * accepted and changes nothing, any other fails
+			 * validation. */
+			status = (value == port->phy_max_packet_size)
 					 ? RSTX_RAL_SUCCESS
 					 : RSTX_RAL_ERROR_INVALID_VALUE;
 			break;
@@ -134,9 +184,9 @@ int rstx_ral_conf_set(struct rstx_ral *ral, enum rstx_ral_conf_attr attribute,
 			}
 			break;
 		default:
-			/* Read-only attributes, the UWB group,
-			 * `phyBroadcastTxPower` and unknown ids, answered by
-			 * the service so every platform answers alike. */
+			/* The UWB group, `phyBroadcastTxPower` and unknown
+			 * ids: not supported, answered by the service so every
+			 * platform answers alike. */
 			status = RSTX_RAL_ERROR_NOT_ALLOWED;
 			break;
 		}
@@ -176,12 +226,10 @@ static enum rstx_ral_status conf_read_from_port(const struct rstx_ral_port *port
 		 * convention is shared with `conf_apply`, so the
 		 * INVALID_VALUE code is an answer a conforming port may
 		 * give here, and mapping it the way the Set does would
-		 * put a status on the event the document forbids for it -
-		 * the one the Get's validation sentence asks for, which
-		 * ReadySTX does not follow since a Get carries no value
-		 * to validate. The Set keeps the distinction:
-		 * `port_err_status` above is its mapping and
-		 * INVALID_VALUE is in its range.
+		 * put a status on the event the document forbids for it,
+		 * where a Get carries no value to validate. The Set keeps
+		 * the distinction: `port_err_status` above is its mapping
+		 * and INVALID_VALUE is in its range.
 		 */
 		return RSTX_RAL_ERROR_NOT_ALLOWED;
 	}
@@ -198,18 +246,18 @@ int rstx_ral_conf_get(struct rstx_ral *ral, enum rstx_ral_conf_attr attribute)
 	};
 
 	if (rstx_ral_has_active(ral)) {
-		/* Rejected as written; the spec's Set/Get typo is
-		 * resolved by emitting the Get end event. */
+		/* Refused while the RAL state is ACTIVE, as the Get's
+		 * description states (ral-config-service.md). */
 		status = RSTX_RAL_ERROR_NOT_ALLOWED;
 	} else {
 		switch (attribute) {
 		case RSTX_RAL_ATTR_RADIO_TIME_FREQUENCY:
 			value = port->tick_freq_hz;
 			break;
-		case RSTX_RAL_ATTR_RADIO_WAKEUP_TIME:
-			/* A duration in tick units rather than a difference
-			 * of two counter readings, because the counter is
-			 * not guaranteed to advance across SLEEP at all. */
+		case RSTX_RAL_ATTR_WAKEUP_DURATION:
+			/* A duration in tick units, as the attribute is
+			 * defined: what the port declares for its wakeup,
+			 * inside which the end event is emitted. */
 			value = port->wakeup_ticks;
 			break;
 		case RSTX_RAL_ATTR_PHY_DETECTION_INTERVAL:
@@ -217,8 +265,20 @@ int rstx_ral_conf_get(struct rstx_ral *ral, enum rstx_ral_conf_attr attribute)
 			 * needs and no attribute carried: a client that
 			 * places a window covering a slot has to know when
 			 * an empty one concludes, or the formula the
-			 * procedure states is one it cannot evaluate. */
-			value = port->rx_detect_ticks;
+			 * procedure states is one it cannot evaluate.
+			 *
+			 * A frame is detected at its PTA as the RAL determines
+			 * it, which is phyRxRmarkerOffset before the frame
+			 * reaches the RAL, so a reception waits the offset out
+			 * past the port's interval and the interval served
+			 * counts it; a port that serves no offset counts none.
+			 */
+			if (conf_read_from_port(port,
+						RSTX_RAL_ATTR_PHY_RX_RMARKER_OFFSET,
+						&value) != RSTX_RAL_SUCCESS) {
+				value = 0;
+			}
+			value += port->rx_detect_ticks;
 			break;
 		case RSTX_RAL_ATTR_RADIO_SCHEDULING_LEAD:
 			/* The bound the Executor enforces as a rejection and
@@ -231,28 +291,19 @@ int rstx_ral_conf_get(struct rstx_ral *ral, enum rstx_ral_conf_attr attribute)
 			 * disagree with it. */
 			value = port->min_schedule_lead;
 			break;
+		case RSTX_RAL_ATTR_RADIO_TX_PLACEMENT_ACCURACY:
+			/* The bounds the port declares for its own placement
+			 * and measurement, served from the descriptor fields
+			 * that declare them. */
+			value = port->tx_placement_accuracy;
+			break;
+		case RSTX_RAL_ATTR_RADIO_RX_MEASUREMENT_TOLERANCE:
+			value = port->rx_measurement_tolerance;
+			break;
 		case RSTX_RAL_ATTR_RADIO_TIME_COUNTER_WIDTH:
-			/* Served beside the frequency, because the two are
-			 * only useful together: with both, a client computes
-			 * the wraparound period and the half-period every
-			 * interval comparison is defined within, which is
-			 * the bound the layer above cannot otherwise reach. */
+			/* The counter's width, from the descriptor the port
+			 * declared it in, as the frequency is. */
 			value = port->tick_counter_width;
-			break;
-		case RSTX_RAL_ATTR_PHY_OCTET_DURATION:
-			/* A frame's airtime, which the layer above sets every
-			 * reception's frame_timeout from, served as the rate
-			 * and the two spans around the PSDU so a client
-			 * computes it for any length: from the descriptor
-			 * fields this port times its own operations with. */
-			value = port->octet_air_ticks;
-			break;
-		case RSTX_RAL_ATTR_PHY_TRAILER_DURATION:
-			/* What follows the complete on-air PSDU: the octets
-			 * the PHY airs that `psdu_length` does not count, at
-			 * the PSDU's rate. */
-			value = (rstx_ral_conf_value_t)port->air_trailer_octets *
-				port->octet_air_ticks;
 			break;
 		case RSTX_RAL_ATTR_PHY_PRE_PTA_DURATION:
 			/* What precedes the PTA on air, which no airtime
@@ -271,13 +322,6 @@ int rstx_ral_conf_get(struct rstx_ral *ral, enum rstx_ral_conf_attr attribute)
 		case RSTX_RAL_ATTR_BUFFER_CAPACITY_TCPB:
 			value = 0; /* No TCPB support */
 			break;
-		case RSTX_RAL_ATTR_FCS_LENGTH:
-			/* `F`, from the descriptor field every rule of this
-			 * RAL that subtracts it reads, so the value a client
-			 * computes with and the one the RAL does cannot
-			 * part. */
-			value = rstx_ral_psdu_fcs_len(ral);
-			break;
 		case RSTX_RAL_ATTR_MIC_SIZE:
 			value = rstx_ral_mic_size(ral);
 			break;
@@ -288,11 +332,18 @@ int rstx_ral_conf_get(struct rstx_ral *ral, enum rstx_ral_conf_attr attribute)
 						     : 0U;
 			break;
 		case RSTX_RAL_ATTR_PHY_MAX_PACKET_SIZE:
-			/* PHY_MAX_PSDU_LENGTH of the bound PHY (a gloss not
-			 * yet in the specification), served from the descriptor
-			 * field the transmit intake compares against so the
-			 * two cannot part. */
-			value = port->phy_max_psdu_length;
+			/* The value the standard defining the bound PHY gives
+			 * the attribute, which the port declares with its PHY,
+			 * answered by the service on every binding. */
+			value = port->phy_max_packet_size;
+			break;
+		case RSTX_RAL_ATTR_RSDU_MAX_LENGTH:
+			/* rsduMaxLength of the bound PHY, served from the
+			 * descriptor field the schedule intakes and the
+			 * partition declaration compare against, so the
+			 * attribute cannot report one bound while the RAL
+			 * enforces another. */
+			value = port->rsdu_max_length;
 			break;
 		case RSTX_RAL_ATTR_PHY_CURRENT_CODE:
 			/* Zero on every PHY this tree binds: Table 12-14

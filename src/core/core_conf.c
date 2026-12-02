@@ -39,6 +39,7 @@ static bool attr_value_fits(enum rstx_core_conf_attr attribute,
 		return value <= RSTX_CORE_ATTR_TWO_OCTET_MAX;
 	case RSTX_CORE_ATTR_TU_SIZE:
 	case RSTX_CORE_ATTR_TX_OFFSET:
+	case RSTX_CORE_ATTR_TIMEFRAME_COUNTER:
 		return value <= RSTX_CORE_ATTR_FIELD32_MAX;
 	case RSTX_CORE_ATTR_SECURITY_ENABLED:
 		/* A Boolean, carried as 0 and 1. */
@@ -222,6 +223,8 @@ static int config_set(struct rstx_core *core,
 	struct rstx_core_event evt = { .id = RSTX_CORE_EVT_CONFIG_SET_END };
 	enum rstx_core_status status;
 
+	/* A new intake reads radio time afresh for its grid instants. */
+	rstx_core_grid_now_drop(core);
 	if (rstx_core_schedule_has_future_slot(core)) {
 		/* The Configuration Service's freeze, over every future
 		 * slot: an action slot until its command's lifecycle closes,
@@ -239,18 +242,19 @@ static int config_set(struct rstx_core *core,
 		   attribute == RSTX_CORE_ATTR_PRE_PTA_DURATION ||
 		   attribute == RSTX_CORE_ATTR_OCTET_DURATION ||
 		   attribute == RSTX_CORE_ATTR_TRAILER_DURATION ||
+		   attribute == RSTX_CORE_ATTR_MAX_FRAME_LENGTH ||
 		   attribute == RSTX_CORE_ATTR_ACTION_LEAD ||
-		   attribute == RSTX_CORE_ATTR_TIMEFRAME_COUNTER ||
+		   attribute == RSTX_CORE_ATTR_RX_RMARKER_OFFSET ||
 		   attribute == RSTX_CORE_ATTR_DETECTION_INTERVAL ||
 		   attribute == RSTX_CORE_ATTR_RADIO_TIME_FREQUENCY) {
 		/* The schedule capacities are constant, read-only, and so are
-		 * the three airtimes, the detection interval and the radio
-		 * time tick's frequency, which are the bound RAL's as Core
-		 * read them when it was initialised. The next action's lead is
+		 * the three airtimes, the largest frame's length and the radio
+		 * time tick's frequency, which are the bound RAL's as Core read
+		 * them when it was initialised; the detection interval and the
+		 * receive offset are read-only and read again where they are
+		 * read. The next action's lead is
 		 * read-only too: it is Core's own figure from those, the guard
-		 * as it stands and the binding's issue path, and so is the
-		 * timeframe counter, which only Core's own scheduling and a
-		 * synchronization set. */
+		 * as it stands and the binding's issue path. */
 		status = RSTX_CORE_ERROR_NOT_ALLOWED;
 	} else if (attribute == RSTX_CORE_ATTR_TU_SIZE &&
 		   rstx_core_timeframe_active(core)) {
@@ -261,6 +265,15 @@ static int config_set(struct rstx_core *core,
 		 * scheduled next starts at that end whatever the size is
 		 * then, because TREF advances by the span the previous
 		 * timeframe was scheduled with. */
+		status = RSTX_CORE_ERROR_NOT_ALLOWED;
+	} else if (attribute == RSTX_CORE_ATTR_TIMEFRAME_COUNTER &&
+		   core->tf_open) {
+		/* `coreTimeframeCounter` is writable only before Core
+		 * schedules its first timeframe: from then on every
+		 * timeframe takes the TFC of the previous one plus one, and
+		 * a write would give the next another number. A layer above
+		 * that starts above the numbers it used on a Core that has
+		 * run initialises that Core again first. */
 		status = RSTX_CORE_ERROR_NOT_ALLOWED;
 	} else if (octets != (attribute == RSTX_CORE_ATTR_SECURITY_KEY) ||
 		   (octets && octet == NULL)) {
@@ -287,6 +300,11 @@ static int config_set(struct rstx_core *core,
 		 * quantities it is a value a later Get answers with in
 		 * place of the one that was set. One refusal covers
 		 * both. */
+		status = RSTX_CORE_ERROR_INVALID_VALUE;
+	} else if (attribute == RSTX_CORE_ATTR_TIMEFRAME_COUNTER &&
+		   value < rstx_core_timeframe_counter(core)) {
+		/* A write raises the counter and never lowers it, so the
+		 * first timeframe takes no TFC below the one it would take. */
 		status = RSTX_CORE_ERROR_INVALID_VALUE;
 	} else if (attribute == RSTX_CORE_ATTR_RX_GUARD &&
 		   value > (rstx_core_conf_value_t)
@@ -347,8 +365,14 @@ static int config_set(struct rstx_core *core,
 		case RSTX_CORE_ATTR_TRAILER_DURATION:
 		case RSTX_CORE_ATTR_DETECTION_INTERVAL:
 		case RSTX_CORE_ATTR_RADIO_TIME_FREQUENCY:
-		case RSTX_CORE_ATTR_ACTION_LEAD:
 		case RSTX_CORE_ATTR_TIMEFRAME_COUNTER:
+			/* The TFC the first timeframe Core schedules takes,
+			 * no timeframe having been scheduled. */
+			core->tf_counter = (uint64_t)value;
+			break;
+		case RSTX_CORE_ATTR_ACTION_LEAD:
+		case RSTX_CORE_ATTR_MAX_FRAME_LENGTH:
+		case RSTX_CORE_ATTR_RX_RMARKER_OFFSET:
 		case RSTX_CORE_ATTR_COUNT:
 			/* Unreachable: the read-only attributes and every
 			 * id at or past the count are refused above. Named
@@ -453,23 +477,34 @@ int rstx_core_config_get(struct rstx_core *core,
 		value = core->pre_pta_air;
 		break;
 	case RSTX_CORE_ATTR_OCTET_DURATION:
-		/* The RAL's `phyOctetDuration`, read the same
-		 * way. */
+		/* The airtime RAL_Time_Airtime_Command answered at
+		 * initialisation for a one-octet unprotected RSDU less the
+		 * one it answered for an empty one. */
 		value = core->octet_air;
 		break;
 	case RSTX_CORE_ATTR_TRAILER_DURATION:
-		/* What follows a frame's payload and MIC: the `F` octets of
-		 * its frame check sequence, which the layer above cannot read,
-		 * and what the PHY airs after the complete on-air PSDU. The
-		 * figure a reception's `frame_timeout` adds past the MIC. */
-		value = (rstx_core_conf_value_t)rstx_core_psdu_fcs_len(core) *
-			core->octet_air + core->trailer_air;
+		/* The airtime RAL_Time_Airtime_Command answered at
+		 * initialisation for an empty unprotected RSDU: what follows
+		 * a frame's payload and MIC, its frame check sequence and
+		 * what the PHY airs behind it. */
+		value = core->trailer_air;
 		break;
 	case RSTX_CORE_ATTR_DETECTION_INTERVAL:
 		/* The RAL's `phyDetectionInterval` as the Configuration
-		 * Service answered it at initialisation, which a reception
-		 * that detects nothing runs past its late edge. */
+		 * Service answers it now, read again here and at each
+		 * reception Core submits, which a reception that detects
+		 * nothing runs past its late edge. */
+		rstx_core_calibration_refresh(core);
 		value = core->rx_detect;
+		break;
+	case RSTX_CORE_ATTR_RX_RMARKER_OFFSET:
+		/* The RAL's `phyRxRmarkerOffset` as the Configuration Service
+		 * answers it now, read again here and before each action Core
+		 * submits, by which a reception that receives a frame ends
+		 * after that frame's end on air; 0 where the RAL does not
+		 * support it. */
+		rstx_core_calibration_refresh(core);
+		value = core->rx_rmarker;
 		break;
 	case RSTX_CORE_ATTR_RADIO_TIME_FREQUENCY:
 		/* The RAL's `radioTimeFrequency` as the Configuration Service
@@ -480,16 +515,21 @@ int rstx_core_config_get(struct rstx_core *core,
 	case RSTX_CORE_ATTR_ACTION_LEAD:
 		/* The interval the action after a slot needs between this
 		 * slot's conclusion and its own expected PTA for Core to issue
-		 * its RAL command, from the RAL's leads as Core read them at
-		 * initialisation and `coreRxGuard` as it stands, increased by
-		 * the binding's issue path. */
+		 * its RAL command, from the RAL's leads as Core read them last,
+		 * the transmit calibration read again here, and `coreRxGuard`
+		 * as it stands, increased by the binding's issue path. */
+		rstx_core_calibration_refresh(core);
 		value = rstx_core_action_lead(core);
 		break;
 	case RSTX_CORE_ATTR_TIMEFRAME_COUNTER:
-		/* The TFC of the most recently scheduled timeframe, which a
-		 * frame of that timeframe carries where its header has one,
-		 * and before any the TFC the first takes. */
+		/* The TFC of the next timeframe Core schedules. */
 		value = rstx_core_timeframe_counter(core);
+		break;
+	case RSTX_CORE_ATTR_MAX_FRAME_LENGTH:
+		/* `rsduMaxLength`, which bounds the octets of Core header,
+		 * payload and MIC a frame carries together, as Core read it
+		 * at initialisation. */
+		value = core->rsdu_max_length;
 		break;
 	case RSTX_CORE_ATTR_COUNT:
 		/* Unreachable: the range guard above takes it. Named
@@ -511,7 +551,7 @@ emit:
 /*
  * The pairwise clock-rate bound, held at the width of its argument: every
  * value is a legal rate - zero is a client saying it wants no drift term,
- * and a product the term cannot carry is clamped where it is computed
+ * and a term past the counter's bound is clamped where it is computed
  * rather than refused where it is set.
  */
 void rstx_core_system_time_accuracy_set(struct rstx_core *core, uint64_t ppb)

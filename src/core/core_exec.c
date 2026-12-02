@@ -9,7 +9,7 @@
  * @brief ReadySTX - Core Execution Service (core-execution-service.md)
  *
  * Timer-free event-driven state machine: Core owns the RAL event sink
- * and keeps a FIFO ring of schedule entries. At most one RAL command
+ * and keeps a FIFO schedule of entries. At most one RAL command
  * is outstanding; when the head action is ready, its RAL command is
  * submitted with the absolute radio-time target computed at intake,
  * which is the PTA's position and not the slot's start:
@@ -62,9 +62,8 @@ int rstx_core_radio_now(struct rstx_core *core, rstx_ral_instant_t *now)
  * stop the system clock, so a tick can turn between them, and a reading
  * paired with the tick after its own errs by a whole tick the other way
  * from every other pair. So system time is read on both sides of the
- * radio reading and the pair is kept only where both name the same tick;
- * an attempt takes far less than a tick, so the attempt after a turned
- * tick almost always agrees, and RSTX_CORE_PAIR_ATTEMPTS attempts left
+ * radio reading and the pair is kept only where both name the same tick,
+ * read again where they do not, and RSTX_CORE_PAIR_ATTEMPTS attempts left
  * no reading unpaired on the nRF52840 probe image this binding measured
  * them on. A pair whose readings disagree on every attempt is not read,
  * which every caller answers as it answers a reading the RAL refuses.
@@ -94,16 +93,7 @@ int rstx_core_time_pair(struct rstx_core *core,
 	return err;
 }
 
-/**
- * @brief Whether the RAL is in SLEEP, asked without changing its state.
- *
- * Whether the RAL is in SLEEP, asked without changing its state.
- *
- * @param core The Core instance.
- * @return True where the RAL reports SLEEP; false where it reports another
- *         state or the query fails.
- */
-static bool ral_asleep(struct rstx_core *core)
+bool rstx_core_ral_asleep(struct rstx_core *core)
 {
 	struct rstx_ral_event evt;
 
@@ -114,88 +104,107 @@ static bool ral_asleep(struct rstx_core *core)
 }
 
 /**
- * @brief Record the time pair the RAL entered SLEEP at.
+ * @brief No retained reception is of the latest timeframe and sleep.
  *
- * The RAL has entered SLEEP: its own end event, through this sink. The
- * pair sampled here is what the wake that follows measures the sleep
- * against. The radio instant is served in SLEEP, and it is the
- * counter's value as the sleep begins.
+ * Every reception retained so far took place before a timeframe Core
+ * has just accepted, or before the interval in SLEEP the RAL has just
+ * entered, so a synchronization from it is refused.
+ *
+ * @param core The Core instance.
+ */
+static void expired_superseded(struct rstx_core *core)
+{
+	for (uint8_t i = 0; i < RSTX_CORE_EXPIRED_CAP; i++) {
+		core->expired[i].latest = false;
+	}
+}
+
+/**
+ * @brief The RAL has entered SLEEP: TREF is no longer paired.
+ *
+ * A pairing holds only until the RAL next enters SLEEP
+ * (core-overview.md, Radio time), and a reception taken before the
+ * interval in SLEEP starts is no longer one a synchronization takes.
+ * Called from the RAL's own end event, through this sink for a client's
+ * sleep and where Core issues its own.
  *
  * @param core The Core instance.
  */
 static void sleep_observed(struct rstx_core *core)
 {
-	core->sleep_seen = rstx_core_time_pair(core, &core->sleep_sys,
-					       &core->sleep_radio) == 0;
+	core->tref_paired = false;
+	expired_superseded(core);
+	rstx_core_grid_now_drop(core);
+}
+
+void rstx_core_pairing_record(struct rstx_core *core,
+			      rstx_system_instant_t sys_now,
+			      rstx_ral_instant_t radio_now)
+{
+	core->pair_sys = sys_now;
+	core->pair_anchor = rstx_core_sys_tick_anchor(core, sys_now,
+						      radio_now);
+	core->pair_valid = true;
+	core->tref_paired = true;
+	/* Radio time read before the pairing is read against a grid
+	 * the pairing may have moved. */
+	rstx_core_grid_now_drop(core);
 }
 
 /*
- * The RAL has left SLEEP. Radio time is monotonic only outside SLEEP
- * (ral-overview.md "Radio Time"), so a counter may come back from one
- * having counted less than system time did, and system time is the
- * source that stays available across it (core-overview.md). So the sleep
- * is measured in system time: where what the radio counter counted
- * differs from what system time counted by one system tick and the
- * reading error the binding declares, and by the half radio tick Core's
- * conversion rounds by where a system tick is not a whole number of
- * radio ticks, or more (rstx_core_sleep_threshold_ticks), every radio
- * instant Core holds - the reference, each queued entry's target and
- * interval end, each retained reception's timestamp, the latest skip's
- * end and the pending sleep window's end - moves by that difference, and
- * the grid stands where system time puts it. A smaller difference is the
- * two pairs' places within their system ticks, each pair's reading lying
- * inside its own, and what the conversion and the binding's readings
- * round, and moves nothing, which is what leaves a counter that kept
- * counting exactly where it was; so does a sleep from whose beginning
- * Core holds no pair, or at whose wake it cannot read one.
+ * The pairing after a sleep. Core captures the radio time that
+ * corresponds to TREF from the system time elapsed since TREF, read at
+ * a (system, radio) pair taken while the RAL is not in SLEEP, and every
+ * radio instant it holds that it derived from TREF - each queued entry's
+ * target, interval end and sleep window, each timeframe's start, the
+ * latest skip's end and the pending sleep window's start and end - is
+ * derived from that pairing
+ * from then on, the most recent one, so each moves by what TREF's
+ * radio time moved by. A retained reception's timestamp does not move: a
+ * reception taken before the sleep is not synchronized from, and one
+ * taken after the wake was taken after this pairing. TREF in system time names its tick, and the capture takes the
+ * radio instant of that tick's start as the pair places it, which is as
+ * accurate as the system time tick allows. Called after a wake or
+ * before an action is submitted; a call while the RAL is in SLEEP - an
+ * intake asking about a grid instant, or a submission whose wake the RAL
+ * refused - fails at the read the RAL refuses and pairs nothing.
  */
-void rstx_core_wake_observed(struct rstx_core *core)
+int rstx_core_tref_pair(struct rstx_core *core)
 {
 	rstx_system_instant_t sys_now;
 	rstx_ral_instant_t radio_now;
-	rstx_ral_instant_t expected;
-	int64_t lag, tick;
+	rstx_ral_instant_t now_tref;
 	uint64_t delta;
 
-	if (!core->sleep_seen) {
-		return;
+	if (core->tref_paired) {
+		return 0;
 	}
-	core->sleep_seen = false;
 	if (rstx_core_time_pair(core, &sys_now, &radio_now) != 0) {
-		return;
+		return -EIO;
 	}
-	expected = rstx_core_mask_radio(core, core->sleep_radio +
-			(uint64_t)rstx_core_sys_to_rad(core,
-				(int64_t)(sys_now - core->sleep_sys)));
-	lag = rstx_ral_compute_diff(expected, radio_now,
-				    core->radio_tick_width);
-	tick = rstx_core_sleep_threshold_ticks(core);
-	if (lag > -tick && lag < tick) {
-		return;
-	}
-	delta = rstx_core_mask_radio(core, (uint64_t)lag);
 	if (core->tref_valid) {
-		core->tref_radio = rstx_core_mask_radio(core,
-					core->tref_radio + delta);
-	}
-	rstx_core_retarget_queued(core, delta, 0, false);
-	for (uint8_t i = 0; i < RSTX_CORE_EXPIRED_CAP; i++) {
-		if (core->expired[i].valid) {
-			core->expired[i].t_rx = rstx_core_mask_radio(core,
-					core->expired[i].t_rx + delta);
+		now_tref = rstx_core_mask_radio(core,
+				rstx_core_sys_tick_anchor(core, sys_now,
+							  radio_now) +
+				(uint64_t)rstx_core_sys_to_rad(core,
+					(int64_t)(core->tref_sys - sys_now)));
+		delta = rstx_core_mask_radio(core, now_tref - core->tref_radio);
+		core->tref_radio = now_tref;
+		rstx_core_retarget_queued(core, delta, 0, false);
+		if (core->skip_pending) {
+			core->last_skip_end_radio = rstx_core_mask_radio(core,
+					core->last_skip_end_radio + delta);
 		}
 	}
-	if (core->skip_pending) {
-		core->last_skip_end_radio = rstx_core_mask_radio(core,
-					core->last_skip_end_radio + delta);
-	}
+	rstx_core_pairing_record(core, sys_now, radio_now);
+	return 0;
 }
 
 int rstx_core_ral_awake(struct rstx_core *core)
 {
 	struct rstx_ral_event evt;
 
-	if (!ral_asleep(core)) {
+	if (!rstx_core_ral_asleep(core)) {
 		return 0;
 	}
 	rstx_core_cap_arm(core, RSTX_RAL_EVT_STATE_WAKEUP_END);
@@ -204,20 +213,22 @@ int rstx_core_ral_awake(struct rstx_core *core)
 	    evt.state_wakeup_end.command_status != RSTX_RAL_SUCCESS) {
 		return -EIO;
 	}
-	rstx_core_wake_observed(core);
+	/* TREF is paired again after the wake. */
+	(void)rstx_core_tref_pair(core);
 	return 0;
 }
 
 /* ------------------------------------------------------------------ */
-/* Schedule rings and handles                                          */
+/* The schedule, the retention ring and handles                       */
 /* ------------------------------------------------------------------ */
 
 /**
  * @brief Whether a command handle is still carried by an entry.
  *
- * A handle is in use while an upcoming action or a retained expired
- * entry still carries it: no reuse while the underlying entry is
- * retained (relevant once the 16-bit counter wraps).
+ * A handle is in use while an upcoming action slot or a retained
+ * expired entry still carries it: no reuse while the underlying entry
+ * is retained (relevant once the 16-bit counter wraps). A timeframe
+ * start and a skip carry none.
  *
  * @param core The Core instance.
  * @param handle The handle asked about.
@@ -228,7 +239,8 @@ static bool handle_in_use(struct rstx_core *core, rstx_core_handle_t handle)
 	for (uint8_t i = 0; i < core->up_count; i++) {
 		const struct rstx_core_entry *entry = rstx_core_up_at(core, i);
 
-		if (entry->kind != RSTX_CORE_ENTRY_TIMEFRAME &&
+		if ((entry->kind == RSTX_CORE_ENTRY_TX ||
+		     entry->kind == RSTX_CORE_ENTRY_RX) &&
 		    entry->handle == handle) {
 			return true;
 		}
@@ -275,17 +287,17 @@ static rstx_core_handle_t handle_alloc(struct rstx_core *core)
 /**
  * @brief Append an entry to the upcoming schedule.
  *
+ * Takes the free slot `up_order` names first, at the position past the
+ * last occupied one, so appending moves no entry.
+ *
  * @param core The Core instance.
- * @return The new entry at the tail of the ring, for the caller to fill.
+ * @return The new entry at the tail of the schedule, for the caller to
+ *         fill.
  */
 static struct rstx_core_entry *up_push(struct rstx_core *core)
 {
-	struct rstx_core_entry *entry =
-		&core->upcoming[(core->up_head + core->up_count) %
-				RSTX_CORE_UPCOMING_CAP];
-
 	core->up_count++;
-	return entry;
+	return rstx_core_up_at(core, (uint8_t)(core->up_count - 1u));
 }
 
 /**
@@ -293,7 +305,7 @@ static struct rstx_core_entry *up_push(struct rstx_core *core)
  *
  * Logical index (0 = head) of the first OPEN action entry, or -1.
  * Timeframe start markers and concluded slots ahead of it stay in the
- * ring: an entry retires only when it has run to completion, which for
+ * schedule: an entry retires only when it has run to completion, which for
  * a concluded slot is the end of its TU interval and not the close of
  * its lifecycle.
  *
@@ -316,15 +328,23 @@ static int up_first_action(struct rstx_core *core)
 /**
  * @brief Remove an entry from the upcoming schedule.
  *
+ * The positions behind it move up one and its slot becomes the free
+ * slot filled next: `up_order`'s octets move, and no entry does. The
+ * entries at positions below idx keep theirs, and every entry keeps its
+ * slot.
+ *
  * @param core The Core instance.
  * @param idx Logical index of the entry (0 = head).
  */
 static void up_remove_at(struct rstx_core *core, uint8_t idx)
 {
+	uint8_t slot = core->up_order[idx];
+
 	for (uint8_t i = idx; (uint8_t)(i + 1u) < core->up_count; i++) {
-		*rstx_core_up_at(core, i) = *rstx_core_up_at(core, (uint8_t)(i + 1u));
+		core->up_order[i] = core->up_order[i + 1u];
 	}
 	core->up_count--;
+	core->up_order[core->up_count] = slot;
 }
 
 /**
@@ -333,12 +353,13 @@ static void up_remove_at(struct rstx_core *core, uint8_t idx)
  * A cancelled slot's remainder is a skip slot (core-overview.md), so it
  * holds the configuration freeze until its TU interval has ended as an
  * accepted skip does: its end is recorded as the latest skip's where it
- * ends later than the one recorded. The two ends are ordered as a grid
- * instant is ordered against now (`grid_instant_future`): in system
- * time where they differ by more than one system tick, and in radio
- * time only inside that window, so the radio difference taken here
- * never approaches half the counter's period however far apart the two
- * ends lie.
+ * ends later than the one recorded. The two ends are ordered in radio
+ * time, where each is the grid instant itself, the difference taken in
+ * the counter's wraparound period that the difference of their
+ * system-time expressions names (`rstx_core_radio_diff_near`): the two
+ * expressions can come from pairings a whole timeframe apart, and the
+ * two clocks' relative drift over that distance is what ordering them
+ * in system time would carry.
  *
  * @param core The Core instance.
  * @param done The cancelled slot's entry.
@@ -346,17 +367,12 @@ static void up_remove_at(struct rstx_core *core, uint8_t idx)
 static void record_cancelled_remainder(struct rstx_core *core,
 				       const struct rstx_core_entry *done)
 {
-	if (core->skip_pending) {
-		int64_t dsys = (int64_t)(done->end_sys -
-					 core->last_skip_end_sys);
-
-		if (dsys < -1 ||
-		    (dsys <= 1 &&
-		     rstx_ral_compute_diff(core->last_skip_end_radio,
-					   done->end_radio,
-					   core->radio_tick_width) <= 0)) {
-			return;
-		}
+	if (core->skip_pending &&
+	    rstx_core_radio_diff_near(core, core->last_skip_end_radio,
+				      done->end_radio,
+				      (int64_t)(done->end_sys -
+						core->last_skip_end_sys)) <= 0) {
+		return;
 	}
 	core->last_skip_end_sys = done->end_sys;
 	core->last_skip_end_radio = done->end_radio;
@@ -369,9 +385,9 @@ static void record_cancelled_remainder(struct rstx_core *core,
  * Close a slot's lifecycle without retiring its entry: the handle it
  * carries is no longer an active command's and the CorePacket is no
  * longer in use, but the entry goes on counting against the capacity
- * until the TU interval the slot was allocated has ended. The handle
- * stays on the entry so that it is not reused while the entry is
- * retained.
+ * until the TU interval the slot was allocated has ended, a cancelled
+ * slot's included, whose remainder is a skip. The handle stays on the
+ * entry so that it is not reused while the entry is retained.
  *
  * @param core The Core instance.
  * @param idx Logical index of the entry (0 = head).
@@ -385,6 +401,7 @@ static void up_conclude(struct rstx_core *core, uint8_t idx)
 	entry->packet = NULL;
 }
 
+static void grid_now_take(struct rstx_core *core);
 static bool grid_instant_future(struct rstx_core *core,
 				rstx_system_instant_t end_sys,
 				rstx_ral_instant_t end_radio);
@@ -394,10 +411,11 @@ static bool grid_instant_future(struct rstx_core *core,
  *
  * Has the TU interval the entry was allocated ended? Its end is a grid
  * instant, asked about at an intake as every grid instant is
- * (`grid_instant_future`): in system time outside a system tick of the
- * end, so an end left any number of the radio counter's wraparound
- * periods behind is behind, and inside that tick in radio time, where a
- * RAL in SLEEP is not woken and the interval is taken as not ended.
+ * (`grid_instant_future`): against the radio time the RAL serves, in
+ * the wraparound period the system-time distance names, so an end left
+ * any number of periods behind is behind, and while the RAL is in SLEEP
+ * in system time, where an end within a system tick is taken as not
+ * ended and the RAL is not woken for it.
  *
  * @param core The Core instance.
  * @param entry The upcoming entry.
@@ -406,6 +424,7 @@ static bool grid_instant_future(struct rstx_core *core,
 static bool up_ended(struct rstx_core *core,
 		     const struct rstx_core_entry *entry)
 {
+	grid_now_take(core);
 	return !grid_instant_future(core, entry->end_sys, entry->end_radio);
 }
 
@@ -413,8 +432,9 @@ static bool up_ended(struct rstx_core *core,
  * @brief Retire the upcoming entries that have run to completion.
  *
  * Retire the entries that have run to completion, at a scheduling
- * command's intake. A concluded slot leaves once the TU interval it was
- * allocated has ended. A timeframe start leaves once a later timeframe
+ * command's intake. A concluded slot - a skip, or an action slot whose
+ * lifecycle has closed, a cancelled one included - leaves once the TU
+ * interval it was allocated has ended. A timeframe start leaves once a later timeframe
  * has been scheduled, its own interval has ended and no action of its
  * timeframe is still open - which is what the skip-only timeframes a
  * discovery scan runs need, since nothing else ever concludes in them.
@@ -476,21 +496,17 @@ void rstx_core_retarget_queued(struct rstx_core *core, uint64_t delta_radio,
 {
 	if (core->sleep_pending) {
 		core->sleep_s_sys += (rstx_system_instant_t)delta_sys;
+		core->sleep_s_radio = rstx_core_mask_radio(core,
+				core->sleep_s_radio + delta_radio);
 		core->sleep_e_sys += (rstx_system_instant_t)delta_sys;
 		core->sleep_e_radio = rstx_core_mask_radio(core,
 				core->sleep_e_radio + delta_radio);
 	}
-	for (uint8_t i = 0; i < RSTX_CORE_EXPIRED_CAP; i++) {
-		if (core->expired[i].valid) {
-			core->expired[i].tf_tref_radio = rstx_core_mask_radio(core,
-					core->expired[i].tf_tref_radio + delta_radio);
-		}
-	}
 	for (uint8_t i = 0; i < core->up_count; i++) {
 		struct rstx_core_entry *entry = rstx_core_up_at(core, i);
 
-		/* Where the slot's timeframe sits on this grid moves with
-		 * the grid whether or not the slot's own operation can. */
+		/* Where a timeframe starts on this grid moves with the
+		 * grid whether or not a slot's own operation can. */
 		entry->tf_tref_radio = rstx_core_mask_radio(core,
 				entry->tf_tref_radio + delta_radio);
 		/* The slot whose operation is submitted stays wholly on the
@@ -520,6 +536,8 @@ void rstx_core_retarget_queued(struct rstx_core *core, uint64_t delta_radio,
 		}
 		if (entry->has_sleep) {
 			entry->sleep_s_sys += (rstx_system_instant_t)delta_sys;
+			entry->sleep_s_radio = rstx_core_mask_radio(core,
+					entry->sleep_s_radio + delta_radio);
 			entry->sleep_e_sys += (rstx_system_instant_t)delta_sys;
 			entry->sleep_e_radio = rstx_core_mask_radio(core,
 					entry->sleep_e_radio + delta_radio);
@@ -555,11 +573,15 @@ struct rstx_core_expired *rstx_core_expired_find(struct rstx_core *core,
  * so the value is never later than the slot's start and at most two
  * floors earlier; on the frequency quotient TREF is the nearest tick,
  * so the value lies between half a tick after the slot's start and a
- * tick and a half before it. The comparisons that read it answer in
- * system time only outside a tick either side and settle the rest in
- * radio time, where the grid instant is exact (`grid_instant_future`),
- * and the wake instant that reads it is taken a tick earlier on the
- * quotient path.
+ * tick and a half before it, at the nominal ratio, and the two clocks'
+ * relative drift over the distance from the pairing TREF was placed
+ * with moves it further. The comparisons that read it take from it only
+ * the radio counter's period, and answer against the radio time the RAL
+ * serves, where the grid instant is exact (`grid_instant_future`),
+ * unless the RAL is in SLEEP, and the wake instant that reads it is
+ * reached only through a pairing
+ * taken again on the wake, which places TREF's radio time no earlier
+ * than the start of its system tick.
  *
  * The quotient path splits `ticks` at the radio frequency before it
  * scales them, so no intermediate leaves 64 bits unless the instant
@@ -620,6 +642,66 @@ static rstx_ral_instant_t slot_start_radio(const struct rstx_core *core,
 }
 
 /**
+ * @brief An unsubmitted action's expected PTA in system time.
+ *
+ * The end of the slot's interval in system time, which moves with the
+ * grid while the action is not submitted, less the distance from the
+ * PTA to that end, `coreTxOffset` counted: the system instant the
+ * action's radio target denotes at the nominal ratio, which places it
+ * within the conversion's two ticks and the two clocks' relative drift
+ * over the distance from the pairing its timeframe was placed with, in
+ * whichever period of the radio counter that target lies. It names that
+ * period and arms a hold's first release (`range_hold`), and nothing it
+ * decides is decided without the RAL's radio time read beside it. Taken
+ * modulo 2^64 as a radio difference is, and read as a signed distance.
+ *
+ * @param core The Core instance.
+ * @param entry The action's schedule entry.
+ * @return The PTA in system time.
+ */
+static rstx_system_instant_t entry_target_sys(const struct rstx_core *core,
+					      const struct rstx_core_entry *entry)
+{
+	uint64_t to_end = ((uint64_t)entry->duration_tu -
+			   (uint32_t)(entry->pta_tuc - entry->start_tuc)) *
+			  core->tu_size;
+
+	return entry->end_sys - (rstx_system_instant_t)
+		rstx_core_rad_to_sys(core, (int64_t)to_end);
+}
+
+/**
+ * @brief Read the instant a grid instant is compared with.
+ *
+ * TREF is paired first - a pairing after a sleep the client took moves
+ * every radio instant Core derived from TREF (rstx_core_tref_pair) - and
+ * the RAL's radio time is read; system time is read in every case. A
+ * RAL in SLEEP is not woken for it: it refuses the read there
+ * (ral-time-service.md), and a pairing or a reading the RAL refuses
+ * leaves the instant unmeasured.
+ * Read once per intake, at its first question, and shared by the rest
+ * (`grid_now_taken`); taken before the caller reads any grid instant,
+ * since the pairing moves them.
+ *
+ * @param core The Core instance.
+ */
+static void grid_now_take(struct rstx_core *core)
+{
+	bool measured;
+	rstx_ral_instant_t radio = 0u;
+
+	if (core->grid_now_taken) {
+		return;
+	}
+	measured = rstx_core_tref_pair(core) == 0 &&
+		   rstx_core_radio_now(core, &radio) == 0;
+	core->grid_now_measured = measured;
+	core->grid_now_radio = radio;
+	core->grid_now_sys = rstx_core_system_now(core);
+	core->grid_now_taken = true;
+}
+
+/**
  * @brief Whether a grid instant is still ahead.
  *
  * Is a grid instant still ahead - the end of the timeframe scheduled
@@ -629,38 +711,37 @@ static rstx_ral_instant_t slot_start_radio(const struct rstx_core *core,
  * or the start of a timeframe scheduled behind the running one, which
  * says whether TREF refers to it yet?
  *
- * The comparison is in SYSTEM time. Nothing bounds how long a client may
- * leave an instance alone before it asks, and a radio difference is
- * defined only within half the counter's wraparound period, so a radio
- * instant left behind by an idle client would read as ahead again.
- * System time answers while the radio sleeps, and its difference is
- * taken across `SystemInstant`'s wraparound as the radio's is across the
- * counter's: read as a signed 64-bit quantity, it is right while the two
- * lie within half the binding's 64-bit range of each other, which no run
- * approaches.
+ * Where the RAL is awake the question is answered against the radio
+ * time it serves, where `end_radio` is exact: it is the grid instant
+ * itself rather than a conversion of one, and the radio clock is the
+ * one the grid runs on, whatever its rate against the system clock. The
+ * difference is taken in the counter's wraparound period that the
+ * system-time distance from now to the instant names
+ * (`rstx_core_radio_diff_near`), so an instant left behind by a client
+ * that waited any number of periods before asking reads as behind: a
+ * difference over the counter's width alone is defined only within half
+ * its period. Taken that way, an instant whose system-time distance lies
+ * beyond half a period has that distance's sign, and the radio decides
+ * every instant nearer. The period named is the right one while the
+ * system-time expression of the instant, converted at the nominal
+ * ratio, lies within half a period of the instant; on the 64-bit
+ * counter both shipped ports declare there is no other period, so the
+ * answer is exact there.
  *
- * It answers every case but one, and the exception is a WINDOW rather
- * than an instant. A SystemInstant denotes the start of its tick, so an
- * instant inside the tick already running reads as equal to now there,
- * and system time has no finer question to ask. Beside that, the
- * instant's system-time expression is itself a floor that can sit a
- * tick low: the conversion has a sub-tick remainder, and a reference
- * adopted by `CORE_Tref_Sync_Command` or established by
- * `CORE_Tref_Set_Command` lands wherever inside its tick the radio put
- * it, which no field of the system-time pair can express. Both errors
- * are under a tick, so a difference of two or more settles the question
- * whichever way it points and a difference of one or less does not.
+ * While the RAL is in SLEEP the RAL refuses the radio time read, and the
+ * grid's radio instants are placed again from system time when TREF is
+ * next paired, so the question is answered in system time
+ * at the nominal ratio, the difference taken across `SystemInstant`'s
+ * wraparound as a signed 64-bit quantity, which is right while the two
+ * lie within half the binding's range of each other. A SystemInstant
+ * denotes the start of its tick and the instant's expression is itself a
+ * floor that can sit a tick low, so a difference of a tick or less
+ * settles nothing, and inside it the instant is taken as still ahead
+ * without waking the RAL for it. The same holds where the pairing or the
+ * reading fails.
  *
- * That window is decided in radio time, where `end_radio` is exact - it
- * is the grid instant itself rather than a conversion of one. The
- * difference read there is bounded by two system ticks by construction,
- * so the aging the paragraph above keeps the comparison out of the
- * radio domain for cannot be reached through it. While the RAL is in
- * SLEEP the counter is served but not guaranteed to run, so nothing
- * establishes which side of the instant now is, and inside the window
- * the instant is taken as still ahead without waking the RAL for it.
- *
- * @param core The Core instance.
+ * @param core The Core instance, whose intake's instant grid_now_take()
+ *        has read.
  * @param end_sys The instant in system time.
  * @param end_radio The same instant in radio time.
  * @return True where the instant is ahead of now, or cannot be established to
@@ -670,20 +751,13 @@ static bool grid_instant_future(struct rstx_core *core,
 				rstx_system_instant_t end_sys,
 				rstx_ral_instant_t end_radio)
 {
-	rstx_ral_instant_t now_radio;
-	int64_t dsys = (int64_t)(end_sys - rstx_core_system_now(core));
+	int64_t dsys = (int64_t)(end_sys - core->grid_now_sys);
 
-	if (dsys > 1) {
-		return true;
+	if (core->grid_now_measured) {
+		return rstx_core_radio_diff_near(core, core->grid_now_radio,
+						 end_radio, dsys) > 0;
 	}
-	if (dsys < -1) {
-		return false;
-	}
-	if (ral_asleep(core) || rstx_core_radio_now(core, &now_radio) != 0) {
-		return true;
-	}
-	return rstx_ral_compute_diff(now_radio, end_radio,
-				     core->radio_tick_width) > 0;
+	return dsys >= -1;
 }
 
 /*
@@ -694,9 +768,9 @@ static bool grid_instant_future(struct rstx_core *core,
  * timeframe is the latest one whose start has been reached: each start
  * marker keeps its timeframe's TREF and the markers stand in the order
  * the timeframes were scheduled. A start is judged as every grid instant
- * is, in system time outside a tick either side of it and in radio time
- * inside one, and taken as not yet reached where the RAL is in SLEEP
- * inside that tick (`grid_instant_future`). Where no timeframe has begun
+ * is, against the radio time the RAL serves, and where the RAL is in
+ * SLEEP in system time, taken as not yet reached within a tick of it
+ * (`grid_instant_future`). Where no timeframe has begun
  * the earliest scheduled one is the current one, its start being the
  * TREF a Set or a synchronization established; where none is scheduled,
  * that TREF is the one Core holds. Answers the start marker of the
@@ -715,10 +789,12 @@ struct rstx_core_entry *rstx_core_tref_current(struct rstx_core *core,
 		if (marker->kind != RSTX_CORE_ENTRY_TIMEFRAME) {
 			continue;
 		}
-		if (current != NULL &&
-		    grid_instant_future(core, marker->tf_tref_sys,
-					marker->tf_tref_radio)) {
-			break;
+		if (current != NULL) {
+			grid_now_take(core);
+			if (grid_instant_future(core, marker->tf_tref_sys,
+						marker->tf_tref_radio)) {
+				break;
+			}
 		}
 		current = marker;
 	}
@@ -741,7 +817,7 @@ struct rstx_core_entry *rstx_core_tref_current(struct rstx_core *core,
  * because Core keeps different things about them.
  *
  * An ACTION slot is future until the lifecycle of the command that
- * scheduled it closes, and the ring is the record: `up_first_action`
+ * scheduled it closes, and the schedule is the record: `up_first_action`
  * finds the first entry that is not concluded, so the question needs no
  * clock at all. That covers the instant a start comparison cannot - a
  * slot accepted and not yet submitted, where a write still reaches the
@@ -752,11 +828,13 @@ struct rstx_core_entry *rstx_core_tref_current(struct rstx_core *core,
  * and the action's own end event, which is all a timer-free client is
  * woken by, is where the client writes from.
  *
- * A SKIP has no lifecycle to close, because it is never placed in the
- * ring, and the remainder of a cancelled action slot is a skip; so a
- * skip is future until the end of the TU interval it took, and that is
- * a grid instant compared with now as every grid instant is
- * (`grid_instant_future`). Only the latest skip's end is kept, since
+ * A SKIP has no lifecycle to close, and the remainder of a cancelled
+ * action slot is a skip; so a skip is future until the end of the TU
+ * interval it took, and that is a grid instant compared with now as
+ * every grid instant is (`grid_instant_future`). Its entry is no
+ * record of that: it leaves only at an intake that finds its interval
+ * ended, and the freeze is asked at any instant, so the end is kept
+ * apart from the entries. Only the latest skip's end is kept, since
  * slots are allocated in order and no earlier skip ends later.
  */
 bool rstx_core_schedule_has_future_slot(struct rstx_core *core)
@@ -764,8 +842,11 @@ bool rstx_core_schedule_has_future_slot(struct rstx_core *core)
 	if (up_first_action(core) >= 0) {
 		return true;
 	}
-	return core->skip_pending &&
-	       grid_instant_future(core, core->last_skip_end_sys,
+	if (!core->skip_pending) {
+		return false;
+	}
+	grid_now_take(core);
+	return grid_instant_future(core, core->last_skip_end_sys,
 				   core->last_skip_end_radio);
 }
 
@@ -789,6 +870,7 @@ bool rstx_core_timeframe_active(struct rstx_core *core)
 	if (core->tf_alloc_tuc < core->tf_duration_tu) {
 		return true;
 	}
+	grid_now_take(core);
 	return grid_instant_future(core, grid_sys(core, core->tf_span_ticks),
 				   rstx_core_mask_radio(core,
 					core->tref_radio + core->tf_span_ticks));
@@ -821,37 +903,61 @@ struct rx_time_fields {
 /**
  * @brief Retain a closed reception as an expired entry.
  *
- * Retain a closed RX action, evicting the oldest entry. A reception
- * that did not end SUCCESS is retained with no time field, so a
- * synchronization from it is refused ERROR_NOT_SYNCHRONIZABLE, whether
- * protection is on or off.
+ * Retain a closed RX action, evicting the oldest entry, with whether it
+ * ended SUCCESS and the time fields its end event carries, which a
+ * reception that did not end SUCCESS carries none of: the synchronization
+ * refuses such a reception for its end, and a SUCCESS one whose header
+ * carries no TUC for that. A reception is of the most
+ * recently scheduled timeframe where no timeframe was accepted after its
+ * own while it was pending.
  *
  * @param core The Core instance.
  * @param done The reception's upcoming entry.
  * @param t_rx The radio instant the frame was received at.
  * @param time The header time fields the reception carried.
+ * @param succeeded Whether the reception ended SUCCESS.
  */
 static void retain_rx(struct rstx_core *core,
 		      const struct rstx_core_entry *done,
 		      rstx_ral_instant_t t_rx,
-		      const struct rx_time_fields *time)
+		      const struct rx_time_fields *time, bool succeeded)
 {
 	struct rstx_core_expired *ex = &core->expired[core->ex_next];
+	/* The reception's PTA, which the RAL places inside the window
+	 * Core asked for, at its distance into that window, and the
+	 * window's start at its distance before the end of the slot's
+	 * interval, whose system instant the entry holds: the system
+	 * instant the timestamp denotes at the nominal ratio, within a
+	 * tick or two and the two clocks' relative drift over the distance
+	 * from the pairing the slot was placed with, in the period of the
+	 * radio counter it was taken in wherever the window is shorter
+	 * than the period, which a synchronization from the reception
+	 * takes it for.
+	 * Taken modulo 2^64 as a radio
+	 * difference is, and read as a signed distance from the end. */
+	uint64_t into = rstx_core_mask_radio(core, t_rx -
+			rstx_core_mask_radio(core, done->target_radio -
+					     done->rx_early));
+	uint64_t to_end = ((uint64_t)done->duration_tu -
+			   (uint32_t)(done->pta_tuc - done->start_tuc)) *
+			  core->tu_size;
 
 	core->ex_next = (uint8_t)((core->ex_next + 1u) % RSTX_CORE_EXPIRED_CAP);
 	ex->valid = true;
 	ex->handle = done->handle;
 	ex->t_rx = t_rx;
+	ex->t_rx_sys = done->end_sys + (rstx_system_instant_t)
+		rstx_core_rad_to_sys(core,
+				     (int64_t)(into - done->rx_early - to_end));
 	ex->has_tuc = time->has_tuc;
 	ex->tuc = time->tuc;
-	ex->tuc_ticks = (uint64_t)time->tuc * core->tu_size;
 	ex->has_tfc = time->has_tfc;
 	ex->tfc = time->tfc;
+	ex->succeeded = succeeded;
 	/* The action's own timeframe, not whichever one is standing now:
 	 * the next timeframe may already have been accepted while this
 	 * reception was pending. */
-	ex->tf_gen = done->tf_gen;
-	ex->tf_tref_radio = done->tf_tref_radio;
+	ex->latest = done->tf_gen == core->tf_gen;
 }
 
 /* ------------------------------------------------------------------ */
@@ -879,25 +985,25 @@ static uint16_t addr_mode_len(enum rstx_core_addr_mode mode)
 }
 
 /**
- * @brief Store a value little-endian into a PSDU.
+ * @brief Store a value little-endian into an RSDU.
  *
  * Little-endian store of `len` octets of `value`, returning the next
  * offset, so a caller writes fields in the order the diagram has
  * them without repeating the shift arithmetic per field.
  *
- * @param psdu The PSDU written.
+ * @param rsdu The RSDU written.
  * @param off Offset of the first octet.
  * @param value The value stored.
  * @param len Octets stored.
  * @return The offset after the stored octets.
  */
-static uint16_t put_le(uint8_t *psdu, uint16_t off, uint64_t value,
+static uint16_t put_le(uint8_t *rsdu, uint16_t off, uint64_t value,
 		       uint16_t len)
 {
 	uint16_t i;
 
 	for (i = 0; i < len; i++) {
-		psdu[off + i] = (uint8_t)((value >> (8u * i)) & 0xffu); /* bare: shift 8u, mask 0xffu */
+		rsdu[off + i] = (uint8_t)((value >> (8u * i)) & 0xffu); /* bare: shift 8u, mask 0xffu */
 	}
 	return (uint16_t)(off + len);
 }
@@ -1044,9 +1150,14 @@ static uint16_t tx_header_size(const struct rstx_core *core,
 		len = (uint16_t)(len + RSTX_CORE_HDR_PAN_ID_LEN);
 	}
 	len = (uint16_t)(len + addr_mode_len(src));
-	/* Every frame Core transmits carries both time fields, and a
-	 * protected one `Aux Sec` where it asks for it. */
-	len = (uint16_t)(len + RSTX_CORE_HDR_TFC_LEN + RSTX_CORE_HDR_TUC_LEN);
+	/* Each time field where the command asks for it, and a protected
+	 * frame's `Aux Sec` where it asks for that. */
+	if (params->tfc_present) {
+		len = (uint16_t)(len + RSTX_CORE_HDR_TFC_LEN);
+	}
+	if (params->tuc_present) {
+		len = (uint16_t)(len + RSTX_CORE_HDR_TUC_LEN);
+	}
 	if (tx_aux_sec(core, params)) {
 		len = (uint16_t)(len + RSTX_CORE_HDR_AUX_SEC_LEN);
 	}
@@ -1078,7 +1189,7 @@ static const uint8_t *tx_seed(const struct rstx_core *core,
  * What `Aux Sec` carries: the IV seed used for the frame.
  *
  * @param seed The IV seed.
- * @param at Where the field starts in the PSDU.
+ * @param at Where the field starts in the RSDU.
  */
 static void put_aux_sec(const uint8_t *seed, uint8_t *at)
 {
@@ -1086,10 +1197,10 @@ static void put_aux_sec(const uint8_t *seed, uint8_t *at)
 }
 
 /**
- * @brief Write a transmission's Core header and payload into its PSDU.
+ * @brief Write a transmission's Core header and payload into its RSDU.
  *
  * Write the Core header `tx_header_size` measured, and the payload
- * behind it, into the PSDU whose partition the transmit procedure has
+ * behind it, into the RSDU whose partition the transmit procedure has
  * just declared (step 5).
  *
  * @param core The Core instance.
@@ -1101,7 +1212,7 @@ static void tx_build_header(struct rstx_core *core,
 			    const struct rstx_core_tx_params *params)
 {
 	struct rstx_ral_packet_buffer *pb = entry->packet->pb;
-	uint8_t *psdu = pb->psdu;
+	uint8_t *rsdu = pb->rsdu;
 	uint16_t data_len = entry->packet->data_len;
 	uint16_t hdr = tx_header_size(core, params);
 	enum rstx_core_addr_mode dst = params->dst_addr_mode;
@@ -1109,8 +1220,6 @@ static void tx_build_header(struct rstx_core *core,
 	bool src_pan = tx_src_pan(core, params);
 	bool aux = tx_aux_sec(core, params);
 	uint16_t fc = RSTX_CORE_HDR_FC_TYPE_OPENSTX |
-		      RSTX_CORE_HDR_FC_BIT_TFC |
-		      RSTX_CORE_HDR_FC_BIT_TUC |
 		      (uint16_t)((uint16_t)dst <<
 				 RSTX_CORE_HDR_FC_DST_MODE_SHIFT) |
 		      (uint16_t)((uint16_t)src <<
@@ -1119,6 +1228,15 @@ static void tx_build_header(struct rstx_core *core,
 
 	if (src_pan) {
 		fc |= RSTX_CORE_HDR_FC_BIT_PANID_COMPRESSION;
+	}
+	/* `TFC Present` and `TUC Present` as the command asks: a field the
+	 * command leaves absent is absent for the transmission, and Core
+	 * omits it with its bit. */
+	if (params->tfc_present) {
+		fc |= RSTX_CORE_HDR_FC_BIT_TFC;
+	}
+	if (params->tuc_present) {
+		fc |= RSTX_CORE_HDR_FC_BIT_TUC;
 	}
 	/* `Security Enabled` says the frame is protected, and Core sets it
 	 * exactly while `coreSecurityEnabled` is TRUE; `Aux Sec Present`
@@ -1131,24 +1249,24 @@ static void tx_build_header(struct rstx_core *core,
 	}
 	/* Normalize a payload left shifted by a previous RX delivery,
 	 * or by a transmission whose header was a different width. */
-	if (entry->packet->data != psdu + hdr) {
-		memmove(psdu + hdr, entry->packet->data, data_len);
-		entry->packet->data = psdu + hdr;
+	if (entry->packet->data != rsdu + hdr) {
+		memmove(rsdu + hdr, entry->packet->data, data_len);
+		entry->packet->data = rsdu + hdr;
 	}
-	off = put_le(psdu, 0, fc, RSTX_CORE_HDR_SIZE_MIN);
+	off = put_le(rsdu, 0, fc, RSTX_CORE_HDR_SIZE_MIN);
 	if (dst != RSTX_CORE_ADDR_MODE_NONE) {
-		off = put_le(psdu, off, params->dst_pan_id, RSTX_CORE_HDR_PAN_ID_LEN);
-		off = put_le(psdu, off, params->dst_addr, addr_mode_len(dst));
+		off = put_le(rsdu, off, params->dst_pan_id, RSTX_CORE_HDR_PAN_ID_LEN);
+		off = put_le(rsdu, off, params->dst_addr, addr_mode_len(dst));
 	}
 	if (src_pan) {
-		off = put_le(psdu, off, core->pan_id, RSTX_CORE_HDR_PAN_ID_LEN);
+		off = put_le(rsdu, off, core->pan_id, RSTX_CORE_HDR_PAN_ID_LEN);
 	}
 	if (src != RSTX_CORE_ADDR_MODE_NONE) {
 		/* `src_addr` where it is given and the mode is SHORT, and
 		 * otherwise the attribute the mode names; a request
 		 * giving `src_addr` with an EXTENDED mode was rejected at
 		 * its intake. */
-		off = put_le(psdu, off,
+		off = put_le(rsdu, off,
 			     src == RSTX_CORE_ADDR_MODE_SHORT ?
 			     (params->has_src_addr ? params->src_addr :
 			      core->short_address) :
@@ -1161,19 +1279,24 @@ static void tx_build_header(struct rstx_core *core,
 	 * queued advances the counter, and the frame must carry the
 	 * number of the timeframe it was placed in - which is also what
 	 * the channel is selected from, so the two agree by construction.
-	 * The header is written once, here: a later change of the TFC
-	 * rewrites none of it. */
-	off = put_le(psdu, off, entry->tfc, RSTX_CORE_HDR_TFC_LEN);
-	off = put_le(psdu, off, entry->pta_tuc, RSTX_CORE_HDR_TUC_LEN);
+	 * A later change of the TFC rewrites none of a protected frame's
+	 * header; an unprotected frame's TFC is numbered again before its
+	 * command is issued (tx_renumber). */
+	if (params->tfc_present) {
+		off = put_le(rsdu, off, entry->tfc, RSTX_CORE_HDR_TFC_LEN);
+	}
+	if (params->tuc_present) {
+		off = put_le(rsdu, off, entry->pta_tuc, RSTX_CORE_HDR_TUC_LEN);
+	}
 	if (aux) {
 		/* The seed the nonce was fixed with at the acceptance,
 		 * which leads the nonce's octets: a seed drawn since,
 		 * for another command, is not this frame's. */
-		put_aux_sec(entry->nonce, psdu + off);
+		put_aux_sec(entry->nonce, rsdu + off);
 	}
-	/* `psdu_length` is not written here: the declaration that precedes
-	 * this write set it to `H + data_len + F`, the frame check
-	 * sequence being the RAL's to compute behind the payload. */
+	/* `rsdu_length` is not written here: the declaration that precedes
+	 * this write set it to `H + data_len`, the frame check sequence
+	 * being the RAL's to compute behind the RSDU. */
 }
 
 /**
@@ -1182,7 +1305,7 @@ static void tx_build_header(struct rstx_core *core,
  * The region a Core header lies in: `BUFFER_REGION_AUTHENTICATED` where
  * the partition authenticates it, `BUFFER_REGION_UNSECURED` otherwise
  * (slot_regions_try). Core declares one of the two and leaves the other
- * empty, so both start at the PSDU's first octet and a header offset is
+ * empty, so both start at the RSDU's first octet and a header offset is
  * an offset into whichever it is; naming it is how Core states what
  * protection those octets require.
  *
@@ -1193,7 +1316,7 @@ static void tx_build_header(struct rstx_core *core,
 static enum rstx_ral_buffer_region hdr_region(
 	const struct rstx_ral_packet_buffer *pb)
 {
-	return pb->psdu_region_authenticated_size != 0U ?
+	return pb->rsdu_region_authenticated_size != 0U ?
 	       RSTX_RAL_BUFFER_REGION_AUTHENTICATED :
 	       RSTX_RAL_BUFFER_REGION_UNSECURED;
 }
@@ -1208,47 +1331,45 @@ static enum rstx_ral_buffer_region hdr_region(
  */
 static uint16_t hdr_clear(const struct rstx_ral_packet_buffer *pb)
 {
-	return (uint16_t)(pb->psdu_region_unsecured_size +
-			  pb->psdu_region_authenticated_size);
+	return (uint16_t)(pb->rsdu_region_unsecured_size +
+			  pb->rsdu_region_authenticated_size);
 }
 
 /**
- * @brief Make a received PSDU readable before it is parsed.
+ * @brief Make a received RSDU readable before it is parsed.
  *
- * Make a received PSDU readable before anything parses it: the receive
+ * Make a received RSDU readable before anything parses it: the receive
  * procedure's `RAL_Buffer_Ensure_Available_Command` over `from = 0` to
- * `to = psdu_length - F`, the header parsed only once it succeeded.
+ * `to = rsdu_length`, the header parsed only once it succeeded.
  *
  * On a tightly coupled buffer the octets belong to the radio until
  * Ensure_Available fetches them (ral-buffer-manager-service.md), and
  * Core is the only layer that can ask, since the upper layer never
  * touches a PacketBuffer. The length is the one the reception delivered,
- * which it left in the buffer's `psdu_length`, and not the capacity the
+ * which it left in the buffer's `rsdu_length`, and not the capacity the
  * partition was declared at, the last region of which the reception
  * ended with the frame. The span is requested as one command per region
- * it crosses, each naming its region and addressed inside it, which is
- * how a client states what protection the octets carry, and a reception
- * that concluded SUCCESS left `BUFFER_REGION_ENCRYPTED` deciphered and
- * verified. A GPPB moves no octets, so on this tree's platforms the
- * request is a validated no-op.
+ * it crosses, the header's region first, each naming its region and
+ * addressed inside it, which is how a client states what protection the
+ * octets carry, and a reception that concluded SUCCESS left
+ * `BUFFER_REGION_ENCRYPTED` deciphered and verified. A request the RAL
+ * refuses fails the request over the whole span. A GPPB moves no
+ * octets, so on this tree's platforms the request is a validated no-op.
  *
  * @param core The Core instance.
  * @param pb The reception's PacketBuffer.
- * @param psdu_length The PSDU length the reception delivered.
+ * @param rsdu_length The RSDU length the reception delivered.
  * @return 0 where every `RAL_Buffer_Ensure_Available_Command` succeeded,
  *         nonzero otherwise.
  */
 static int rx_make_readable(struct rstx_core *core,
 			    struct rstx_ral_packet_buffer *pb,
-			    uint16_t psdu_length)
+			    uint16_t rsdu_length)
 {
 	uint16_t clear = hdr_clear(pb);
-	/* What the regions hold of this frame: the PSDU less a frame check
-	 * sequence the PHY counts inside it, which lies in none of them and
-	 * which Core does not read. */
-	const uint16_t fcs = rstx_core_psdu_fcs_len(core);
-	const uint16_t extent =
-		(psdu_length > fcs) ? (uint16_t)(psdu_length - fcs) : 0U;
+	/* What the regions hold of this frame: the whole RSDU, which
+	 * carries no frame check sequence. */
+	const uint16_t extent = rsdu_length;
 
 	if (clear > extent) {
 		clear = extent;
@@ -1266,53 +1387,34 @@ static int rx_make_readable(struct rstx_core *core,
 }
 
 /**
- * @brief Parse a received Core header and point the CorePacket at its payload.
+ * @brief Whether a Frame Control field describes a malformed header.
  *
- * Points core_packet data/data_len at the payload region on success.
+ * The receive procedure's malformed header, read off the Frame Control
+ * field alone: a frame type other than the OpenSTX one, another
+ * version, a reserved bit set, an addressing mode of value 1, and `PAN
+ * ID Compression` beside a NONE mode. One function judges the field a
+ * reception received and the `frame_control` a protected reception is
+ * given, so a header Core refuses on air is one it declares no
+ * partition for.
  *
- * @param core The Core instance.
- * @param packet The reception's CorePacket.
- * @param time Set to the header time fields the frame carries.
- * @param psdu_length The PSDU length the reception delivered.
- * @param secured Whether the reception's partition is protected.
- * @return 0 where the header is admitted, a negative code naming the check that
- *         refused it otherwise.
+ * @param fc The Frame Control field.
+ * @return 0 where the field describes a header of the format, a negative
+ *         code naming the check that refused it otherwise.
  */
-static int rx_parse(const struct rstx_core *core,
-		    struct rstx_core_packet *packet,
-		    struct rx_time_fields *time,
-		    uint16_t psdu_length, bool secured)
+static int fc_format(uint16_t fc)
 {
-	struct rstx_ral_packet_buffer *pb = packet->pb;
-	uint8_t *psdu = pb->psdu;
-	/* The header and the payload, which are what precedes a frame check
-	 * sequence the PHY counts inside its PSDU: those octets are the
-	 * RAL's and no part of the payload delivered. A PSDU too short to
-	 * hold them leaves no header to read either. */
-	const uint16_t fcs = rstx_core_psdu_fcs_len(core);
-	uint16_t len = (psdu_length > fcs) ? (uint16_t)(psdu_length - fcs) : 0U;
-	uint16_t hdr;
-	enum rstx_core_addr_mode dst;
-	enum rstx_core_addr_mode src;
 	uint16_t dst_bits;
 	uint16_t src_bits;
-	uint16_t fc;
-	uint16_t i;
-	/* Where the fields read below lie, an offset of 0 being a field the
-	 * frame does not carry (hdr_walk). */
-	struct hdr_layout lay;
+	enum rstx_core_addr_mode dst;
+	enum rstx_core_addr_mode src;
 
-	if (len < RSTX_CORE_HDR_SIZE_MIN) {
-		return -EIO;
-	}
-	fc = (uint16_t)psdu[0] | (uint16_t)((uint16_t)psdu[1] << 8); /* bare: shift 8 */
 	/*
 	 * A frame this Core does not implement is refused rather than
 	 * read: a frame type that is not the OpenSTX one, a version from
 	 * a later revision of the format, and a reserved bit that
-	 * something else has given a meaning. Like every refusal of this
-	 * walk it concludes the reception ERROR_RX_FAILED; the codes the
-	 * walk returns name which check refused and nothing more. Telling
+	 * something else has given a meaning. Like every refusal of the
+	 * walk it concludes the reception ERROR_RX_FAILED; the codes
+	 * returned name which check refused and nothing more. Telling
 	 * two networks running this format apart is addressing rather
 	 * than format, and is the destination PAN comparison below the
 	 * length bound.
@@ -1321,18 +1423,6 @@ static int rx_parse(const struct rstx_core *core,
 	    RSTX_CORE_HDR_FC_TYPE_OPENSTX ||
 	    (fc & (RSTX_CORE_HDR_FC_VERSION_MASK |
 		   RSTX_CORE_HDR_FC_RESERVED_MASK)) != 0u) {
-		return -EPROTO;
-	}
-	/*
-	 * `Security Enabled` says whether the frame is protected, and it has
-	 * to say what this reception's partition does: while
-	 * `coreSecurityEnabled` is FALSE Core refuses a frame whose bit is
-	 * set, and while it is TRUE Core accepts only protected frames,
-	 * which a frame the cipher verified and whose bit is clear is not.
-	 * The header of a protected reception is authenticated, so the bit a
-	 * verified frame carries is the one its sender wrote.
-	 */
-	if (((fc & RSTX_CORE_HDR_FC_BIT_SECURITY) != 0u) != secured) {
 		return -EPROTO;
 	}
 	dst_bits = (fc >> RSTX_CORE_HDR_FC_DST_MODE_SHIFT) &
@@ -1355,8 +1445,52 @@ static int rx_parse(const struct rstx_core *core,
 	     src == RSTX_CORE_ADDR_MODE_NONE)) {
 		return -EIO;
 	}
+	return 0;
+}
+
+/**
+ * @brief Parse a received Core header and point the CorePacket at its payload.
+ *
+ * Points core_packet data/data_len at the payload region on success.
+ *
+ * @param core The Core instance.
+ * @param packet The reception's CorePacket.
+ * @param time Set to the header time fields the frame carries.
+ * @param rsdu_length The RSDU length the reception delivered.
+ * @param secured Whether the reception's partition is protected.
+ * @return 0 where the header is admitted, a negative code naming the check that
+ *         refused it otherwise.
+ */
+static int rx_parse(const struct rstx_core *core,
+		    struct rstx_core_packet *packet,
+		    struct rx_time_fields *time,
+		    uint16_t rsdu_length, bool secured)
+{
+	struct rstx_ral_packet_buffer *pb = packet->pb;
+	uint8_t *rsdu = pb->rsdu;
+	/* The header and the payload, which are the whole RSDU: it carries
+	 * no frame check sequence, so no octet of it is the RAL's alone. */
+	uint16_t len = rsdu_length;
+	uint16_t hdr;
+	enum rstx_core_addr_mode src;
+	uint16_t fc;
+	uint16_t i;
+	int fmt;
+	/* Where the fields read below lie, an offset of 0 being a field the
+	 * frame does not carry (hdr_walk). */
+	struct hdr_layout lay;
+
+	if (len < RSTX_CORE_HDR_SIZE_MIN) {
+		return -EIO;
+	}
+	fc = (uint16_t)rsdu[0] | (uint16_t)((uint16_t)rsdu[1] << 8); /* bare: shift 8 */
+	fmt = fc_format(fc);
+	if (fmt != 0) {
+		return fmt;
+	}
 	hdr_walk(fc, &lay);
 	hdr = lay.size;
+	src = lay.src;
 	/*
 	 * The whole header is measured before any field of it is read,
 	 * so this is the one bound the walk needs: a frame shorter than
@@ -1364,11 +1498,37 @@ static int rx_parse(const struct rstx_core *core,
 	 * and nothing behind the field list is ever read out of it.
 	 * Checking per field instead would leave every check backed by
 	 * this one and none of them deciding anything. `len` being
-	 * `psdu_length - F`, it is the receive procedure's
-	 * `psdu_length < H + F`.
+	 * `rsdu_length`, it is the receive procedure's
+	 * `rsdu_length < H`.
 	 */
 	if (len < hdr) {
 		return -EIO;
+	}
+	if (lay.tfc_off != 0u) {
+		time->tfc = 0;
+		for (i = 0; i < RSTX_CORE_HDR_TFC_LEN; i++) {
+			time->tfc |= (uint64_t)rsdu[lay.tfc_off + i] << (8u * i); /* bare: shift 8u */
+		}
+		time->has_tfc = true;
+	}
+	if (lay.tuc_off != 0u) {
+		time->tuc = 0;
+		for (i = 0; i < RSTX_CORE_HDR_TUC_LEN; i++) {
+			time->tuc |= (uint32_t)rsdu[lay.tuc_off + i] << (8u * i); /* bare: shift 8u */
+		}
+		time->has_tuc = true;
+	}
+	/*
+	 * `Security Enabled` says whether the frame is protected, and it has
+	 * to say what this reception's partition does: while
+	 * `coreSecurityEnabled` is FALSE Core refuses a frame whose bit is
+	 * set, and while it is TRUE Core accepts only protected frames,
+	 * which a frame the cipher verified and whose bit is clear is not.
+	 * The header of a protected reception is authenticated, so the bit a
+	 * verified frame carries is the one its sender wrote.
+	 */
+	if (((fc & RSTX_CORE_HDR_FC_BIT_SECURITY) != 0u) != secured) {
+		return -EPROTO;
 	}
 	/*
 	 * The membership rule: a frame whose destination PAN is neither
@@ -1380,8 +1540,8 @@ static int rx_parse(const struct rstx_core *core,
 	 * no octet a shorter frame does not carry.
 	 */
 	if (lay.dst_pan_off != 0u) {
-		uint16_t dst_pan = (uint16_t)psdu[lay.dst_pan_off] |
-				   (uint16_t)((uint16_t)psdu[lay.dst_pan_off + 1]
+		uint16_t dst_pan = (uint16_t)rsdu[lay.dst_pan_off] |
+				   (uint16_t)((uint16_t)rsdu[lay.dst_pan_off + 1]
 					      << 8); /* bare: shift 8 */
 
 		if (dst_pan != core->pan_id &&
@@ -1389,22 +1549,8 @@ static int rx_parse(const struct rstx_core *core,
 			return -EXDEV;
 		}
 	}
-	if (lay.tfc_off != 0u) {
-		time->tfc = 0;
-		for (i = 0; i < RSTX_CORE_HDR_TFC_LEN; i++) {
-			time->tfc |= (uint64_t)psdu[lay.tfc_off + i] << (8u * i); /* bare: shift 8u */
-		}
-		time->has_tfc = true;
-	}
-	if (lay.tuc_off != 0u) {
-		time->tuc = 0;
-		for (i = 0; i < RSTX_CORE_HDR_TUC_LEN; i++) {
-			time->tuc |= (uint32_t)psdu[lay.tuc_off + i] << (8u * i); /* bare: shift 8u */
-		}
-		time->has_tuc = true;
-	}
 	if (lay.aux_off != 0u) {
-		memcpy(time->aux_sec, psdu + lay.aux_off,
+		memcpy(time->aux_sec, rsdu + lay.aux_off,
 		       RSTX_CORE_HDR_AUX_SEC_LEN);
 		time->has_aux_sec = true;
 	}
@@ -1415,13 +1561,24 @@ static int rx_parse(const struct rstx_core *core,
 	if (lay.src_off != 0u) {
 		time->src_addr = 0;
 		for (i = 0; i < addr_mode_len(src); i++) {
-			time->src_addr |= (uint64_t)psdu[lay.src_off + i] <<
+			time->src_addr |= (uint64_t)rsdu[lay.src_off + i] <<
 					  (8u * i); /* bare: shift 8u */
 		}
 	}
-	/* The octet that follows the header, and `psdu_length - H - F`
-	 * of them. */
-	packet->data = psdu + hdr;
+	/*
+	 * A payload longer than the CorePacket was created to hold is
+	 * refused: an unprotected reception is declared at the largest
+	 * RSDU the PacketBuffer accepts, which has room for the largest
+	 * header, so a frame with a shorter header can carry more payload
+	 * octets than `max_data_len`. Compared as a sum, so the bound judges
+	 * nothing the length bound above has not already admitted.
+	 */
+	if ((uint32_t)len > (uint32_t)hdr + packet->max_data_len) {
+		return -EMSGSIZE;
+	}
+	/* The octet that follows the header, and `rsdu_length - H` of
+	 * them. */
+	packet->data = rsdu + hdr;
 	packet->data_len = (uint16_t)(len - hdr);
 	return 0;
 }
@@ -1431,17 +1588,17 @@ static int rx_parse(const struct rstx_core *core,
  *
  * Little-endian load of `len` octets at `off` of a received header.
  *
- * @param psdu The received PSDU.
+ * @param rsdu The received RSDU.
  * @param off Offset of the field's first octet.
  * @param len Octets of the field.
  * @return The field's value.
  */
-static uint32_t hdr_get_le(const uint8_t *psdu, uint16_t off, uint16_t len)
+static uint32_t hdr_get_le(const uint8_t *rsdu, uint16_t off, uint16_t len)
 {
 	uint32_t value = 0u;
 
 	for (uint16_t i = 0; i < len; i++) {
-		value |= (uint32_t)psdu[off + i] << (8u * i); /* bare: shift 8u */
+		value |= (uint32_t)rsdu[off + i] << (8u * i); /* bare: shift 8u */
 	}
 	return value;
 }
@@ -1472,20 +1629,20 @@ static uint32_t rx_own_tuc(const struct rstx_core_entry *entry)
  * `src_addr`. `lay` is the header the reception's `frame_control`
  * describes, which the frame's own Frame Control field was found equal
  * to, so every field lies where the walk puts it; where every value
- * comes from Core and the command, `psdu` is not read and may be NULL.
+ * comes from Core and the command, `rsdu` is not read and may be NULL.
  * An EXTENDED source is not a short source address, so a frame carrying
  * one takes `src_addr` as one without a source does. Returns false where
  * a value the nonce needs is neither in the frame nor available to Core,
  * which refuses the frame.
  *
  * @param entry The reception's upcoming entry.
- * @param psdu The received PSDU, or NULL where no value comes from the frame.
+ * @param rsdu The received RSDU, or NULL where no value comes from the frame.
  * @param lay The header the reception's `frame_control` describes.
  * @param nonce Set to the nonce.
  * @return False where a value the nonce needs is neither in the frame nor
  *         available to Core.
  */
-static bool rx_nonce(const struct rstx_core_entry *entry, const uint8_t *psdu,
+static bool rx_nonce(const struct rstx_core_entry *entry, const uint8_t *rsdu,
 		     const struct hdr_layout *lay,
 		     uint8_t nonce[RSTX_RAL_CRYPTO_NONCE_LEN])
 {
@@ -1493,14 +1650,14 @@ static bool rx_nonce(const struct rstx_core_entry *entry, const uint8_t *psdu,
 	uint16_t src;
 
 	if (lay->aux_off != 0u) {
-		seed = psdu + lay->aux_off;
+		seed = rsdu + lay->aux_off;
 	} else if (entry->rx_has_aux_sec) {
 		seed = entry->rx_aux_sec;
 	} else {
 		return false;
 	}
 	if (lay->src == RSTX_CORE_ADDR_MODE_SHORT) {
-		src = (uint16_t)hdr_get_le(psdu, lay->src_off,
+		src = (uint16_t)hdr_get_le(rsdu, lay->src_off,
 					   RSTX_CORE_HDR_SHORT_ADDR_LEN);
 	} else if (entry->rx_has_src_addr) {
 		src = entry->rx_src_addr;
@@ -1516,9 +1673,9 @@ static bool rx_nonce(const struct rstx_core_entry *entry, const uint8_t *psdu,
 		return false;
 	}
 	rstx_core_nonce_build(seed, src,
-			      hdr_get_le(psdu, lay->tfc_off,
+			      hdr_get_le(rsdu, lay->tfc_off,
 					 RSTX_CORE_HDR_TFC_LEN),
-			      hdr_get_le(psdu, lay->tuc_off,
+			      hdr_get_le(rsdu, lay->tuc_off,
 					 RSTX_CORE_HDR_TUC_LEN),
 			      nonce);
 	return true;
@@ -1535,16 +1692,16 @@ static bool rx_nonce(const struct rstx_core_entry *entry, const uint8_t *psdu,
  * walk puts it once the first comparison has passed.
  *
  * @param entry The reception's upcoming entry.
- * @param psdu The received PSDU.
+ * @param rsdu The received RSDU.
  * @param lay The header the reception's `frame_control` describes.
  * @return True where the frame's Frame Control field and time fields are the
  *         ones held.
  */
 static bool rx_header_admitted(const struct rstx_core_entry *entry,
-			       const uint8_t *psdu,
+			       const uint8_t *rsdu,
 			       const struct hdr_layout *lay)
 {
-	if (hdr_get_le(psdu, 0, RSTX_CORE_HDR_SIZE_MIN) !=
+	if (hdr_get_le(rsdu, 0, RSTX_CORE_HDR_SIZE_MIN) !=
 	    entry->frame_control) {
 		return false;
 	}
@@ -1552,12 +1709,12 @@ static bool rx_header_admitted(const struct rstx_core_entry *entry,
 		return true;
 	}
 	if (lay->tfc_off != 0u &&
-	    hdr_get_le(psdu, lay->tfc_off, RSTX_CORE_HDR_TFC_LEN) !=
+	    hdr_get_le(rsdu, lay->tfc_off, RSTX_CORE_HDR_TFC_LEN) !=
 	    (uint32_t)entry->tfc) {
 		return false;
 	}
 	if (lay->tuc_off != 0u &&
-	    hdr_get_le(psdu, lay->tuc_off, RSTX_CORE_HDR_TUC_LEN) !=
+	    hdr_get_le(rsdu, lay->tuc_off, RSTX_CORE_HDR_TUC_LEN) !=
 	    rx_own_tuc(entry)) {
 		return false;
 	}
@@ -1627,7 +1784,13 @@ static void emit_rx_end(struct rstx_core *core, rstx_core_handle_t handle,
 
 uint64_t rstx_core_timeframe_counter(const struct rstx_core *core)
 {
-	return core->tf_counter;
+	/* The timeframe after the one scheduled last takes one more, modulo
+	 * 2^32, and before any is scheduled the first takes the counter as
+	 * it stands. */
+	if (!core->tf_open) {
+		return core->tf_counter;
+	}
+	return (core->tf_counter + 1u) & (RSTX_CORE_TFC_LIMIT - 1u);
 }
 
 /*
@@ -1660,9 +1823,11 @@ uint32_t rstx_core_tx_offset_floor_tu(const struct rstx_core *core)
  *
  * The interval by which the RAL requires `RAL_Tx_Schedule_Command` to
  * precede its `tx_at`: `radioSchedulingLead` increased by
- * `phyTxRmarkerOffset`, both as Core read them when it was initialised.
- * The offset is the RAL instance's own calibration, which no command
- * Core issues writes, so the sum is the instance's for its life.
+ * `phyTxRmarkerOffset`, both as Core read them last: the lead when it
+ * was initialised, the offset, a calibration the layer above may write,
+ * also before it judges or submits each action and at each read of
+ * coreActionLead, coreDetectionInterval or coreRxRmarkerOffset
+ * (rstx_core_calibration_refresh).
  *
  * @param core The Core instance.
  * @return `radioSchedulingLead` plus `phyTxRmarkerOffset`, in radio ticks.
@@ -1704,29 +1869,28 @@ static uint64_t rx_next_arm(const struct rstx_core *core, uint64_t tx_lead)
  *        frame a buffer accepts.
  *
  * The on-air duration of the part of a received PPDU that follows the
- * PTA, for the largest complete on-air PSDU a PacketBuffer accepts whose
- * `room` behind the RAL's `bufferSpaceMargin` is given: that room,
- * bounded while security is on by the PHY's maximum less the MIC
- * (rstx_core_rx_psdu_bound), the MIC of `coreMicSize` octets the frame
- * carries behind it there, and the octets the PHY airs after both that
- * the PSDU does not count. A CorePacket's room is
- * `L + max_data_len + F`, so the figure is the CorePacket's own. It is
- * every reception's `frame_timeout` and the frame half of what a
- * discovery window holds past its late edge. The rate and what the PHY
- * airs after the complete on-air PSDU are the RAL's `phyOctetDuration`
- * and `phyTrailerDuration` as it served them when Core was initialised.
- * A RAL serving neither makes the value 0, the RAL's ignore value, and a
- * reception there is bounded by the frame the radio reports ending.
+ * PTA, for the largest frame a PacketBuffer accepts whose `room` behind
+ * the RAL's `bufferSpaceMargin` is given, as Core's own attributes reckon
+ * it: that room, bounded while security is on by `rsduMaxLength` less
+ * the MIC (rstx_core_rx_rsdu_bound), and the MIC of `coreMicSize` octets
+ * the frame carries behind it there, each at `coreOctetDuration`, and
+ * `coreTrailerDuration` behind them. A CorePacket's room is
+ * `L + max_data_len`, so the figure is the CorePacket's own, for the
+ * largest header its frames carry. Increased by `phyRxRmarkerOffset`, it
+ * is the frame half of what a discovery window holds past its late edge
+ * (rx_late_hold); a reception's own
+ * `frame_timeout` is the RAL's answer for the RSDU it declared
+ * (submit_entry), which on a RAL whose airtime grows by
+ * `coreOctetDuration` per octet is no longer than this.
  *
  * @param core The Core instance.
  * @param room The octets the PacketBuffer holds behind the RAL's
  *             `bufferSpaceMargin`.
- * @return The duration in radio ticks, 0 where the RAL serves neither rate nor
- *         trailer.
+ * @return The duration in radio ticks.
  */
 static uint64_t rx_frame_air(const struct rstx_core *core, uint32_t room)
 {
-	uint32_t octets = rstx_core_rx_psdu_bound(core, room);
+	uint32_t octets = rstx_core_rx_rsdu_bound(core, room);
 
 	if (core->security_enabled) {
 		/* The MIC that follows the payload is `coreMicSize` octets
@@ -1736,26 +1900,68 @@ static uint64_t rx_frame_air(const struct rstx_core *core, uint32_t room)
 	return (uint64_t)octets * core->octet_air + core->trailer_air;
 }
 
+static bool ral_airtime_read(struct rstx_core *core, uint16_t rsdu_length,
+			     bool protected_frame, uint64_t *duration);
+
+static bool ral_attr_read(struct rstx_core *core,
+			  enum rstx_ral_conf_attr attribute,
+			  rstx_ral_conf_value_t *value);
+
+/**
+ * @brief Read the RAL's calibration-dependent quantities again.
+ *
+ * `phyTxRmarkerOffset`, `phyRxRmarkerOffset`, and `phyDetectionInterval`,
+ * which counts the stored `phyRxRmarkerOffset`, are calibrations the
+ * layer above may write after Core is initialised, so Core reads them
+ * again on each pass
+ * of its dispatch, before it judges an action's sleep window and range
+ * and submits it, the RAL having no command outstanding there, where it
+ * follows a moved sleep window, and where coreRxRmarkerOffset,
+ * coreDetectionInterval or coreActionLead is read. A read the RAL
+ * refuses - it is refused while
+ * the RAL is ACTIVE, as a write of either offset is - leaves the value
+ * read last, which is then current: it was read at the dispatch pass that
+ * submitted the command that made the RAL ACTIVE.
+ *
+ * @param core The Core instance.
+ */
+void rstx_core_calibration_refresh(struct rstx_core *core)
+{
+	rstx_ral_conf_value_t v;
+
+	if (ral_attr_read(core, RSTX_RAL_ATTR_PHY_DETECTION_INTERVAL, &v)) {
+		core->rx_detect = v;
+	}
+	if (ral_attr_read(core, RSTX_RAL_ATTR_PHY_RX_RMARKER_OFFSET, &v)) {
+		core->rx_rmarker = v;
+	}
+	if (ral_attr_read(core, RSTX_RAL_ATTR_PHY_TX_RMARKER_OFFSET, &v)) {
+		core->tx_rmarker = v;
+	}
+}
+
 /**
  * @brief What a reception holds past its window's late edge.
  *
  * What a reception holds past its window's late edge: the conclusion of
  * an empty window, which is the platform's detection interval, or the
- * whole of the largest frame the window can deliver, whichever is
- * longer. A discovery window's late edge is placed so this falls inside
- * the slot, and a guarded window's drift term is held so it does: the
- * reception a slot contains runs to the later of the two.
+ * whole of the largest frame the window can deliver and the
+ * `phyRxRmarkerOffset` by which a reception that receives a frame ends
+ * after the frame's end on air, whichever is longer. A discovery
+ * window's late edge is placed so this falls inside the slot, and a
+ * guarded window's drift term is held so it does: the reception a slot
+ * contains runs to the later of the two.
  *
  * @param core The Core instance.
  * @param room The octets the PacketBuffer holds behind the RAL's
  *             `bufferSpaceMargin`.
- * @return The longer of the detection interval and the largest frame's airtime,
- *         in radio ticks.
+ * @return The longer of the detection interval and the largest frame's airtime
+ *         increased by the receive offset, in radio ticks.
  */
 static uint64_t rx_late_hold(const struct rstx_core *core, uint32_t room)
 {
 	uint64_t detect = core->rx_detect;
-	uint64_t air = rx_frame_air(core, room);
+	uint64_t air = rx_frame_air(core, room) + (uint64_t)core->rx_rmarker;
 
 	return air > detect ? air : detect;
 }
@@ -1916,7 +2122,7 @@ uint64_t rstx_core_scan_blind_ticks(const struct rstx_core *core,
 				    uint32_t slot_tu, uint16_t max_data_len)
 {
 	uint64_t slot_ticks = (uint64_t)slot_tu * core->tu_size;
-	uint32_t room = rstx_core_packet_room(core, max_data_len);
+	uint32_t room = rstx_core_packet_room(max_data_len);
 	uint64_t tx_lead = core_tx_lead(core);
 	uint64_t covered = (uint64_t)core->rx_guard +
 			   rx_window_span(core, true, slot_ticks, 0u, tx_lead,
@@ -1926,14 +2132,14 @@ uint64_t rstx_core_scan_blind_ticks(const struct rstx_core *core,
 }
 
 /*
- * The airtime every reception into a CorePacket of `max_data_len` is
- * armed with as its `frame_timeout`, served from the function that arms
- * it rather than restated.
+ * The airtime of the largest frame a CorePacket of `max_data_len`
+ * accepts, served from the function a discovery window's hold is
+ * reckoned with rather than restated.
  */
 uint64_t rstx_core_rx_frame_air_ticks(const struct rstx_core *core,
 				      uint16_t max_data_len)
 {
-	return rx_frame_air(core, rstx_core_packet_room(core, max_data_len));
+	return rx_frame_air(core, rstx_core_packet_room(max_data_len));
 }
 
 /*
@@ -2002,8 +2208,9 @@ static uint64_t rx_elapsed_sys(const struct rstx_core *core,
 	 * wraparound period and the age is bounded by nothing so short;
 	 * the offset is a radio difference because the entry retains
 	 * `target_radio` and a synchronization moves it with the grid,
-	 * and on the 64-bit counter both ports declare that offset
-	 * stays far inside the half period.
+	 * and the caller takes it in the period of the counter that the
+	 * PTA's system instant names, so an offset of half a period or
+	 * more keeps its sign.
 	 */
 
 	if (!core->confirm_valid) {
@@ -2037,18 +2244,42 @@ static uint64_t rx_drift_ticks(const struct rstx_core *core,
 			       uint64_t elapsed_sys)
 {
 	uint64_t max_w = rstx_core_rx_guard_max(core);
+	uint64_t ppb = core->sys_accuracy_ppb;
 	uint64_t rad;
+	uint64_t rad_hi;
+	uint64_t rad_lo;
+	uint64_t term;
+	uint64_t part;
 
-	if (core->sys_accuracy_ppb == 0u || elapsed_sys == 0u) {
+	if (ppb == 0u || elapsed_sys == 0u) {
 		return 0u;
 	}
 	rad = rstx_core_age_radio(core, elapsed_sys);
-	if (rad >= (UINT64_MAX - (RSTX_CORE_PPB_ONE - 1ull)) / core->sys_accuracy_ppb) {
+	/* The term is the ceiling of rad * ppb / 10^9, taken a billion
+	 * radio ticks at a time - rad_hi whole billions times the bound
+	 * exactly, the remainder times the bound's whole billions exactly,
+	 * and the remainder times the bound's remainder, under 10^18,
+	 * rounded up - so a product wider than 64 bits gives the term it
+	 * divides down to and only a TERM past the counter's bound is
+	 * held there. Each part is checked against that bound before it is
+	 * added, and two parts within it sum without wrapping. */
+	rad_hi = rad / RSTX_CORE_PPB_ONE;
+	rad_lo = rad % RSTX_CORE_PPB_ONE;
+	if (rad_hi != 0u && ppb > max_w / rad_hi) {
 		return max_w;
 	}
-	rad = (rad * (uint64_t)core->sys_accuracy_ppb + (RSTX_CORE_PPB_ONE - 1ull)) /
-	      RSTX_CORE_PPB_ONE;
-	return rad > max_w ? max_w : rad;
+	term = rad_hi * ppb;
+	part = ppb / RSTX_CORE_PPB_ONE;
+	if (rad_lo != 0u && part > max_w / rad_lo) {
+		return max_w;
+	}
+	term += rad_lo * part;
+	if (term > max_w) {
+		return max_w;
+	}
+	term += (rad_lo * (ppb % RSTX_CORE_PPB_ONE) + (RSTX_CORE_PPB_ONE - 1ull)) /
+		RSTX_CORE_PPB_ONE;
+	return term > max_w ? max_w : term;
 }
 
 /**
@@ -2063,8 +2294,9 @@ static uint64_t rx_drift_ticks(const struct rstx_core *core,
  * bounded here by the widest guard the radio counter admits
  * (rx_drift_ticks), and each edge then by the slot and, on the late side,
  * by the next slot's arm, which submit_entry keeps the reception clear
- * of; the offset, the guard and the longer of the frame and the detection
- * interval are what the layer above sizes the slot for.
+ * of; the offset, the guard and the longer of the frame with the receive
+ * offset behind it and the detection interval are what the layer above
+ * sizes the slot for.
  *
  * @param core The Core instance.
  * @param entry The action's schedule entry.
@@ -2091,12 +2323,18 @@ static uint64_t rx_action_drift(const struct rstx_core *core,
 		 */
 		return 0u;
 	}
+	/* The distance from TREF to the PTA in the period of the radio
+	 * counter the PTA lies in, which its system instant names: a
+	 * signed difference over the counter alone reads a PTA half a
+	 * period or more past TREF as lying before it. */
 	return rx_drift_ticks(core,
 			      rx_elapsed_sys(core,
-					     rstx_ral_compute_diff(
-						     core->tref_radio,
-						     entry->target_radio,
-						     core->radio_tick_width)));
+				      rstx_core_radio_diff_near(core,
+					      core->tref_radio,
+					      entry->target_radio,
+					      (int64_t)(entry_target_sys(core,
+							entry) -
+							core->tref_sys))));
 }
 
 /**
@@ -2155,11 +2393,12 @@ static uint64_t rx_early_term(struct rstx_core *core,
  * receive slot contains runs from the start on air of a PPDU whose PTA
  * is at `rx_min_at` - the RAL listens ahead of `rx_min_at` for its
  * headers, which the PHY airs for `phyPrePtaDuration` - to the later of
- * the end of the largest frame whose PTA is at `rx_max_at` and the
- * detection deadline one detection interval past it. So the early edge
- * has what the offset leaves ahead of the guard and those headers, and
- * the late edge what the slot leaves past the offset, the guard, the
- * longer of that frame's airtime and the detection interval
+ * `phyRxRmarkerOffset` past the end of the largest frame whose PTA is at
+ * `rx_max_at` and the detection deadline one detection interval past
+ * it. So the early edge has what the offset leaves ahead of the guard
+ * and those headers, and the late edge what the slot leaves past the
+ * offset, the guard, the longer of that frame's airtime increased by
+ * the receive offset and the detection interval
  * (rx_late_hold), and the part of the next slot's arm (rx_next_arm) that
  * slot's own offset does not cover: the next action's command is issued
  * at this reception's conclusion, and an arm the term took would be a
@@ -2265,9 +2504,7 @@ static uint32_t popcount32(uint32_t w)
  * has no endianness, and it is unsigned 32-bit arithmetic throughout,
  * which C defines exactly - the products wrap modulo 2^32 and the
  * shifts are of an unsigned by less than its width. There is no variant
- * of these five lines to diverge from, and the tests assert the
- * channels this produces as literal values, so a platform on which it
- * did differ would fail them rather than hop differently in silence.
+ * of these five lines to diverge from.
  *
  * @param h The value to mix.
  * @return The mixed value.
@@ -2378,12 +2615,12 @@ static uint32_t hop_channel(const struct rstx_core *core,
  *
  * Step 4 of the transmit procedure: declare the partition of the frame
  * this transmission is about to send, at
- * `psdu_length = H + data_len + F`, before anything of it is written.
+ * `rsdu_length = H + data_len`, before anything of it is written.
  * The length is the frame's and not the buffer's capacity, because the
  * declared length fixes where the third region ends and every
  * region-relative address is translated through the partition standing
  * at the time, so a declaration left at the capacity would answer a
- * client for octets the frame does not reach. The longest PSDU it
+ * client for octets the frame does not reach. The longest RSDU it
  * accepts is what a RECEPTION declares, at its submission, for the
  * opposite reason: there the length is the reception's to discover.
  * Returns 0, or nonzero where the RAL refused the declaration, which
@@ -2397,19 +2634,18 @@ static uint32_t hop_channel(const struct rstx_core *core,
 static int tx_declare(struct rstx_core *core, struct rstx_core_entry *entry,
 		      uint16_t hdr)
 {
-	uint32_t psdu_length = (uint32_t)hdr + entry->packet->data_len +
-			       rstx_core_psdu_fcs_len(core);
+	uint32_t rsdu_length = (uint32_t)hdr + entry->packet->data_len;
 	bool secured;
 
 	/* A length past what the parameter carries is passed as the
 	 * largest value it does, which no buffer's fit admits, so the RAL
 	 * refuses it as it would the length itself rather than accept the
 	 * short one a wrap would leave. */
-	if (psdu_length > UINT16_MAX) {
-		psdu_length = UINT16_MAX;
+	if (rsdu_length > UINT16_MAX) {
+		rsdu_length = UINT16_MAX;
 	}
 	if (!rstx_core_regions_declare_tx(core, entry->packet->pb,
-					  (uint16_t)psdu_length, hdr,
+					  (uint16_t)rsdu_length, hdr,
 					  &secured)) {
 		return -1;
 	}
@@ -2420,11 +2656,12 @@ static int tx_declare(struct rstx_core *core, struct rstx_core_entry *entry,
 /**
  * @brief Report the frame a transmission's header was written into as touched.
  *
- * Step 5's report: the PSDU the header was just written into is touched
+ * Step 5's report: the RSDU the header was just written into is touched
  * over `from = 0` to `to = H + data_len`, at acceptance, as one command
  * per region the span crosses, each naming its region and addressed
- * inside it. Returns 0, or nonzero where the RAL refused a marking,
- * which concludes the action.
+ * inside it, the header's region first. Core continues only once every
+ * marking has succeeded: returns 0, or nonzero where the RAL refused one,
+ * which fails the marking of the whole span and concludes the action.
  *
  * A transmission adopts the content of every range nobody reported as
  * modified (ral-execution-service.md's reuse rule), and the upper layer
@@ -2433,8 +2670,9 @@ static int tx_declare(struct rstx_core *core, struct rstx_core_entry *entry,
  * above wrote, so it reports the whole frame content, split at the
  * partition's own boundary: naming the region is how a client states what
  * protection the octets require, and an unsplit range would claim the
- * encrypted ones need none. Nothing of the frame is written afterwards,
- * so nothing later is marked. A GPPB answers as a validated no-op.
+ * encrypted ones need none. Nothing of the frame is written afterwards
+ * but an unprotected frame's TFC, which tx_renumber reports itself. A
+ * GPPB answers as a validated no-op.
  *
  * @param core The Core instance.
  * @param entry The action's schedule entry.
@@ -2444,11 +2682,9 @@ static int tx_mark(struct rstx_core *core, struct rstx_core_entry *entry)
 {
 	struct rstx_ral_packet_buffer *pb = entry->packet->pb;
 	uint16_t clear = hdr_clear(pb);
-	/* The frame content, which ends short of a frame check sequence
-	 * the PHY counts inside its PSDU: its octets are the RAL's to
-	 * compute, so Core reports no content of them. */
-	uint16_t extent = (uint16_t)(pb->psdu_length -
-				     rstx_core_psdu_fcs_len(core));
+	/* The frame content, which is the whole RSDU: it carries no frame
+	 * check sequence. */
+	uint16_t extent = pb->rsdu_length;
 	int ret;
 
 	if (clear > extent) {
@@ -2475,8 +2711,9 @@ static int tx_mark(struct rstx_core *core, struct rstx_core_entry *entry)
  *
  * Put the radio on this action's channel, at the one instant a client
  * has: the RAL is `IDLE` here, because Core holds at most one command
- * outstanding and this one is not yet submitted, so the write is served
- * and the next operation armed is the one that carries it.
+ * outstanding and this one is not yet submitted, or in `SLEEP` after a
+ * refused wake, which admits the write, so the write is served and the
+ * next operation armed is the one that carries it.
  *
  * The outcome is checked, and a refused write fails the action rather
  * than airing it on whatever channel the radio was left on. The only
@@ -2512,26 +2749,72 @@ static int hop_apply(struct rstx_core *core, struct rstx_core_entry *entry)
 }
 
 /**
- * @brief The TFC of the timeframe a reception is scheduled in, as Core numbers
+ * @brief The TFC of the timeframe an action is scheduled in, as Core numbers
  *        it now.
  *
- * The TFC of the timeframe a reception is scheduled in, as Core numbers
+ * The TFC of the timeframe an action is scheduled in, as Core numbers
  * that timeframe now: the TFC of the most recently scheduled timeframe
- * less the timeframes scheduled since the reception's own, modulo 2^32.
- * A synchronization sets the TFC of the frame's timeframe and with it
- * the numbering of every timeframe after it, so a reception queued
- * across one takes the number it gives wherever the number is read.
+ * less the timeframes scheduled since the action's own, modulo 2^32.
+ * A synchronization sets the TFC of the frame's timeframe, the most
+ * recently scheduled one, and the timeframes before it are numbered back
+ * from it, so an action queued across one takes the number it gives
+ * wherever the number is read.
  *
  * @param core The Core instance.
- * @param entry The reception's schedule entry.
+ * @param entry The action's schedule entry.
  * @return The TFC, modulo 2^32.
  */
-static uint64_t rx_timeframe_tfc(const struct rstx_core *core,
-				 const struct rstx_core_entry *entry)
+static uint64_t entry_timeframe_tfc(const struct rstx_core *core,
+				    const struct rstx_core_entry *entry)
 {
 	return (core->tf_counter - (uint64_t)(uint32_t)(core->tf_gen -
 							entry->tf_gen)) &
 	       (RSTX_CORE_TFC_LIMIT - 1u);
+}
+
+/**
+ * @brief Number an unprotected transmission's TFC as the timeframe it is sent
+ *        in, before its command is issued.
+ *
+ * The TFC of a frame is the number of the timeframe in which it is sent,
+ * and a synchronization accepted after the frame sets the number of that
+ * timeframe. An unprotected frame's header is the caller's to rewrite
+ * until its RSDU is committed with its command, so before the command is
+ * issued Core takes the TFC of the frame's timeframe as it numbers that
+ * timeframe now, writes it into the `TFC` field where the header carries
+ * one, and reports those octets touched in the header's region. The
+ * channel is selected from the same number. A protected frame's header
+ * and nonce are fixed at its acceptance and are not renumbered, and an
+ * unprotected frame whose command is issued is the RAL's and keeps the
+ * number it was committed with. Returns
+ * 0, or nonzero where the RAL refused the report, which concludes the
+ * action as a refused submission does.
+ *
+ * @param core The Core instance.
+ * @param entry The transmission's schedule entry.
+ * @return 0, or nonzero where the RAL refused the report.
+ */
+static int tx_renumber(struct rstx_core *core, struct rstx_core_entry *entry)
+{
+	struct rstx_ral_packet_buffer *pb = entry->packet->pb;
+	uint64_t tfc = entry_timeframe_tfc(core, entry);
+	struct hdr_layout lay;
+	uint16_t fc;
+
+	if (tfc == entry->tfc) {
+		return 0;
+	}
+	entry->tfc = tfc;
+	fc = (uint16_t)pb->rsdu[0] | (uint16_t)((uint16_t)pb->rsdu[1] << 8); /* bare: shift 8 */
+	hdr_walk(fc, &lay);
+	if (lay.tfc_off == 0u) {
+		return 0;
+	}
+	(void)put_le(pb->rsdu, lay.tfc_off, tfc, RSTX_CORE_HDR_TFC_LEN);
+	return rstx_ral_buffer_mark_touched(core->ral, pb, hdr_region(pb),
+					    lay.tfc_off,
+					    (uint16_t)(lay.tfc_off +
+						       RSTX_CORE_HDR_TFC_LEN));
 }
 
 /**
@@ -2565,32 +2848,68 @@ static void submit_mark(struct rstx_core *core, struct rstx_core_entry *entry,
 	core->ral_busy = submitted;
 }
 
+static int range_hold(struct rstx_core *core, struct rstx_core_entry *entry,
+		      uint64_t reach);
+
 /**
  * @brief Submit an action's RAL command.
  *
  * @param core The Core instance.
  * @param entry The action's schedule entry.
- * @return 0, or nonzero where the action could not be submitted and concludes.
+ * @return 0, 1 where the action is held until the RAL can tell its radio
+ *         time ahead, or -1 where it could not be submitted and concludes.
  */
 static int submit_entry(struct rstx_core *core, struct rstx_core_entry *entry)
 {
 	bool secured;
+	int hold;
 
 	/* A RAL in SLEEP is woken before anything is submitted to it
-	 * (transmit step 6 and receive step 2), and a wake it refuses
-	 * concludes the action with nothing submitted. */
-	if (rstx_core_ral_awake(core) != 0) {
+	 * (transmit step 6 and receive step 2). A wake it refuses leaves it
+	 * in SLEEP, where it refuses the pairing read below, and that
+	 * refusal concludes the action with no scheduling command issued. */
+	(void)rstx_core_ral_awake(core);
+	/*
+	 * A protected reception's partition is the header the
+	 * `frame_control` it was given describes, and a malformed one
+	 * describes no header Core would admit: its declaration fails, so
+	 * the reception concludes ERROR_RX_FAILED unscheduled. Judged once
+	 * the wake is issued, as receive step 2 wakes the RAL before step 3
+	 * declares, and before the channel write and the pairing this
+	 * function makes, so the refusal writes no channel and declares
+	 * nothing; a wake, and the pairing that follows it or that the
+	 * sleep hold made, precede it. A
+	 * reception given no `frame_control` is not judged, and an
+	 * unprotected one's partition does not read it.
+	 */
+	if (entry->kind == RSTX_CORE_ENTRY_RX && core->security_enabled &&
+	    entry->rx_has_frame_control &&
+	    fc_format(entry->frame_control) != 0) {
 		return -1;
 	}
 	/* A reception's channel is selected from the TFC of its timeframe
 	 * as Core numbers that timeframe now, and a nonce committed with
 	 * the command is built from the same; where the nonce is built
 	 * and the header checked later, the hold and the TFC are read
-	 * again there (on_rx_data, on_rx_end). */
+	 * again there (on_rx_data, on_rx_end). An unprotected
+	 * transmission's TFC is numbered the same way, in its header and
+	 * for its channel, and a protected one keeps the TFC it was
+	 * accepted with. */
 	if (entry->kind == RSTX_CORE_ENTRY_RX) {
-		entry->tfc = rx_timeframe_tfc(core, entry);
+		entry->tfc = entry_timeframe_tfc(core, entry);
+	} else if (!entry->secured && tx_renumber(core, entry) != 0) {
+		return -1;
 	}
 	if (hop_apply(core, entry) != 0) {
+		return -1;
+	}
+	/* The action's RAL command carries radio time derived from TREF, so
+	 * TREF is paired since the RAL last left SLEEP before it is issued,
+	 * and the action's instants are those of the most recent pairing,
+	 * computed at its acceptance or since. Where Core cannot make that
+	 * pairing it issues no radio time, and the action concludes with
+	 * nothing submitted. */
+	if (rstx_core_tref_pair(core) != 0) {
 		return -1;
 	}
 	if (entry->kind == RSTX_CORE_ENTRY_TX) {
@@ -2615,6 +2934,10 @@ static int submit_entry(struct rstx_core *core, struct rstx_core_entry *entry)
 			       RSTX_RAL_CRYPTO_NONCE_LEN);
 			params.nonce = core->op_nonce;
 		}
+		hold = range_hold(core, entry, 0u);
+		if (hold != 0) {
+			return hold;
+		}
 		submit_mark(core, entry, true);
 		if (rstx_ral_tx_schedule(core->ral, &params) != 0) {
 			submit_mark(core, entry, false);
@@ -2626,19 +2949,35 @@ static int submit_entry(struct rstx_core *core, struct rstx_core_entry *entry)
 	/*
 	 * Before it issues `RAL_Rx_Schedule_Command`, Core declares the
 	 * partition of the CorePacket's PacketBuffer: the unsecured one
-	 * at the largest PSDU the buffer accepts, or while protection is
+	 * at the largest RSDU the buffer accepts, or while protection is
 	 * on the header `frame_control` describes authenticated and
-	 * `H + max_data_len + F` in all. Per action rather than left
+	 * `H + max_data_len` in all. Per action rather than left
 	 * standing from the create: a transmission from the same
 	 * CorePacket declares its own frame, so the partition a reception
 	 * needs is not the one it would find. A declaration the RAL
 	 * refuses fails the reception, which is not scheduled.
 	 */
 	struct hdr_layout expect;
+	uint16_t rx_rsdu_length;
+	uint64_t frame_timeout;
 
 	hdr_walk(entry->frame_control, &expect);
 	if (!rstx_core_regions_declare_rx(core, entry->packet, expect.size,
-					  &secured)) {
+					  &secured, &rx_rsdu_length)) {
+		return -1;
+	}
+	/*
+	 * The `frame_timeout` is the on-air duration past the PTA of the
+	 * largest PPDU the declaration accepts - an RSDU of the
+	 * `rsdu_length` just declared, the MIC where the declaration is
+	 * protected, and the FCS - which is what RAL_Time_Airtime_Command
+	 * answers for that length, asked once the declaration has
+	 * succeeded. A RAL that does not answer it SUCCESS leaves the
+	 * reception without one, and the reception is not scheduled, as a
+	 * declaration the RAL refuses is not.
+	 */
+	if (!ral_airtime_read(core, rx_rsdu_length, secured,
+			      &frame_timeout)) {
 		return -1;
 	}
 
@@ -2672,14 +3011,12 @@ static int submit_entry(struct rstx_core *core, struct rstx_core_entry *entry)
 				rx_early),
 		.rx_max_at = rstx_core_mask_radio(core,
 				entry->target_radio + rx_span),
-		/* The on-air duration of the part of the PPDU that follows
-		 * the PTA, for the largest complete on-air PSDU the
-		 * PacketBuffer accepts, the MIC included where the frame is
-		 * protected, for every reception whatever its window: a frame
-		 * whose PTA is at `rx_max_at` is then received complete. */
-		.frame_timeout = rx_frame_air(core, room),
+		/* The airtime the RAL answered above, for every reception
+		 * whatever its window: a frame whose PTA is at `rx_max_at` is
+		 * then received complete. */
+		.frame_timeout = frame_timeout,
 		.scan = false,
-		.psdu_trigger_count = 0,
+		.rsdu_trigger_count = 0,
 	};
 	/* The header's last octet: the one trigger index a protected
 	 * reception requests. The RAL copies the set during the call. */
@@ -2703,6 +3040,7 @@ static int submit_entry(struct rstx_core *core, struct rstx_core_entry *entry)
 	 * requests no trigger index: nothing of its frame is read before it
 	 * concludes.
 	 */
+	entry->rx_early = rx_early;
 	entry->secured = secured;
 	entry->refused = false;
 	entry->rx_own_time = secured && core->tfc_held;
@@ -2718,9 +3056,13 @@ static int submit_entry(struct rstx_core *core, struct rstx_core_entry *entry)
 		if (!entry->rx_implicit) {
 			header_last = (uint16_t)(hdr_clear(entry->packet->pb) -
 						 1u);
-			params.psdu_trigger_indexes = &header_last;
-			params.psdu_trigger_count = 1;
+			params.rsdu_trigger_indexes = &header_last;
+			params.rsdu_trigger_count = 1;
 		}
+	}
+	hold = range_hold(core, entry, rx_early);
+	if (hold != 0) {
+		return hold;
 	}
 	submit_mark(core, entry, true);
 	if (rstx_ral_rx_schedule(core->ral, &params) != 0) {
@@ -2737,9 +3079,8 @@ static int submit_entry(struct rstx_core *core, struct rstx_core_entry *entry)
  * wakes it at W, the latest system tick that still leaves the action's
  * RAL command its target: the window's end or the instant the command
  * reaches back to (a transmission's lead, a reception's early edge),
- * whichever is earlier, less `radioWakeupTime`, `radioSchedulingLead`
- * and the delivery the binding declares for its alarm, and one system
- * tick more where the binding declares no integer ratio
+ * whichever is earlier, less `wakeupDuration`, `radioSchedulingLead`
+ * and the delivery the binding declares for its alarm
  * (sleep_wake_instant). The only instants Core can act at are its
  * commands and the RAL's events, so the two in between - the window's
  * start and W - come from the wake alarm the binding offers on the
@@ -2755,6 +3096,11 @@ enum {
 	SLEEP_NONE = 0,
 	SLEEP_WAIT_START = 1,
 	SLEEP_ASLEEP = 2,
+	/* The window's radio woken for a skip without the permission, its
+	 * action still held to W. */
+	SLEEP_WOKEN = 3,
+	/* No window: the action is held until its target is in range. */
+	SLEEP_WAIT_RANGE = 4,
 };
 
 static void dispatch(struct rstx_core *core);
@@ -2767,7 +3113,8 @@ static void dispatch(struct rstx_core *core);
  * slot's does: an entry that has not run to completion cannot be
  * removed to make room for a new one. The entry is read in place and
  * what the end event needs is taken before it is emitted, since a
- * client answering it may move the ring.
+ * client answering it may schedule again, and an intake may retire the
+ * entry and hand its slot to another.
  *
  * @param core The Core instance.
  * @param idx The action's index among the upcoming entries.
@@ -2779,7 +3126,7 @@ static void conclude_refused(struct rstx_core *core, uint8_t idx)
 	bool rx = entry->kind == RSTX_CORE_ENTRY_RX;
 
 	if (rx) {
-		retain_rx(core, entry, 0, &(struct rx_time_fields){ 0 });
+		retain_rx(core, entry, 0, &(struct rx_time_fields){ 0 }, false);
 	}
 	up_conclude(core, idx);
 	if (rx) {
@@ -2809,18 +3156,6 @@ static uint64_t rad_to_sys_ceil(const struct rstx_core *core, uint64_t ticks)
 		return (ticks + core->rad_per_sys - 1u) / core->rad_per_sys;
 	}
 	return ticks / r * f + ((ticks % r) * f + r - 1u) / r;
-}
-
-/*
- * The transmit intake's lead in system ticks, the transmit calibration
- * Core read at initialisation in it (`core_tx_lead`), and rounded up for
- * the reason the conversion above rounds: an instant this many ticks
- * ahead lies at least the lead ahead.
- */
-rstx_system_instant_t rstx_core_tx_lead_sys(const struct rstx_core *core)
-{
-	return (rstx_system_instant_t)rad_to_sys_ceil(core,
-						      core_tx_lead(core));
 }
 
 /**
@@ -2860,23 +3195,84 @@ static rstx_system_instant_t sleep_wake_instant(struct rstx_core *core,
 	/*
 	 * Earlier still by the interval the binding declares its alarm's
 	 * call may follow the instant it is armed for, since the wake is
-	 * issued from that call; and by one more tick where the binding
-	 * declares no integer ratio, since the window's end is then
-	 * expressed through a TREF that may lie up to half a tick after
-	 * its radio instant (grid_sys). W then falls no later than the
+	 * issued from that call. The window's end is a floor of TREF's
+	 * system instant and the span (grid_sys), and the action is
+	 * submitted only after TREF is paired again on the wake, which
+	 * places TREF's radio time no earlier than the start of its system
+	 * tick (rstx_core_tref_pair), so W falls no later than the radio
 	 * instant it is computed for on either path.
 	 */
 	return entry->sleep_e_sys -
 	       (rstx_system_instant_t)rad_to_sys_ceil(core, lag) -
-	       (rstx_system_instant_t)core->port->alarm_delivery_ticks -
-	       (rstx_system_instant_t)(core->rad_per_sys == 0u ? 1u : 0u);
+	       (rstx_system_instant_t)core->port->alarm_delivery_ticks;
+}
+
+/** System ticks TREF's system tick can lie before its radio instant on
+ * the frequency quotient, a tick and a half rounded up (sleep_start_instant).
+ */
+#define RSTX_CORE_TREF_TICK_LEAD_SYS 2u
+
+/**
+ * @brief The system tick a sleep window begins at, predicted.
+ *
+ * The first system tick that begins no earlier than the window's start
+ * on the slot grid, at the nominal ratio of the two clocks: what Core
+ * takes the start at where the RAL is in `SLEEP` and serves no radio
+ * time to read it from, which a radio clock deviating from the system
+ * clock since the last pair moves. Where the RAL is awake Core reads
+ * the start from its radio time instead (sleep_hold). The start is
+ * taken from its radio instant through TREF as the
+ * reference stands when Core asks, in the period of the counter its
+ * floor in system time names. With an integer number of radio ticks per
+ * system tick each tick begins at a radio instant the epoch-aligned
+ * ratio names (rstx_core_sys_tick_anchor), so the tick is exact. On the
+ * frequency quotient TREF's system tick lies up to a tick and a half
+ * before its radio instant - a pair's reading anywhere inside the tick
+ * it is paired with, and the tick nearest the extrapolation from it -
+ * so the window's start through TREF rounded up is taken two ticks
+ * later.
+ *
+ * @param core The Core instance.
+ * @param entry The action's schedule entry.
+ * @return The system tick.
+ */
+static rstx_system_instant_t sleep_start_instant(const struct rstx_core *core,
+						 const struct rstx_core_entry *entry)
+{
+	int64_t x = rstx_core_radio_diff_near(core, core->tref_radio,
+			entry->sleep_s_radio,
+			(int64_t)(entry->sleep_s_sys - core->tref_sys));
+	uint64_t u;
+	int64_t up;
+
+	if (core->rad_per_sys != 0u) {
+		int64_t d = x + rstx_ral_compute_diff(
+			rstx_core_mask_radio(core,
+				(uint64_t)core->tref_sys * core->rad_per_sys),
+			core->tref_radio, core->radio_tick_width);
+
+		return core->tref_sys - (rstx_system_instant_t)
+			rstx_core_floordiv(-d, (int64_t)core->rad_per_sys);
+	}
+	if (x >= 0) {
+		up = (int64_t)rad_to_sys_ceil(core, (uint64_t)x);
+	} else {
+		u = (uint64_t)(-x);
+		up = -(int64_t)(u / core->radio_freq_hz *
+				core->port->system_time_freq_hz +
+				u % core->radio_freq_hz *
+				core->port->system_time_freq_hz /
+				core->radio_freq_hz);
+	}
+	return core->tref_sys + (rstx_system_instant_t)up +
+	       RSTX_CORE_TREF_TICK_LEAD_SYS;
 }
 
 /**
  * @brief Put the RAL in SLEEP for Core's own sleep window.
  *
- * Core's own SLEEP command, its outcome captured, and the sleep's start
- * recorded the way a client's is.
+ * Core's own SLEEP command, its outcome captured, and TREF's pairing
+ * cleared as a client's sleep clears it.
  *
  * @param core The Core instance.
  * @return 0, or -EIO where the RAL refused the sleep.
@@ -2906,8 +3302,26 @@ static void sleep_alarm(void *arg)
 	struct rstx_core_event evt = { .id = RSTX_CORE_EVT_WAKEUP };
 	int idx;
 
-	if (core->sleep_state == SLEEP_WAIT_START) {
-		/* The window has begun: dispatch takes the sleep. */
+	if (core->sleep_state == SLEEP_WAIT_RANGE) {
+		/* The held action's target has come in range: dispatch
+		 * submits it. */
+		core->sleep_state = SLEEP_NONE;
+		dispatch(core);
+		return;
+	}
+	if (core->sleep_state == SLEEP_WAIT_START ||
+	    core->sleep_state == SLEEP_WOKEN) {
+		/* The window has begun: dispatch takes the sleep. Or W has
+		 * come for a radio already woken: dispatch submits the
+		 * action, no wake executing it. */
+		if (core->sleep_state == SLEEP_WOKEN) {
+			int idx = up_first_action(core);
+
+			if (idx >= 0) {
+				rstx_core_up_at(core, (uint8_t)idx)->has_sleep =
+					false;
+			}
+		}
 		core->sleep_state = SLEEP_NONE;
 		dispatch(core);
 		return;
@@ -2953,32 +3367,60 @@ static bool sleep_hold(struct rstx_core *core, struct rstx_core_entry *entry)
 {
 	const struct rstx_core_port *port = core->port;
 	rstx_system_instant_t now;
+	rstx_system_instant_t start;
 	rstx_system_instant_t w;
 	bool adopted;
 
+	/* A window being waited for or slept holds the action; no intake
+	 * wakes the RAL inside it to read radio time. */
 	if (core->sleep_state != SLEEP_NONE &&
 	    core->sleep_handle == entry->handle) {
-		if (core->sleep_state == SLEEP_WAIT_START ||
-		    ral_asleep(core)) {
-			return true;
-		}
-		/* An intake woke the RAL to read radio time. That wake is
-		 * not the one the window is slept for and carries no
-		 * event; the sleep is taken again while the window lasts. */
-		port->alarm_cancel(port);
-		core->sleep_state = SLEEP_NONE;
+		return true;
 	}
 	if (port->alarm_set == NULL) {
 		goto no_sleep;
 	}
 	w = sleep_wake_instant(core, entry);
 	now = rstx_core_system_now(core);
-	if ((int64_t)(w - entry->sleep_s_sys) <= 0 ||
-	    (int64_t)(w - now) <= 0) {
+	/*
+	 * Whether the window has begun, and the instant Core takes it at,
+	 * now where it has. Where the RAL is awake Core reads
+	 * its radio time and takes the window as begun once that time has
+	 * reached the window's start on the slot grid, so a skip without
+	 * the permission before the window is never slept, whatever the
+	 * radio clock's rate against the system clock; otherwise it holds
+	 * the action on the alarm, armed for the remainder converted at the
+	 * nominal ratio and rounded up, and reads again there. A window
+	 * whose W does not fall after that instant is not slept - one too
+	 * short to sleep and wake in, and one whose W has passed - and nor
+	 * is one whose radio time the RAL does not serve. A RAL in `SLEEP`
+	 * has no radio time to read, and the window's start is taken at the
+	 * system tick sleep_start_instant() gives.
+	 */
+	if (!rstx_core_ral_asleep(core)) {
+		rstx_ral_instant_t radio_now;
+		int64_t rem;
+
+		if (rstx_core_tref_pair(core) != 0 ||
+		    rstx_core_radio_now(core, &radio_now) != 0) {
+			goto no_sleep;
+		}
+		rem = rstx_core_radio_diff_near(core, radio_now,
+				entry->sleep_s_radio,
+				(int64_t)(entry->sleep_s_sys - now));
+		start = (rem > 0) ? now + (rstx_system_instant_t)
+			rad_to_sys_ceil(core, (uint64_t)rem) : now;
+	} else {
+		start = sleep_start_instant(core, entry);
+		if ((int64_t)(start - now) < 0) {
+			start = now;
+		}
+	}
+	if ((int64_t)(w - start) <= 0) {
 		goto no_sleep;
 	}
-	if ((int64_t)(entry->sleep_s_sys - now) > 0) {
-		if (port->alarm_set(port, entry->sleep_s_sys, sleep_alarm,
+	if ((int64_t)(start - now) > 0) {
+		if (port->alarm_set(port, start, sleep_alarm,
 				    core) != 0) {
 			goto no_sleep;
 		}
@@ -2999,7 +3441,7 @@ static bool sleep_hold(struct rstx_core *core, struct rstx_core_entry *entry)
 	if (port->alarm_set(port, w, sleep_alarm, core) != 0) {
 		goto no_sleep;
 	}
-	adopted = ral_asleep(core);
+	adopted = rstx_core_ral_asleep(core);
 	if (!adopted && ral_sleep(core) != 0) {
 		port->alarm_cancel(port);
 		goto no_sleep;
@@ -3007,6 +3449,7 @@ static bool sleep_hold(struct rstx_core *core, struct rstx_core_entry *entry)
 	core->sleep_state = SLEEP_ASLEEP;
 	core->sleep_adopted = adopted;
 	core->sleep_handle = entry->handle;
+	core->sleep_w = w;
 	return true;
 
 no_sleep:
@@ -3015,23 +3458,142 @@ no_sleep:
 	return false;
 }
 
+/**
+ * @brief Whether an action's command waits until the RAL can tell its
+ *        radio time ahead.
+ *
+ * The RAL judges the radio time a schedule command names - `tx_at`,
+ * `rx_min_at` - against its own sample of the current radio time over
+ * the counter's width, so one half a period or more ahead is refused as
+ * in the past and one a period or more ahead names an instant a period
+ * early. Core measures that instant, the slot's target less @p reach,
+ * against the RAL's current radio time when it would issue the command,
+ * in the period of the counter the slot's system instant names, and
+ * issues the command at once wherever it lies less than half a period
+ * ahead. Otherwise it holds the action on its wake alarm, armed for the
+ * system tick at which the instant will, at the nominal ratio, lie less
+ * than half a period ahead, and measures again there, so a radio clock
+ * running slow of the system clock holds it once more for what is left.
+ * Where it would hold and the binding offers no alarm or refuses to arm
+ * it, or where half a period less one radio tick and less one system
+ * tick is shorter than `coreActionLead`, so no release can leave the
+ * command both in range and the lead the action needs, the action
+ * concludes with nothing issued.
+ *
+ * @param core The Core instance.
+ * @param entry The action's schedule entry.
+ * @param reach Radio ticks the command's instant lies before the
+ *        slot's target: 0 for `tx_at`, the early edge for `rx_min_at`.
+ * @return 0 where the command is issued now, 1 where the action is held,
+ *         -1 where it concludes.
+ */
+static int range_hold(struct rstx_core *core, struct rstx_core_entry *entry,
+		      uint64_t reach)
+{
+	const struct rstx_core_port *port = core->port;
+	rstx_system_instant_t now_sys;
+	rstx_ral_instant_t now;
+	int64_t half;
+	int64_t ahead;
+
+	if (core->radio_tick_width >= RSTX_CORE_INSTANT_BITS) {
+		return 0;
+	}
+	now_sys = rstx_core_system_now(core);
+	if (rstx_core_radio_now(core, &now) != 0) {
+		/* No radio time to measure against: the RAL judges it. */
+		return 0;
+	}
+	ahead = rstx_core_radio_diff_near(core, now, entry->target_radio,
+			(int64_t)(entry_target_sys(core, entry) - now_sys)) -
+		(int64_t)reach;
+	half = rstx_core_half_window(core);
+	if (ahead < half) {
+		return 0;
+	}
+	if (half - 1 - (int64_t)rstx_core_sys_tick_ticks(core) <
+	    (int64_t)rstx_core_action_lead(core) ||
+	    port->alarm_set == NULL ||
+	    port->alarm_set(port, now_sys + (rstx_system_instant_t)
+			    rad_to_sys_ceil(core,
+					    (uint64_t)(ahead - (half - 1))),
+			    sleep_alarm, core) != 0) {
+		return -1;
+	}
+	core->sleep_state = SLEEP_WAIT_RANGE;
+	core->sleep_handle = entry->handle;
+	return 1;
+}
+
+/**
+ * @brief Follow a window being slept to where a move of the grid put it.
+ *
+ * @param core The Core instance.
+ */
+static void sleep_moved(struct rstx_core *core)
+{
+	const struct rstx_core_port *port = core->port;
+	struct rstx_core_entry *entry;
+	rstx_system_instant_t w;
+	int idx = up_first_action(core);
+
+	if (idx < 0) {
+		return;
+	}
+	entry = rstx_core_up_at(core, (uint8_t)idx);
+	rstx_core_calibration_refresh(core);
+	w = sleep_wake_instant(core, entry);
+	if (w == core->sleep_w) {
+		return;
+	}
+	port->alarm_cancel(port);
+	if (core->sleep_state == SLEEP_ASLEEP &&
+	    (int64_t)(sleep_start_instant(core, entry) -
+		      rstx_core_system_now(core)) > 0) {
+		/* The moved window has not begun: the radio is woken and the
+		 * hold slept again from the moved start. A radio already woken
+		 * for a skip without the permission is held awake to the moved
+		 * W. */
+		core->sleep_state = SLEEP_NONE;
+		(void)rstx_core_ral_awake(core);
+		dispatch(core);
+		return;
+	}
+	core->sleep_w = w;
+	if ((int64_t)(w - rstx_core_system_now(core)) <= 0 ||
+	    port->alarm_set(port, w, sleep_alarm, core) != 0) {
+		sleep_alarm(core);
+	}
+}
+
 /*
- * The hold re-evaluated at the end of a command. A RAL an intake woke
- * to read radio time is slept again while the window lasts. A window
- * that has not begun waits on an alarm armed for its start as it
- * stood, and a reference a command established since moves the window
- * with the grid: the alarm is armed again for the start, and W, as the
- * command leaves them, and a window the move has begun is slept at
- * once.
+ * The hold re-evaluated at the end of a command. A window that has not
+ * begun waits on an alarm armed for its start as it stood, and a
+ * reference a command established since moves the window with the grid:
+ * the alarm is armed again for the start, and W, as the command leaves
+ * them, and a window the move has begun is slept at once. A window being
+ * slept that the move puts ahead again is woken, with no event, and
+ * slept from its moved start; one the move leaves begun is held to its
+ * moved W, the radio staying in SLEEP, since no command wakes it to
+ * read radio time.
  */
 void rstx_core_sleep_resume(struct rstx_core *core)
 {
+	/* An action held until its target is in range is judged again
+	 * from the grid as the command leaves it. */
+	if (core->sleep_state == SLEEP_WAIT_RANGE) {
+		core->port->alarm_cancel(core->port);
+		core->sleep_state = SLEEP_NONE;
+		dispatch(core);
+		return;
+	}
 	if (core->sleep_state == SLEEP_WAIT_START) {
 		core->port->alarm_cancel(core->port);
 		core->sleep_state = SLEEP_NONE;
 		dispatch(core);
-	} else if (core->sleep_state == SLEEP_ASLEEP && !ral_asleep(core)) {
-		dispatch(core);
+	} else if (core->sleep_state == SLEEP_ASLEEP ||
+		   core->sleep_state == SLEEP_WOKEN) {
+		sleep_moved(core);
 	}
 }
 
@@ -3083,6 +3645,7 @@ static void dispatch(struct rstx_core *core)
 	while (!core->ral_busy) {
 		int idx = up_first_action(core);
 		struct rstx_core_entry *entry;
+		int hold;
 
 		if (idx < 0) {
 			/* Only timeframe markers and concluded slots
@@ -3097,14 +3660,28 @@ static void dispatch(struct rstx_core *core)
 			 * and dispatches it afterwards (tx_prepare). */
 			break;
 		}
+		/* The calibrations the action is judged and sized with -
+		 * its sleep window's wake, its range, its window - are read
+		 * again, the RAL having no command outstanding here. */
+		rstx_core_calibration_refresh(core);
 		if (entry->has_sleep && sleep_hold(core, entry)) {
 			break;
 		}
-		if (submit_entry(core, entry) == 0) {
+		/* An action held until the RAL can tell its radio time
+		 * ahead waits on the alarm armed for it. */
+		if (core->sleep_state == SLEEP_WAIT_RANGE &&
+		    core->sleep_handle == entry->handle) {
+			break;
+		}
+		hold = submit_entry(core, entry);
+		if (hold == 0) {
 			/* The RAL command is outstanding, or it closed before
 			 * returning and its end event concluded the action,
 			 * which leaves the RAL free for the next one. */
 			continue;
+		}
+		if (hold > 0) {
+			break;
 		}
 
 		conclude_refused(core, (uint8_t)idx);
@@ -3142,14 +3719,12 @@ static void on_tx_end(struct rstx_core *core, enum rstx_ral_status ral_status)
 	enum rstx_core_status status;
 
 	/* The lifecycle closes here; the entry retires when its TU
-	 * interval has ended, or at once for a cancellation, whose
-	 * remainder is a skip the capacity need not count and the
-	 * configuration freeze holds to its end. */
+	 * interval has ended, a cancellation's included, whose remainder
+	 * is a skip the capacity counts and the configuration freeze holds
+	 * to its end. */
+	up_conclude(core, (uint8_t)idx);
 	if (ral_status == RSTX_RAL_CANCELLED) {
-		up_remove_at(core, (uint8_t)idx);
 		record_cancelled_remainder(core, &done);
-	} else {
-		up_conclude(core, (uint8_t)idx);
 	}
 	core->ral_busy = false;
 
@@ -3197,29 +3772,30 @@ static void on_rx_end(struct rstx_core *core,
 	enum rstx_core_status status;
 	rstx_ral_instant_t t_rx = 0;
 	struct rx_time_fields time = { 0 };
-	/* What this reception delivered: the buffer's `psdu_length`, which
-	 * a reception concluding SUCCESS sets to the PSDU it delivered
+	/* What this reception delivered: the buffer's `rsdu_length`, which
+	 * a reception concluding SUCCESS sets to the RSDU it delivered
 	 * before the event that hands the buffer back, and which is read
 	 * once, here, on that conclusion alone. */
 	uint16_t delivered = 0;
+	uint8_t *was_data = NULL;
+	uint16_t was_len = 0;
 
 	/* As for a transmission: the lifecycle closes here and the entry
-	 * retires at its interval's end, or at once when cancelled. A
+	 * retires at its interval's end, a cancelled one's included. A
 	 * reception Core itself cancelled to refuse its frame was not
-	 * cancelled by a client: it concludes as a failed reception does. */
+	 * cancelled by a client: it concludes as a failed reception does,
+	 * and leaves no remainder. */
+	up_conclude(core, (uint8_t)idx);
 	if (ral_evt->rx_schedule_end.command_status == RSTX_RAL_CANCELLED &&
 	    !done.refused) {
-		up_remove_at(core, (uint8_t)idx);
 		record_cancelled_remainder(core, &done);
-	} else {
-		up_conclude(core, (uint8_t)idx);
 	}
 	core->ral_busy = false;
 
 	switch (ral_evt->rx_schedule_end.command_status) {
 	case RSTX_RAL_SUCCESS:
 		t_rx = ral_evt->rx_schedule_end.t_rx;
-		delivered = done.packet->pb->psdu_length;
+		delivered = done.packet->pb->rsdu_length;
 #ifdef CONFIG_READYSTX_CORE_TIMING_DIAG
 		/* Timing diagnostics (CONFIG_READYSTX_CORE_TIMING_DIAG):
 		 * signed PTA offset of the reception from its slot
@@ -3231,11 +3807,17 @@ static void on_rx_end(struct rstx_core *core,
 					core->radio_tick_width));
 #endif
 		/*
-		 * The received PSDU has to be made readable before it is
+		 * The received RSDU has to be made readable before it is
 		 * parsed, region by region (see rx_make_readable): octets
 		 * Core cannot read fail the reception for the same reason a
 		 * header that does not parse does.
 		 */
+		/* What the CorePacket designates when the command was
+		 * accepted, which a reception that does not succeed leaves it
+		 * designating: the walk points it at the payload before the
+		 * header check after SUCCESS can refuse the frame. */
+		was_data = done.packet->data;
+		was_len = done.packet->data_len;
 		if (rx_make_readable(core, done.packet->pb, delivered) != 0) {
 			status = RSTX_CORE_ERROR_RX_FAILED;
 			time.has_tuc = false;
@@ -3256,10 +3838,10 @@ static void on_rx_end(struct rstx_core *core,
 				 * the reception's timeframe, as they stand
 				 * when the header is checked. */
 				done.rx_own_time = core->tfc_held;
-				done.tfc = rx_timeframe_tfc(core, &done);
+				done.tfc = entry_timeframe_tfc(core, &done);
 				hdr_walk(done.frame_control, &lay);
 				if (!rx_header_admitted(&done,
-							done.packet->pb->psdu,
+							done.packet->pb->rsdu,
 							&lay)) {
 					parsed = -EPROTO;
 				}
@@ -3273,20 +3855,21 @@ static void on_rx_end(struct rstx_core *core,
 				 * short to announce either: a frame that
 				 * arrived and is unusable, which is
 				 * ERROR_RX_FAILED whatever made it so. A
-				 * PSDU the buffer could not make readable
+				 * RSDU the buffer could not make readable
 				 * never reaches here: that failure is
-				 * answered by the branch above. Nothing
-				 * of a frame that did not parse is
-				 * retained: a field read out of a header
-				 * the walk rejected is a field read at a
-				 * guessed offset, and a refused member of
-				 * another network must retain no TUC a
-				 * sync could consume. */
+				 * answered by the branch above. The end
+				 * event carries no time field of it, and a
+				 * synchronization from the reception is
+				 * refused for its end. The source the walk
+				 * read is reported as none, the source
+				 * fields being valid only on SUCCESS. */
 				status = RSTX_CORE_ERROR_RX_FAILED;
 				time.has_tuc = false;
 				time.has_tfc = false;
 				time.src_addr_mode = RSTX_CORE_ADDR_MODE_NONE;
 				time.src_addr = 0;
+				done.packet->data = was_data;
+				done.packet->data_len = was_len;
 			}
 		}
 		break;
@@ -3323,14 +3906,13 @@ static void on_rx_end(struct rstx_core *core,
 	 * (ERROR_DECRYPTION_FAILED) and one given no nonce
 	 * (ERROR_NONCE_REQUIRED, which this Core never meets: every protected
 	 * reception it submits references its nonce area). Nothing of such a
-	 * reception is retained: `time` is still the zeroed initialiser, so no
-	 * TUC a synchronization could consume survives.
+	 * reception is retained: `time` is still the zeroed initialiser.
 	 */
 	default:
 		status = RSTX_CORE_ERROR_RX_FAILED;
 		break;
 	}
-	retain_rx(core, &done, t_rx, &time);
+	retain_rx(core, &done, t_rx, &time, status == RSTX_CORE_SUCCESS);
 	emit_rx_end(core, done.handle, status, packet, &time);
 	dispatch(core);
 }
@@ -3359,9 +3941,9 @@ static void on_rx_end(struct rstx_core *core,
  * and Core's next action waits on that reception's end event.
  *
  * @param core The Core instance.
- * @param psdu_index The PSDU index the data event reports.
+ * @param rsdu_index The RSDU index the data event reports.
  */
-static void on_rx_data(struct rstx_core *core, uint16_t psdu_index)
+static void on_rx_data(struct rstx_core *core, uint16_t rsdu_index)
 {
 	int idx = up_first_action(core);
 	struct rstx_core_entry *entry;
@@ -3379,19 +3961,19 @@ static void on_rx_data(struct rstx_core *core, uint16_t psdu_index)
 	}
 	pb = entry->packet->pb;
 	header = hdr_clear(pb);
-	if ((uint32_t)psdu_index + 1u != header) {
+	if ((uint32_t)rsdu_index + 1u != header) {
 		return;
 	}
 	/* The nonce is built, and the header checked, here, so whether Core
 	 * holds a TFC and the TFC of the reception's timeframe are read
 	 * here. */
 	entry->rx_own_time = core->tfc_held;
-	entry->tfc = rx_timeframe_tfc(core, entry);
+	entry->tfc = entry_timeframe_tfc(core, entry);
 	hdr_walk(entry->frame_control, &lay);
 	if (rstx_ral_buffer_ensure_available(core->ral, pb, hdr_region(pb), 0,
 					     header) == 0 &&
-	    rx_header_admitted(entry, pb->psdu, &lay) &&
-	    rx_nonce(entry, pb->psdu, &lay, core->op_nonce) &&
+	    rx_header_admitted(entry, pb->rsdu, &lay) &&
+	    rx_nonce(entry, pb->rsdu, &lay, core->op_nonce) &&
 	    rstx_ral_nonce_commit(core->ral) == 0) {
 		return;
 	}
@@ -3426,7 +4008,7 @@ static void ral_event_sink(struct rstx_ral *ral,
 		on_rx_end(core, event);
 		break;
 	case RSTX_RAL_EVT_RX_DATA_AVAILABLE:
-		on_rx_data(core, event->rx_data_available.psdu_index);
+		on_rx_data(core, event->rx_data_available.rsdu_index);
 		break;
 	case RSTX_RAL_EVT_STATE_SLEEP_END:
 		if (event->state_sleep_end.command_status == RSTX_RAL_SUCCESS) {
@@ -3438,7 +4020,8 @@ static void ral_event_sink(struct rstx_ral *ral,
 		 * observed where it is issued (rstx_core_ral_awake). */
 		if (event->state_wakeup_end.command_status ==
 		    RSTX_RAL_SUCCESS) {
-			rstx_core_wake_observed(core);
+			/* TREF is paired again after the wake. */
+			(void)rstx_core_tref_pair(core);
 			/* It ends a slept window: the held action is
 			 * submitted at once, and Core, having woken
 			 * nothing, emits no event. */
@@ -3471,14 +4054,15 @@ static void ral_event_sink(struct rstx_ral *ral,
  *
  * One read of the RAL Configuration Service, through the command and the
  * end event the capture sink takes, so a value reaches Core only as the
- * service answered it. Used at initialisation alone, and that is
- * deliberate rather than a convenience: a Get is refused while the RAL
- * is PENDING or RUNNING, which are the states Core translates from.
- * Every attribute read this way but the transmit calibration is a
- * read-only property of the binding, fixed for the RAL instance's life,
- * so the answer read once is the answer; the calibration is writable,
- * and is read once because the binding gives it to the port before the
- * instance is initialised and no primitive Core issues writes it.
+ * service answered it. Used at initialisation, and again for the three
+ * quantities that carry a calibration (rstx_core_calibration_refresh)
+ * where the RAL has no command outstanding: a Get is refused while the
+ * RAL is ACTIVE, which is the state Core translates from. Every other
+ * attribute read this way is a read-only property of the binding, fixed
+ * for the RAL instance's life, so the answer read at initialisation is
+ * the answer; `phyTxRmarkerOffset` and `phyRxRmarkerOffset` are
+ * writable, and `phyDetectionInterval` counts the second, so those three
+ * are read again.
  *
  * @param core The Core instance.
  * @param attribute The attribute read.
@@ -3501,6 +4085,35 @@ static bool ral_attr_read(struct rstx_core *core,
 	return true;
 }
 
+/**
+ * @brief Read a frame's airtime through RAL_Time_Airtime_Command.
+ *
+ * The on-air duration from the PTA to the end of a PPDU carrying an RSDU
+ * of `rsdu_length`, protected or not, as the RAL Time Service answers it,
+ * captured from the command's synchronous end event as an attribute read
+ * is.
+ *
+ * @param core The Core instance.
+ * @param rsdu_length The RSDU length asked about.
+ * @param protected_frame Whether the frame asked about is protected.
+ * @param duration Set to the duration where the RAL answered SUCCESS.
+ * @return False where the RAL did not answer SUCCESS.
+ */
+static bool ral_airtime_read(struct rstx_core *core, uint16_t rsdu_length,
+			     bool protected_frame, uint64_t *duration)
+{
+	struct rstx_ral_event evt;
+
+	rstx_core_cap_arm(core, RSTX_RAL_EVT_TIME_AIRTIME_END);
+	(void)rstx_ral_time_airtime(core->ral, rsdu_length, protected_frame);
+	if (!rstx_core_cap_take(core, &evt) ||
+	    evt.time_airtime_end.command_status != RSTX_RAL_SUCCESS) {
+		return false;
+	}
+	*duration = evt.time_airtime_end.duration;
+	return true;
+}
+
 int rstx_core_init(struct rstx_core *core, struct rstx_ral *ral,
 		   const struct rstx_core_port *port,
 		   rstx_core_event_cb_t event_cb, void *user_data)
@@ -3512,7 +4125,8 @@ int rstx_core_init(struct rstx_core *core, struct rstx_ral *ral,
 	rstx_ral_conf_value_t phy_max;
 	rstx_ral_conf_value_t margin;
 	rstx_ral_conf_value_t nonce_size;
-	rstx_ral_conf_value_t fcs_len;
+	uint64_t air_empty;
+	uint64_t air_one;
 
 	/* Arguments the reads below dereference or divide by; a port with
 	 * no system time source is refused here. */
@@ -3521,7 +4135,19 @@ int rstx_core_init(struct rstx_core *core, struct rstx_ral *ral,
 	    port->system_time_freq_hz == 0) {
 		return -EINVAL;
 	}
+	/* An instance the RAL's events go to, with a RAL command
+	 * outstanding, is refused before it is cleared: the RAL is ACTIVE
+	 * and would refuse the reads below anyway, and the registration a
+	 * refusal gives back is this instance, which the action's end event
+	 * must still find as it was. */
+	if (ral->user_data == core && core->ral_busy) {
+		return -EIO;
+	}
 	memset(core, 0, sizeof(*core));
+	/* Every slot of the upcoming schedule free, in index order. */
+	for (uint8_t i = 0; i < RSTX_CORE_UPCOMING_CAP; i++) {
+		core->up_order[i] = i;
+	}
 	core->ral = ral;
 	core->port = port;
 	core->event_cb = event_cb;
@@ -3551,18 +4177,19 @@ int rstx_core_init(struct rstx_core *core, struct rstx_ral *ral,
 	 * The RAL's quantities Core computes with, read through the RAL
 	 * Configuration Service as the layer above the RAL reads them:
 	 * `radioTimeFrequency` for every radio-to-system conversion
-	 * (core-overview.md), and eleven of the twelve the Configuration
-	 * Service serves beside it, the transmit calibration being read
+	 * (core-overview.md), and eight more the Configuration Service
+	 * serves beside it, the transmit and receive calibrations being read
 	 * below - the counter width every radio instant is formed and ordered
 	 * within, the scheduling lead and the detection interval a discovery
 	 * window's scan tail is sized from, the wake-up time a sleep Core
-	 * takes is timed against, a frame's airtime on either side of the
-	 * PTA, which a reception's frame deadline and the offset floor are
-	 * computed from, the buffer margin an unprotected reception's
-	 * partition is declared from, the PHY's maximum PSDU a reception's
-	 * frame deadline is bounded by, the nonce's width that says whether
-	 * the RAL has a cipher, and the frame check sequence's width `F`
-	 * every length Core composes and parses counts.
+	 * takes is timed against, what precedes the PTA on air, which the
+	 * offset floor is computed from, and - through the Time Service's
+	 * RAL_Time_Airtime_Command - a frame's airtime after it, which a
+	 * reception's frame deadline is computed from, the buffer margin an unprotected reception's
+	 * partition is declared from, the maximum RSDU length
+	 * (`rsduMaxLength`) a CorePacket's capacity and a reception's frame
+	 * deadline are bounded by, and the nonce's width that says whether
+	 * the RAL has a cipher.
 	 */
 	if (!ral_attr_read(core, RSTX_RAL_ATTR_RADIO_TIME_FREQUENCY, &freq) ||
 	    freq == 0u ||
@@ -3572,20 +4199,18 @@ int rstx_core_init(struct rstx_core *core, struct rstx_ral *ral,
 			   &core->sched_lead) ||
 	    !ral_attr_read(core, RSTX_RAL_ATTR_PHY_DETECTION_INTERVAL,
 			   &core->rx_detect) ||
-	    !ral_attr_read(core, RSTX_RAL_ATTR_RADIO_WAKEUP_TIME,
+	    !ral_attr_read(core, RSTX_RAL_ATTR_WAKEUP_DURATION,
 			   &core->wakeup_ticks) ||
-	    !ral_attr_read(core, RSTX_RAL_ATTR_PHY_OCTET_DURATION,
-			   &core->octet_air) ||
-	    !ral_attr_read(core, RSTX_RAL_ATTR_PHY_TRAILER_DURATION,
-			   &core->trailer_air) ||
+	    !ral_airtime_read(core, 0u, false, &air_empty) ||
+	    !ral_airtime_read(core, 1u, false, &air_one) ||
+	    air_one < air_empty ||
 	    !ral_attr_read(core, RSTX_RAL_ATTR_PHY_PRE_PTA_DURATION,
 			   &core->pre_pta_air) ||
-	    !ral_attr_read(core, RSTX_RAL_ATTR_PHY_MAX_PACKET_SIZE,
+	    !ral_attr_read(core, RSTX_RAL_ATTR_RSDU_MAX_LENGTH,
 			   &phy_max) ||
 	    !ral_attr_read(core, RSTX_RAL_ATTR_BUFFER_SPACE_MARGIN,
 			   &margin) ||
-	    !ral_attr_read(core, RSTX_RAL_ATTR_NONCE_SIZE, &nonce_size) ||
-	    !ral_attr_read(core, RSTX_RAL_ATTR_FCS_LENGTH, &fcs_len)) {
+	    !ral_attr_read(core, RSTX_RAL_ATTR_NONCE_SIZE, &nonce_size)) {
 		/* Zero is refused with the read's own failure because a
 		 * frequency that never advances gives the two clocks no
 		 * correspondence. */
@@ -3603,11 +4228,23 @@ int rstx_core_init(struct rstx_core *core, struct rstx_ral *ral,
 			   &core->tx_rmarker)) {
 		core->tx_rmarker = 0u;
 	}
+	/* The receive calibration is read the same way: a RAL that does not
+	 * support it ends its read NOT_ALLOWED and subtracts none from what
+	 * it determines of a received frame, so Core computes with 0. */
+	if (!ral_attr_read(core, RSTX_RAL_ATTR_PHY_RX_RMARKER_OFFSET,
+			   &core->rx_rmarker)) {
+		core->rx_rmarker = 0u;
+	}
 	core->radio_freq_hz = freq;
-	core->phy_max_psdu = (uint16_t)phy_max;
+	/* `coreOctetDuration` is what one RSDU octet adds to an
+	 * unprotected frame's airtime, and `coreTrailerDuration` what an
+	 * empty unprotected RSDU's frame airs after the PTA: the FCS and any
+	 * octet the PHY airs behind it. */
+	core->trailer_air = air_empty;
+	core->octet_air = air_one - air_empty;
+	core->rsdu_max_length = (uint16_t)phy_max;
 	core->buffer_margin = (uint16_t)margin;
 	core->nonce_size = (uint16_t)nonce_size;
-	core->fcs_len = (uint16_t)fcs_len;
 	/* 1..64 bits, guaranteed by the bind: the service answers the
 	 * width of the port rstx_ral_init accepted, so the mask is the
 	 * width's own and the half-wraparound window every interval check
@@ -3617,13 +4254,16 @@ int rstx_core_init(struct rstx_core *core, struct rstx_ral *ral,
 	core->radio_mask = (width >= RSTX_CORE_INSTANT_BITS) ? UINT64_MAX :
 					    ((uint64_t)1 << width) - 1u;
 	/*
-	 * Inside a system tick of a grid instant Core decides in radio time
-	 * (`grid_instant_future`, `record_cancelled_remainder`), and the
-	 * radio difference it takes there is under two system ticks, so a
-	 * counter whose half period is shorter than that would wrap inside
-	 * the band and order the two instants the wrong way. Refused as a
-	 * RAL whose served quantities Core cannot compute with is, the
-	 * registration given back.
+	 * Core orders two grid instants, and a grid instant against now, in
+	 * radio time, in the counter's wraparound period that the
+	 * difference of their system-time expressions names
+	 * (`grid_instant_future`, `record_cancelled_remainder`). At the
+	 * nominal ratio that difference lies under two system ticks from
+	 * the radio one, so a counter whose half period is shorter could
+	 * name the wrong period where the two clocks agree, and order the
+	 * two instants the wrong way. Refused as a RAL whose served
+	 * quantities Core cannot compute with is, the registration given
+	 * back.
 	 */
 	if (rstx_core_half_window(core) <
 	    (int64_t)(RSTX_CORE_GRID_BAND_SYS_TICKS * rstx_core_sys_tick_ticks(core))) {
@@ -3636,8 +4276,8 @@ int rstx_core_init(struct rstx_core *core, struct rstx_ral *ral,
 	 * RAL holds: the RAL then holds no key while Core reads FALSE, which
 	 * is what a FALSE write leaves. Last, after the reads, so an
 	 * initialisation refused for one of them has removed nothing. A RAL
-	 * that served the reads is neither PENDING nor RUNNING, the only
-	 * states in which it refuses the removal; one that refuses it all the
+	 * that served the reads is not ACTIVE, the only state in which it
+	 * refuses the removal; one that refuses it all the
 	 * same is answered as a refused read is - the registration given back
 	 * and the key left where it was.
 	 */
@@ -3663,17 +4303,6 @@ int rstx_core_init(struct rstx_core *core, struct rstx_ral *ral,
 	core->tu_size = (freq >= RSTX_CORE_TU_REFERENCE_HZ) ?
 			(uint32_t)(freq / RSTX_CORE_TU_REFERENCE_HZ) : 1u;
 	/*
-	 * The offset starts at zero, which places every PTA at its slot's
-	 * start; a client whose slots are to contain what the bound PHY
-	 * airs ahead of the PTA raises it - to
-	 * rstx_core_tx_offset_floor_tu() for its transmissions, and past
-	 * `coreRxGuard` and `corePrePtaDuration` together, in one whole-TU
-	 * rounding, for its receptions. The address attributes start at
-	 * the values meaning none assigned; which frames carry addressing
-	 * at all is the command's alone.
-	 */
-	core->tx_offset_tu = 0;
-	/*
 	 * The receive guard is an attribute whose default is the
 	 * build's: a client that never writes one gets the floor ReadySTX
 	 * sized rather than the zero of the narrowest possible
@@ -3686,6 +4315,27 @@ int rstx_core_init(struct rstx_core *core, struct rstx_ral *ral,
 	if (core->rx_guard > rstx_core_rx_guard_max(core)) {
 		core->rx_guard = rstx_core_rx_guard_max(core);
 	}
+	/*
+	 * The offset starts at the least whole number of TU that holds a
+	 * reception's early edge inside its slot: the window opens one
+	 * `coreRxGuard` ahead of the PTA and the RAL listens ahead of that
+	 * for what the bound PHY airs before the PTA (`phyPrePtaDuration`),
+	 * so a slot whose PTA sits that far past its start contains the
+	 * reception from its first octet on air, and a transmission's head,
+	 * which the guard's span covers too. The same sum is what the early
+	 * edge's drift room is measured past (rx_drift_room_early). Computed
+	 * from the TU, the guard and the head Core holds here, in 64 bits so
+	 * the sum cannot wrap; both terms are 32-bit, so the quotient fits the
+	 * 32-bit attribute for any TU of two ticks or more, and only a TU of
+	 * one tick with the two summing past 2^32 - 1 ticks would not. The
+	 * attribute is the client's to write once
+	 * it knows its own drift room. The address attributes start at the
+	 * values meaning none assigned; which frames carry addressing at all
+	 * is the command's alone.
+	 */
+	core->tx_offset_tu = (uint32_t)(((uint64_t)core->rx_guard +
+					 (uint64_t)core->pre_pta_air +
+					 core->tu_size - 1u) / core->tu_size);
 	/*
 	 * The pair is what a receive window absorbs, and a binding
 	 * characterises one device, so the port's figure is doubled
@@ -3736,6 +4386,8 @@ int rstx_core_schedule_timeframe(struct rstx_core *core, uint32_t duration_tu)
 	/* Entries that have run to completion do not count against the
 	 * capacity, and a scheduling intake is where they are found to
 	 * have. */
+	/* A new intake reads radio time afresh for its grid instants. */
+	rstx_core_grid_now_drop(core);
 	up_retire(core);
 
 	/*
@@ -3773,6 +4425,14 @@ int rstx_core_schedule_timeframe(struct rstx_core *core, uint32_t duration_tu)
 			 * disrupted. */
 			rstx_system_instant_t sys_now;
 			rstx_ral_instant_t radio_now;
+			/* The advanced TREF at the nominal ratio, from the
+			 * TREF the previous timeframe held: the period of the
+			 * radio counter the advanced radio TREF lies in, which
+			 * the span alone fixes and a pair sampled now does
+			 * not where the span reaches more than half a period
+			 * past it. */
+			rstx_system_instant_t nominal = grid_sys(core,
+						core->tf_span_ticks);
 
 			core->tref_radio = rstx_core_mask_radio(core,
 					core->tref_radio + core->tf_span_ticks);
@@ -3783,28 +4443,33 @@ int rstx_core_schedule_timeframe(struct rstx_core *core, uint32_t duration_tu)
 			 * TREF then differ by the conversion of the interval
 			 * from the pair to TREF, whatever the two clocks'
 			 * relative drift and however long the grid has run.
-			 * The pair is sampled at the transition, waking a
-			 * RAL in SLEEP; where the RAL refuses that wake, or
-			 * where Core holds no pair because the RAL refused
+			 * The pair is sampled at the transition where TREF is
+			 * paired and the RAL is not in SLEEP, which the
+			 * transition does not wake it from; where the RAL is in
+			 * SLEEP, where TREF is not paired since it left SLEEP,
+			 * or where Core holds no pair because the RAL refused
 			 * the reading or system time turned inside every
-			 * attempt, the span is converted at the nominal
-			 * ratio from the TREF the previous timeframe held,
-			 * which the next transition's pair corrects.
+			 * attempt, the span is converted at the nominal ratio
+			 * from the TREF the previous timeframe held, which the
+			 * next transition's pair corrects and the next pairing
+			 * captures radio time from.
 			 */
-			if (rstx_core_ral_awake(core) == 0 &&
+			if (core->tref_paired &&
 			    rstx_core_time_pair(core, &sys_now,
 						&radio_now) == 0) {
 				core->tref_sys = rstx_core_tref_sys_at(core,
 						sys_now, radio_now,
-						core->tref_radio);
+						core->tref_radio, nominal);
+				rstx_core_pairing_record(core, sys_now,
+							 radio_now);
 			} else {
-				core->tref_sys = grid_sys(core,
-						core->tf_span_ticks);
+				core->tref_sys = nominal;
 			}
-			/* One more of this node's own transitions: a
-			 * reception retained from an earlier timeframe
-			 * corrects the grid by its own timeframe's start
-			 * and advances the counter by this count. */
+			/* One more of this node's own transitions, which
+			 * tells a reception still pending in the timeframe
+			 * this one follows from one of this timeframe and
+			 * numbers a reception's timeframe where Core uses
+			 * its TFC. */
 			core->tf_gen++;
 			/* The NETWORK's number of the timeframe now
 			 * opening, which every frame of it carries and
@@ -3813,7 +4478,8 @@ int rstx_core_schedule_timeframe(struct rstx_core *core, uint32_t duration_tu)
 			 * quantity: a node that joins adopts this one
 			 * and leaves tf_gen alone. It wraps modulo 2^32,
 			 * the TFC field's four octets, which the nonce
-			 * carries whole. */
+			 * carries whole: the new timeframe takes the TFC of
+			 * the previous one plus one, modulo 2^32. */
 			core->tf_counter = (core->tf_counter + 1u) &
 					   (RSTX_CORE_TFC_LIMIT - 1u);
 		}
@@ -3827,6 +4493,9 @@ int rstx_core_schedule_timeframe(struct rstx_core *core, uint32_t duration_tu)
 				prev->superseded = true;
 			}
 		}
+		/* A reception retained so far took place in a timeframe
+		 * this one follows. */
+		expired_superseded(core);
 		core->tf_open = true;
 		core->tf_duration_tu = duration_tu;
 		core->tf_span_ticks = (uint64_t)duration_tu * core->tu_size;
@@ -4117,24 +4786,26 @@ static int schedule_action(struct rstx_core *core, uint8_t kind,
 			   const struct rstx_core_tx_params *params,
 			   const struct rstx_core_rx_params *rx_params)
 {
-	static const struct rstx_core_tx_params broadcast = {
+	static const struct rstx_core_tx_params zero_tx = {
 		.dst_addr_mode = RSTX_CORE_ADDR_MODE_NONE,
 		.src_addr_mode = RSTX_CORE_ADDR_MODE_NONE,
 	};
 	/* NULL gives none of the receive command's parameters, which reads
 	 * as `frame_control` 0 and neither `src_addr` nor `aux_sec` given. */
 	static const struct rstx_core_rx_params none_given = { 0 };
+	const bool fc_given = rx_params != NULL;
 	struct rstx_core_event evt = { .id = RSTX_CORE_EVT_COMMAND_STATUS };
 	struct rstx_core_tx_params taken;
 	enum rstx_core_status status;
 
 	/*
-	 * NULL is the broadcast default, and it is resolved here rather
-	 * than at the write so that the intake check and the header
-	 * writer see the same frame.
+	 * NULL gives every parameter its zero value - no addressing, no
+	 * `Aux Sec` and neither time field - and it is resolved here rather
+	 * than at the write so that the intake check and the header writer
+	 * see the same frame.
 	 */
 	if (params == NULL) {
-		params = &broadcast;
+		params = &zero_tx;
 	}
 	/*
 	 * The parameters are the command's as it is issued: the intake judges
@@ -4151,6 +4822,8 @@ static int schedule_action(struct rstx_core *core, uint8_t kind,
 	evt.command_status.command_id = (kind == RSTX_CORE_ENTRY_TX) ?
 		RSTX_CORE_CMD_SCHEDULE_TX : RSTX_CORE_CMD_SCHEDULE_RX;
 
+	/* A new intake reads radio time afresh for its grid instants. */
+	rstx_core_grid_now_drop(core);
 	up_retire(core);
 	status = slot_check(core, duration_tu, RSTX_CORE_REJECTED,
 			    RSTX_CORE_REJECTED, RSTX_CORE_REJECTED);
@@ -4178,7 +4851,7 @@ static int schedule_action(struct rstx_core *core, uint8_t kind,
 			 * committed CorePacket is immutable until that
 			 * lifecycle closes (core-packet-manager-service.md);
 			 * accepting a second action would rewrite the
-			 * committed PSDU (TX header build) or hand the same
+			 * committed RSDU (TX header build) or hand the same
 			 * buffer to a concurrent RX.
 			 */
 			status = RSTX_CORE_REJECTED;
@@ -4239,11 +4912,11 @@ static int schedule_action(struct rstx_core *core, uint8_t kind,
 		.start_tuc = start_tuc,
 		.pta_tuc = pta_tuc,
 		.tf_gen = core->tf_gen,
-		.tf_tref_radio = core->tref_radio,
 		/* The window of permitted skips since the previous action
 		 * is this action's to sleep in. */
 		.has_sleep = window,
 		.sleep_s_sys = core->sleep_s_sys,
+		.sleep_s_radio = core->sleep_s_radio,
 		.sleep_e_sys = core->sleep_e_sys,
 		.sleep_e_radio = core->sleep_e_radio,
 		.tfc = core->tf_counter,
@@ -4257,6 +4930,7 @@ static int schedule_action(struct rstx_core *core, uint8_t kind,
 		.packet = core_packet,
 		.discovery = discovery,
 		.frame_control = rx_params->frame_control,
+		.rx_has_frame_control = fc_given,
 		.rx_src_addr = rx_params->src_addr,
 		.rx_has_src_addr = rx_params->has_src_addr,
 		.rx_has_aux_sec = rx_params->has_aux_sec,
@@ -4310,6 +4984,8 @@ int rstx_core_schedule_skip(struct rstx_core *core, uint32_t duration_tu,
 	struct rstx_core_event evt = { .id = RSTX_CORE_EVT_SCHEDULE_SKIP_END };
 	enum rstx_core_status status;
 
+	/* A new intake reads radio time afresh for its grid instants. */
+	rstx_core_grid_now_drop(core);
 	up_retire(core);
 	/* The three refusals the Description lists; a zero `duration`,
 	 * which the Valid Range bars the caller from passing and no
@@ -4318,15 +4994,28 @@ int rstx_core_schedule_skip(struct rstx_core *core, uint32_t duration_tu,
 			    RSTX_CORE_ERROR_OVERRUN,
 			    RSTX_CORE_ERROR_SCHEDULE_FULL);
 	if (status == RSTX_CORE_SUCCESS) {
-		/* The allocation and the skip's end are all Core keeps of
-		 * a skip: it completes here and is not stored, later slot
-		 * targets being absolute, and it is a
-		 * future slot until its TU interval has ended, which holds
-		 * the configuration freeze. Both clocks: the coarse
-		 * question is answered in system time, compared across its
-		 * wraparound, and the sub-tick one in radio time, which is
-		 * exact. */
+		/* The skip is an entry of the upcoming schedule until its
+		 * TU interval has ended: it completes here, having no
+		 * lifecycle, and counts toward the capacity to that end,
+		 * when an intake retires it as it retires a concluded
+		 * action slot. Both clocks: the question is answered in
+		 * radio time, which is exact, while the RAL is awake, and in
+		 * system time, compared across its wraparound, while it
+		 * sleeps. */
+		struct rstx_core_entry *skip = up_push(core);
+
+		memset(skip, 0, sizeof(*skip));
+		skip->kind = RSTX_CORE_ENTRY_SKIP;
+		skip->concluded = true;
+		skip->handle = RSTX_CORE_HANDLE_INVALID;
+		skip->duration_tu = duration_tu;
+		skip->start_tuc = core->tf_alloc_tuc;
+		skip->tf_gen = core->tf_gen;
 		core->tf_alloc_tuc += duration_tu;
+		skip->end_sys = slot_start_sys(core, core->tf_alloc_tuc);
+		skip->end_radio = slot_start_radio(core, core->tf_alloc_tuc);
+		/* And it is a future slot until that end, which holds the
+		 * configuration freeze. */
 		core->last_skip_end_sys = slot_start_sys(core,
 							core->tf_alloc_tuc);
 		core->last_skip_end_radio = slot_start_radio(core,
@@ -4336,14 +5025,20 @@ int rstx_core_schedule_skip(struct rstx_core *core, uint32_t duration_tu,
 		 * taken before the action scheduled next; one that follows
 		 * a pending window without a gap extends it. Its end in
 		 * both clocks: the wake instant is taken in system time
-		 * and measured against the end in radio time. */
+		 * and measured against the end in radio time.
+		 * Whether a slot lies between two permitted skips is asked
+		 * on the slot grid, in radio time, where a skip shorter than
+		 * a system tick is still a gap. */
 		if (allow_sleep) {
-			rstx_system_instant_t start = slot_start_sys(core,
-					core->tf_alloc_tuc - duration_tu);
+			uint32_t start_tuc = core->tf_alloc_tuc - duration_tu;
+			rstx_ral_instant_t start = slot_start_radio(core,
+								    start_tuc);
 
 			if (!core->sleep_pending ||
-			    core->sleep_e_sys != start) {
-				core->sleep_s_sys = start;
+			    core->sleep_e_radio != start) {
+				core->sleep_s_sys = slot_start_sys(core,
+								   start_tuc);
+				core->sleep_s_radio = start;
 			}
 			core->sleep_pending = true;
 			core->sleep_e_sys = slot_start_sys(core,
@@ -4354,6 +5049,25 @@ int rstx_core_schedule_skip(struct rstx_core *core, uint32_t duration_tu,
 	}
 	evt.schedule_skip_end.command_status = status;
 	rstx_core_emit(core, &evt);
+	/* A skip without the permission scheduled while the radio sleeps
+	 * for a window wakes it as soon as it is scheduled. The wake is the
+	 * one the sleep Core took during the skip is woken by, so it emits
+	 * CORE_Wakeup_Event carrying the handle of the action held for the
+	 * window, which stays held to W, the alarm armed for it, and is
+	 * submitted there with no second event. A wake the RAL refuses
+	 * leaves the window slept, and its wake is taken again at W, with
+	 * the event, where a refusal concludes the action. */
+	if (status == RSTX_CORE_SUCCESS && !allow_sleep &&
+	    core->sleep_state == SLEEP_ASLEEP &&
+	    rstx_core_ral_awake(core) == 0) {
+		struct rstx_core_event wk = { .id = RSTX_CORE_EVT_WAKEUP };
+
+		core->sleep_state = SLEEP_WOKEN;
+		if (!core->sleep_adopted) {
+			wk.wakeup.command_handle = core->sleep_handle;
+			rstx_core_emit(core, &wk);
+		}
+	}
 	rstx_core_sleep_resume(core);
 	return rstx_core_status_ret(status);
 }
@@ -4387,38 +5101,50 @@ int rstx_core_cancel(struct rstx_core *core, rstx_core_handle_t command_handle)
 	struct rstx_core_entry *entry = rstx_core_up_at(core, (uint8_t)found);
 
 	/*
-	 * Core cancels the identified command and reports SUCCESS,
-	 * following the transmit and receive procedures' arms. While its
-	 * RAL command is the RAL's active command, Core issues
-	 * `RAL_Cancel_Command`. The arm between issuing that command and
-	 * the RAL's accepting or rejecting it is one no cancellation
-	 * reaches here: the RAL's intake is synchronous and delivers its
-	 * status to Core's own sink before any client code runs. Before
-	 * Core has issued it, Core ceases the action and emits CANCELLED.
+	 * Core cancels the identified command, following the transmit and
+	 * receive procedures' arms. While its RAL command is the RAL's
+	 * active command, Core issues `RAL_Cancel_Command`. The arm between
+	 * issuing that command and the RAL's accepting or rejecting it is
+	 * one no cancellation reaches here: the RAL's intake is synchronous
+	 * and delivers its status to Core's own sink before any client code
+	 * runs. Before Core has issued it, Core ceases the action and emits
+	 * CANCELLED.
 	 */
 	if (entry->submitted) {
 		/* The RAL CANCELLED end event closes the Core action,
 		 * mapped by the status the RAL reports; it may arrive
-		 * synchronously from this call. */
-		(void)rstx_ral_cancel(core->ral);
+		 * synchronously from this call. Its cancel ends SUCCESS
+		 * or, finding no active command, ERROR_ACTIVE_COMMAND_NOT_FOUND,
+		 * so anything but SUCCESS says that the lifecycle of the
+		 * RAL command Core issued closed
+		 * before the RAL cancelled it, so the cancel ends
+		 * ERROR_ACTIVE_COMMAND_CLOSED and the action concludes at
+		 * the end event that closed it. */
+		if (rstx_ral_cancel(core->ral) != 0) {
+			evt.cancel_end.command_status =
+				RSTX_CORE_ERROR_ACTIVE_COMMAND_CLOSED;
+			rstx_core_emit(core, &evt);
+			return rstx_core_status_ret(
+				RSTX_CORE_ERROR_ACTIVE_COMMAND_CLOSED);
+		}
 	} else {
 		struct rstx_core_entry done = *entry;
 
 		/* A cancel ends the sleep window the action was holding,
 		 * waking the radio without an event. */
 		sleep_end_for(core, done.handle);
-		up_remove_at(core, (uint8_t)found);
+		up_conclude(core, (uint8_t)found);
 		record_cancelled_remainder(core, &done);
 		/* The TU interval stays allocated: the cancelled slot
 		 * degrades to a skip, so the TUC positions of later slots
 		 * are unchanged (core-overview.md), and its remainder holds
 		 * the configuration freeze to its end as a skip does. The
-		 * entry itself goes now: the command's lifecycle closes
-		 * with the cancel, which is when a cancelled slot has run
-		 * to completion, and the skip permission reaches the
-		 * remainder. */
+		 * entry stays too: the command's lifecycle closes with the
+		 * cancel, and the remainder counts toward the capacity
+		 * until the slot's interval has ended, as a skip does. */
 		if (done.kind == RSTX_CORE_ENTRY_RX) {
-			retain_rx(core, &done, 0, &(struct rx_time_fields){ 0 });
+			retain_rx(core, &done, 0, &(struct rx_time_fields){ 0 },
+				  false);
 			emit_rx_end(core, done.handle, RSTX_CORE_CANCELLED,
 				    NULL, NULL);
 		} else {

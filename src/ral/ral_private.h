@@ -70,7 +70,7 @@ static inline int rstx_ral_status_ret(enum rstx_ral_status status)
 /**
  * @brief Whether the RAL tracks an active command.
  *
- * A RAL in PENDING or RUNNING always tracks an active command, and it
+ * A RAL in ACTIVE always tracks an active command, and it
  * always tracks the buffer that command names: both intakes reject a
  * null packet before they assign `active_packet`, and `close_active`
  * clears the state before the pointer. Neither window admits a call
@@ -85,60 +85,56 @@ static inline int rstx_ral_status_ret(enum rstx_ral_status status)
  * recorded here once instead of argued at each guard.
  *
  * @param ral The RAL instance.
- * @return True while the RAL is PENDING or RUNNING.
+ * @return True while the RAL is ACTIVE.
  */
 static inline bool rstx_ral_has_active(const struct rstx_ral *ral)
 {
-	return ral->state == RSTX_RAL_STATE_PENDING ||
-	       ral->state == RSTX_RAL_STATE_RUNNING;
+	return ral->state == RSTX_RAL_STATE_ACTIVE;
 }
 
 /**
- * @brief Octets `buffer_data` holds from the `psdu` reference on.
+ * @brief Octets `buffer_data` holds from the `rsdu` reference on.
  *
- * How many octets `buffer_data` holds from the `psdu` reference on: the
- * room a PSDU has in its buffer, `Buffer_Create` having fixed where the
+ * How many octets `buffer_data` holds from the `rsdu` reference on: the
+ * room an RSDU has in its buffer, `Buffer_Create` having fixed where the
  * reference points. Every position this RAL computes is an offset into
- * the PSDU, as every range command and the data commit address it; this
+ * the RSDU, as every range command and the data commit address it; this
  * is the one quantity that still measures the buffer, for the questions
- * that are about the buffer's end - whether a PSDU fits behind the
+ * that are about the buffer's end - whether an RSDU fits behind the
  * reference, and which octets of a range lie inside `buffer_data` at
  * all.
  *
  * @param pb The PacketBuffer.
- * @return The room a PSDU has in its buffer.
+ * @return The room an RSDU has in its buffer.
  */
-static inline uint16_t rstx_ral_psdu_room(const struct rstx_ral_packet_buffer *pb)
+static inline uint16_t rstx_ral_rsdu_room(const struct rstx_ral_packet_buffer *pb)
 {
-	return (uint16_t)(pb->buffer_size - (uint16_t)(pb->psdu - pb->buffer_data));
+	return (uint16_t)(pb->buffer_size - (uint16_t)(pb->rsdu - pb->buffer_data));
 }
 
 /**
- * @brief The frame content length `C = psdu_length - F`.
+ * @brief The end of the three regions, `C = rsdu_length`.
  *
- * `C = psdu_length - F`: the end of the three regions, which cover the
- * frame content and not the frame check sequence the port computes
- * (ral-overview.md "PSDULength"). A `psdu_length` shorter than `F`
- * leaves no frame content at all: the transmit intake rejects one, and
- * the range commands answer it as the empty extent it is.
+ * `C = rsdu_length`: the three regions cover the whole RSDU, which holds
+ * no frame check sequence (ral-overview.md "RSDU"), so the end of the
+ * regions is the RSDU's length.
  *
- * @param ral The RAL instance.
+ * @param ral The RAL instance, unused.
  * @param pb The PacketBuffer.
- * @return `psdu_length - F`, or 0 where `psdu_length` is shorter than `F`.
+ * @return `rsdu_length`.
  */
 static inline uint16_t rstx_ral_frame_content_len(
 	const struct rstx_ral *ral, const struct rstx_ral_packet_buffer *pb)
 {
-	const uint16_t fcs = ral->port->psdu_fcs_octets;
-
-	return pb->psdu_length > fcs ? (uint16_t)(pb->psdu_length - fcs) : 0U;
+	(void)ral;
+	return pb->rsdu_length;
 }
 
 /**
  * @brief Clip a region's extent to the end of the frame content.
  *
- * @param from Offset into the PSDU where the region begins.
- * @param to Offset into the PSDU where the region ends.
+ * @param from Offset into the RSDU where the region begins.
+ * @param to Offset into the RSDU where the region ends.
  * @param end The end of the frame content, `C`.
  * @param base Set to where the clipped region starts.
  * @param len Set to the clipped region's octets.
@@ -155,27 +151,30 @@ static inline bool rstx_ral_region_span(uint32_t from, uint32_t to,
 
 /**
  * @brief Octets in a named region and where it starts, as offsets into the
- *        PSDU.
+ *        RSDU.
  *
  * Octets in a named region and where it starts, as offsets into the
- * PSDU, or false if the value names no region.
+ * RSDU, or false if the value names no region.
  *
- * The partition is of the PSDU rather than of buffer_data, so a
- * region-relative offset is measured from the `psdu` reference
- * (ral-buffer-manager-service.md "PSDU Partitioning and Region
+ * The partition is of the RSDU rather than of buffer_data, so a
+ * region-relative offset is measured from the `rsdu` reference
+ * (ral-buffer-manager-service.md "RSDU Partitioning and Region
  * Addressing"), and each region begins where the ones before it end -
  * which is region order and, on both of this tree's PHYs, on-air order
- * too. Two sizes fix the boundaries and `psdu_length - F` fixes the end
- * of the third region, so the three regions cover exactly the frame
- * content `psdu_length` states, whatever length the client has written
- * into the field since it declared them and whatever sizes a reception
- * left: the boundaries are the sizes the PacketBuffer carries, the third
- * region ends at `C`, and a boundary the field now puts past `C` is
- * taken as `C`. The data commit translates its target through the same
- * regions as both range commands do, over the record its transmission's
- * intake took, and the range commands hand it the record an active
- * reception into the buffer took of the partition it is measured against
- * (`rx_packet`).
+ * too. The regions are the partition `Buffer_Configure_Regions`
+ * declared, whatever a client or a reception has written into the
+ * `PacketBuffer`'s fields since: the two declared sizes fix the
+ * boundaries, and the regions end at the lower of the declared
+ * `rsdu_length` and the one the field holds, a boundary past that end
+ * lying at it. So a field written longer than the declaration
+ * adds its extra octets to no region - they are addressed absolutely,
+ * and the protection the declaration gives no region is named by none -
+ * and one written shorter, or the frame a reception delivered, ends the
+ * regions with the RSDU. The data commit translates its target
+ * through the same regions as both range commands do, over the record
+ * its transmission's intake took, and the range commands hand it the
+ * record an active reception into the buffer took of the partition it
+ * is measured against (`rx_packet`).
  *
  * @param ral The RAL instance.
  * @param pb The PacketBuffer whose partition is read.
@@ -189,13 +188,15 @@ static inline bool rstx_ral_region_at(const struct rstx_ral *ral,
 				      enum rstx_ral_buffer_region addressing_mode,
 				      uint16_t *base, uint16_t *len)
 {
-	const uint16_t end = rstx_ral_frame_content_len(ral, pb);
-	const uint32_t unsecured = pb->psdu_region_unsecured_size;
-	const uint32_t clear = unsecured + pb->psdu_region_authenticated_size;
+	const uint16_t end = pb->rsdu_length < pb->partition_rsdu_len ?
+		pb->rsdu_length : pb->partition_rsdu_len;
+	const uint32_t unsecured = pb->partition_unsecured_size;
+	const uint32_t clear = unsecured + pb->partition_authenticated_size;
 
+	(void)ral;
 	switch (addressing_mode) {
 	case RSTX_RAL_BUFFER_REGION_ABSOLUTE:
-		/* Offsets into the PSDU itself, which name no region of
+		/* Offsets into the RSDU itself, which name no region of
 		 * the partition. */
 		return false;
 	case RSTX_RAL_BUFFER_REGION_UNSECURED:
@@ -229,7 +230,7 @@ static inline bool rstx_ral_region_at(const struct rstx_ral *ral,
  * `RAL_Tx_Buffer_Released_CommandEvent` and owns nothing after it. Both
  * hand the buffer back, at the latest, by releasing it ahead of their
  * terminal event: the operation names its buffer exactly while it is
- * PENDING or RUNNING (rstx_ral_has_active).
+ * ACTIVE (rstx_ral_has_active).
  *
  * `reading` is whether the caller asks in order to READ the range.
  * Octets a `RAL_Rx_Data_Available_CommandEvent` has already reported
@@ -240,13 +241,13 @@ static inline bool rstx_ral_region_at(const struct rstx_ral *ral,
  * refusal states none. `rx_available_until` is how far that report
  * reaches.
  *
- * The range is a half-open extent of offsets into the PSDU, as every
+ * The range is a half-open extent of offsets into the RSDU, as every
  * caller resolves it before asking.
  *
  * @param ral The RAL instance.
  * @param pb The PacketBuffer asked about.
- * @param from First offset into the PSDU of the half-open range.
- * @param to Offset into the PSDU one past the range.
+ * @param from First offset into the RSDU of the half-open range.
+ * @param to Offset into the RSDU one past the range.
  * @param reading Whether the caller asks in order to read the range.
  * @return True where an active operation owns an octet of the range.
  */
@@ -274,7 +275,7 @@ static inline bool rstx_ral_buffer_owned(const struct rstx_ral *ral,
  * secured buffer can go ahead - a schedule whose partition is protected
  * is rejected at intake without it. It holds from the schedule to the
  * cipher, since no key is installed, removed or withdrawn while the RAL
- * is PENDING or RUNNING, and the cipher of a transmission runs over the
+ * is ACTIVE, and the cipher of a transmission runs over the
  * partition that schedule judged, which no declaration accepted after it
  * reaches.
  *
@@ -287,14 +288,14 @@ static inline bool rstx_ral_crypto_armed(const struct rstx_ral *ral)
 }
 
 /**
- * @brief `F`, the octets of frame check sequence the PSDU carries.
+ * @brief The frame check sequence octets the PHY's length field counts.
  *
- * `F`: octets of frame check sequence the bound PHY's standard counts
- * inside its PSDU, as the PSDU's last octets (the port's
- * `psdu_fcs_octets`), which the Configuration Service serves as
- * `fcsLength`. The port computes them and no client supplies them, so
- * they lie outside the three regions, which cover `psdu_length - F`
- * octets, and a PSDU shorter than them describes no frame of the PHY.
+ * The port's `psdu_fcs_octets`: octets of frame check sequence the PHY
+ * airs behind the RSDU and any MIC and its length field counts. They are
+ * no RSDU octets (ral-overview.md "RSDU"); the RAL reads them where a
+ * length a port reports or programs meets the RSDU - a received frame
+ * too short to hold its FCS is refused, and what is left of it after the
+ * FCS and the MIC is the RSDU it delivered.
  *
  * @param ral The RAL instance.
  * @return The port's `psdu_fcs_octets`.
@@ -339,7 +340,7 @@ static inline uint16_t rstx_ral_mic_size(const struct rstx_ral *ral)
  * 16 octets for the MIC - the largest `micSize` rather than the current
  * one, so a buffer a caller sized by the attribute stays wide enough
  * across a `micSize` write, and counted by the image rather than by an
- * arming that has not happened yet. The FCS is not in it, `psdu_length`
+ * arming that has not happened yet. The FCS is not in it, `rsdu_length`
  * counting it. One number for the three places that read it - the
  * attribute, the `Buffer_Create` floor and the Configure_Regions fit -
  * so a buffer a caller sized by the attribute is one the other two
@@ -369,6 +370,19 @@ static inline uint16_t rstx_ral_buffer_space_margin(const struct rstx_ral *ral)
 void rstx_ral_buffer_release(struct rstx_ral *ral,
 			     struct rstx_ral_packet_buffer *packet_buffer);
 /**
+ * @brief Whether a pointer is a live PacketBuffer instance of this RAL.
+ *
+ * ral_buffer.c: true where @p packet_buffer names a slot of this RAL's
+ * pool that a live instance occupies - an instance this RAL's
+ * rstx_ral_buffer_create() returned and no Delete has released.
+ *
+ * @param ral The RAL instance.
+ * @param packet_buffer The pointer a command was given.
+ * @return True where it names a live instance of this RAL.
+ */
+bool rstx_ral_buffer_live(const struct rstx_ral *ral,
+			  const struct rstx_ral_packet_buffer *packet_buffer);
+/**
  * @brief Record the partition an accepted reception is measured against.
  *
  * ral_buffer.c: the record of the partition an accepted reception is
@@ -383,17 +397,18 @@ void rstx_ral_buffer_rx_record(struct rstx_ral *ral,
 /**
  * @brief Write a successful reception's delivered length.
  *
- * ral_buffer.c: a successful reception's delivered length: `psdu_length`
- * becomes `W - M`, and the last non-empty region of the partition as
- * declared ends at `psdu_length - F`.
+ * ral_buffer.c: a successful reception's delivered length: `rsdu_length`
+ * becomes the received RSDU's length, and the last non-empty region of
+ * the partition as declared is reduced by the difference between the
+ * declared and the received length.
  *
  * @param ral The RAL instance.
  * @param pb The reception's PacketBuffer.
- * @param psdu_length The PSDU length the reception delivers, `W - M`.
+ * @param rsdu_length The RSDU length the reception delivers.
  */
 void rstx_ral_buffer_rx_delivered(struct rstx_ral *ral,
 				  struct rstx_ral_packet_buffer *pb,
-				  uint16_t psdu_length);
+				  uint16_t rsdu_length);
 /**
  * @brief Run the active transmission's cipher over what is committed now.
  *
@@ -425,13 +440,13 @@ void rstx_ral_crypto_close(struct rstx_ral *ral);
  *
  * ral_crypto.c: check and decrypt a reception the length rules admitted,
  * under its committed nonce, before its end event: SUCCESS,
- * ERROR_NOT_AUTHENTICATED or ERROR_DECRYPTION_FAILED, and the PSDU
- * length `W - M` the frame leaves once its MIC is off.
+ * ERROR_NOT_AUTHENTICATED or ERROR_DECRYPTION_FAILED, and the RSDU
+ * length the frame leaves once its MIC is off.
  *
  * @param ral The RAL instance.
  * @param pb The reception's PacketBuffer.
  * @param air_len The PSDU length the frame was received with.
- * @param plain_len Set to the PSDU length once the MIC is off.
+ * @param plain_len Set to the RSDU length once the MIC is off.
  * @return SUCCESS, ERROR_NOT_AUTHENTICATED or ERROR_DECRYPTION_FAILED.
  */
 enum rstx_ral_status rstx_ral_crypto_verify(struct rstx_ral *ral,
@@ -454,17 +469,17 @@ enum rstx_ral_rx_reveal {
 /**
  * @brief Make a prefix of the active reception plain.
  *
- * ral_crypto.c: make the range [0, psdu_index] of the active reception
- * plain, deciphering its encrypted octets through `psdu_index` and no
+ * ral_crypto.c: make the range [0, rsdu_index] of the active reception
+ * plain, deciphering its encrypted octets through `rsdu_index` and no
  * further, of a frame announced as `air_len` octets.
  *
  * @param ral The RAL instance.
- * @param psdu_index The last offset into the PSDU the range reaches.
+ * @param rsdu_index The last offset into the RSDU the range reaches.
  * @param air_len The PSDU length the frame was announced with.
  * @return What the range needs before its data event may be emitted.
  */
 enum rstx_ral_rx_reveal rstx_ral_crypto_rx_reveal(struct rstx_ral *ral,
-						  uint16_t psdu_index,
+						  uint16_t rsdu_index,
 						  uint16_t air_len);
 /**
  * @brief Erase what the RAL deciphered of a reception that does not succeed.

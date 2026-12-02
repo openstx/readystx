@@ -45,7 +45,7 @@
  * Timing values: the receive CC fires the nominal ramp-up + sync-header
  * air + PHY-header air before rx_min_at, and the transmit CC fires the
  * PHY's transmit lead before tx_at - a lower bound of the span from the
- * compare to the PTA at the antenna, so the PSDU begins on air at tx_at
+ * compare to the PTA at the antenna, so the RSDU begins on air at tx_at
  * once phyTxRmarkerOffset adds the remainder (the anchor conversion).
  * Silicon residuals are the rmarker attributes, applied by the port on
  * top, and they are per-PHY measurements rather than constants: on the
@@ -70,7 +70,7 @@
  * own whatever its width on air, so a one-octet PHR split into a length
  * and a Reserved bit takes two. A PHY with a shell of partial octets,
  * or a coded PHY inserting its CI and TERM1 bits after the address,
- * would break the first identity silently and every PSDU trigger with
+ * would break the first identity silently and every RSDU trigger with
  * it; a header reservation that is not the second puts the PSDU where
  * the RADIO does not. Each descriptor states its shell through these
  * macros so the assertions below can hold it to both counts it claims.
@@ -89,7 +89,7 @@
 	BUILD_ASSERT((hdr_octets) * RSTX_NRF52_OCTET_BITS ==                \
 		     (s0len) * RSTX_NRF52_OCTET_BITS + (lflen) + (s1len), \
 		     name " PHY header must be whole octets on air, or "  \
-			  "its PSDU trigger bit counts are wrong");        \
+			  "its RSDU trigger bit counts are wrong");        \
 	BUILD_ASSERT((ram_hdr_octets) == (s0len) + ((lflen) > 0U ? 1U : 0U) + \
 			 ((s1len) > 0U ? 1U : 0U),                         \
 		     name " head reservation must be the octets the RADIO " \
@@ -143,8 +143,8 @@
  * carrier the standard reserves to another PDU kind.
  *
  * The kind this binding airs is a Data Physical Channel PDU on a data
- * channel: the PSDU is its Payload field, followed in a secured image by
- * the MIC field, the two within the 251 octets the Length field counts,
+ * channel: its Payload field carries the RSDU, followed in a secured
+ * image by the MIC, the two within the 251 octets the Length field counts,
  * and every Header field but the LLID and the Length is zero. LLID 0b10 is
  * the start of an L2CAP message or a complete one, the LL Data PDU a
  * Bluetooth receiver expects to carry payload, and it may not have Length
@@ -178,12 +178,14 @@ static const struct rstx_nrf52_phy nrf52_phy_ble_1m = {
 	.s0_value = RSTX_NRF52_BLE_PROFILE_S0,
 	.s0_short = RSTX_NRF52_BLE_PROFILE_S0_SHORT,
 	.s0_min_length = RSTX_NRF52_BLE_PROFILE_S0_MIN_LENGTH,
+	/* A received PDU with its CP field set is refused. */
+	.s0_refused = RSTX_NRF52_BLE_HDR_CP,
 	.crc_len = RSTX_NRF52_BLE_CRC_OCTETS,
 	.crc_addr_mode = NRF_RADIO_CRC_ADDR_SKIP,
 	/* The LL PDU header counts the payload and the MIC; the CRC
 	 * follows the PDU and is not part of its LENGTH. */
 	.crc_in_length = false,
-	/* Nor of the PSDU, which is the Payload field. */
+	/* So the length field counts no check field. */
 	.psdu_fcs_octets = RSTX_NRF52_BLE_PSDU_FCS_OCTETS,
 	/* x^24 + x^10 + x^9 + x^6 + x^4 + x^3 + x + 1; the x^24 term is
 	 * implicit in the 24-bit CRCPOLY field, so only the low
@@ -204,7 +206,8 @@ static const struct rstx_nrf52_phy nrf52_phy_ble_1m = {
 		RSTX_NRF52_BLE_HDR_OCTETS * RSTX_NRF52_OCTET_1M_TICKS,
 	.tx_lead_ticks = RSTX_NRF52_BLE_TX_LEAD_TICKS,
 	.detect_ticks = RSTX_NRF52_BLE_DETECT_TICKS,
-	.phy_max_psdu_length = RSTX_NRF52_BLE_MAX_PSDU,
+	.rsdu_max_length = RSTX_NRF52_BLE_MAX_PSDU,
+	.phy_max_packet_size = RSTX_NRF52_BLE_MAX_PACKET_SIZE,
 	/* The channel group this profile's PDU kind belongs to, not the
 	 * whole channel plan. */
 	.channel_min = RSTX_NRF52_BLE_CHANNEL_MIN,
@@ -264,6 +267,7 @@ static const struct rstx_nrf52_phy nrf52_phy_ieee_250k = {
 	.s0_value = 0,
 	.s0_short = 0,
 	.s0_min_length = 0,
+	.s0_refused = 0,
 	.crc_len = RSTX_NRF52_IEEE_FCS_OCTETS,
 	/* The IEEE CRC address mode starts the checksum at the first
 	 * octet after the PHR, which is what the standard's FCS covers.
@@ -287,7 +291,8 @@ static const struct rstx_nrf52_phy nrf52_phy_ieee_250k = {
 	 * inherited. */
 	.sfd = 0xA7U,
 	/* In 802.15.4 mode the RADIO writes a link-quality octet where
-	 * the FCS begins, which is inside the PSDU; nothing past it. */
+	 * the FCS begins, behind the RSDU and any MIC, in the octets the
+	 * Frame Length counts; nothing past them. */
 	.rx_tail_octets = 0,
 	.octet_ticks = RSTX_NRF52_OCTET_250K_TICKS,
 	.rampup_ticks = RSTX_NRF52_RAMPUP_FAST_TICKS,
@@ -300,8 +305,10 @@ static const struct rstx_nrf52_phy nrf52_phy_ieee_250k = {
 		RSTX_NRF52_IEEE_HDR_OCTETS * RSTX_NRF52_OCTET_250K_TICKS,
 	.tx_lead_ticks = RSTX_NRF52_IEEE_TX_LEAD_TICKS,
 	.detect_ticks = RSTX_NRF52_IEEE_DETECT_TICKS,
-	/* phyMaxPacketSize, the FCS among its octets. */
-	.phy_max_psdu_length = RSTX_NRF52_IEEE_MAX_PSDU,
+	/* The longest Frame Length, the standard's phyMaxPacketSize, the FCS
+	 * among the octets it counts. */
+	.rsdu_max_length = RSTX_NRF52_IEEE_MAX_PSDU,
+	.phy_max_packet_size = RSTX_NRF52_IEEE_MAX_PACKET_SIZE,
 	.channel_min = RSTX_NRF52_IEEE_CHANNEL_MIN,
 	.channel_max = RSTX_NRF52_IEEE_CHANNEL_MAX,
 	.default_channel = RSTX_NRF52_IEEE_CHANNEL_DEFAULT,

@@ -16,7 +16,7 @@
  *   - an in-process "ether" connecting up to RSTX_SIM_MAX_NODES nodes:
  *     a TX whose PTA falls inside another node's armed RX window is
  *     delivered into that node's PacketBuffer, to what that buffer
- *     affords behind psdu_offset and what the declaration accepts, and
+ *     affords behind rsdu_offset and what the declaration accepts, and
  *     no further - a longer frame is stored to that bound and reported
  *     with its on-air length, which the RAL refuses
  *     ERROR_FRAME_REJECTED unless another condition concludes the
@@ -46,9 +46,9 @@
  *     phyTxRmarkerOffset carries, which is zero unless a client wrote
  *     one,
  *   - the frame occupies the air until
- *     pta + (psdu_length + mic + crc_octets) * ticks_per_octet, where
+ *     pta + (rsdu_length + mic + crc_octets) * ticks_per_octet, where
  *     mic is the integrity value a protected partition airs after the
- *     PSDU (zero otherwise) and crc_octets is the width of the check
+ *     RSDU (zero otherwise) and crc_octets is the width of the check
  *     field this binding specifies rather than a duration term on its
  *     own,
  *   - RX completes (rx_done) at end-of-frame unless another condition
@@ -63,9 +63,26 @@
  *     delivered to every listener whose window contains its own PTA,
  *     independently of the other, and a listener already holding a
  *     locked reception keeps it,
- *   - a target lies on the ether at the first tick at which the node's
- *     counter has reached it or at the tick after it, never before, and
- *     an arm whose target the scheduling lead no longer covers on the
+ *   - a transmission cancelled after its PTA, and not reported
+ *     complete by the abort, leaves its frame unfinished: a listener that locked it holds as sent only the
+ *     octets that left the air before the cancel, the complement of
+ *     each one after, announces its listed positions as their octet
+ *     times pass, and ends ERROR_FRAME_CORRUPTED at the end the
+ *     frame's length announces,
+ *   - every listed position a locked frame delivers is announced,
+ *     whatever the number listed: one trigger per reception is
+ *     pending, the next due, so RSTX_SIM_MAX_EVENTS bounds nothing a
+ *     reception lists,
+ *   - every instant a node's operation names - a transmission's
+ *     target, a window's two ends, the detection and frame deadlines
+ *     formed from them - is a reading of that node's own counter, and
+ *     lies on the ether at the first tick at which the counter has
+ *     reached it, never before; a received PTA is judged against the
+ *     window by the counter's reading at its arrival less
+ *     phyRxRmarkerOffset, the value the reception reports, so on a
+ *     node whose counter runs fast or slow the judgement, the deadlines
+ *     and the report are on one clock,
+ *   - an arm whose target the scheduling lead no longer covers on the
  *     ether's clock - on a node whose counter gains a tick or more over
  *     the lead, one the RAL admitted at exactly its lead - is refused,
  *     the receive arm as the transmit arm, so the operation is rejected
@@ -74,7 +91,9 @@
  *     passes inside a call: two samples one call takes of a clock read
  *     one instant,
  *   - there is no placement error: a frame's PTA is asserted equal to
- *     the instant its operation was armed for. So nothing here tells a
+ *     the instant its operation was armed for, which on a node whose
+ *     counter runs at another rate is the tick in which that counter
+ *     reaches it, the finest instant the ether has. So nothing here tells a
  *     transmission a stack drops for being late from one it places
  *     correctly, which is the limit behind the rule that a late TX is
  *     dropped rather than clamped - what a late one corrupts is a
@@ -93,8 +112,8 @@
  * over what arrived, at the instant the octets arrive. Declaring a
  * standard-defined PHY on a copy of this port's descriptor, which is
  * how the Configuration Service's declaration gate is reached, adds
- * that standard's framing to nothing - the arm refuses to carry a PPDU
- * for such a port.
+ * that standard's framing to nothing - the arm stops the run rather
+ * than carry a PPDU for such a port.
  *
  * These limits bound what this platform PRODUCES rather than what a
  * suite can reach through it: a test supplies its own port and its own
@@ -126,12 +145,12 @@ extern "C" {
 #define RSTX_SIM_MAX_NODES 4
 /** @brief Capacity of the simulator's internal timed-event queue. */
 #define RSTX_SIM_MAX_EVENTS 32
-/** @brief Widest PSDU this port stages a sealed frame for, which is the
- *         widest `phy_max_psdu_length` a test may configure. A
- *         protected PSDU and its MIC together stay inside that maximum,
+/** @brief Widest RSDU this port stages a sealed frame for, which is the
+ *         widest `rsdu_max_length` a test may configure. A
+ *         protected RSDU and its MIC together stay inside that maximum,
  *         and the seal and the arm read the record of the packet the
  *         intake measured, so no frame reaches past it; the staging
- *         holds the widest MIC behind the widest PSDU all the same, its
+ *         holds the widest MIC behind the widest RSDU all the same, its
  *         own bound refusing rather than writing past it. */
 #define RSTX_SIM_MAX_PSDU 255
 
@@ -173,9 +192,13 @@ extern "C" {
 /** @brief The system time accuracy rstx_sim_config_default() declares
  *         for one device, in parts per billion. */
 #define RSTX_SIM_DEFAULT_SYSTEM_TIME_ACCURACY_PPB 50000u
-/** @brief The longest PSDU the PHY of rstx_sim_config_default() carries,
- *         in octets. */
-#define RSTX_SIM_DEFAULT_PHY_MAX_PSDU_LENGTH 255
+/** @brief The longest RSDU the PHY of rstx_sim_config_default() carries,
+ *         in octets: its rsduMaxLength. */
+#define RSTX_SIM_DEFAULT_RSDU_MAX_LENGTH 255
+/** @brief `phyMaxPacketSize` of the simulated PHY: the 127 IEEE
+ *         802.15.4-2024 Table 12-2 (printed page 601) gives every PHY it
+ *         does not list, no standard defining this one. */
+#define RSTX_SIM_PHY_MAX_PACKET_SIZE 127u
 /** @brief The radio ticks one octet takes on air under
  *         rstx_sim_config_default(). */
 #define RSTX_SIM_DEFAULT_TICKS_PER_OCTET 128
@@ -195,9 +218,9 @@ extern "C" {
  * are conforming platforms and the oracle has to be able to be either:
  * a fault it cannot represent is a fault no suite can catch. The first
  * value is a counter that keeps counting across `SLEEP` and the second
- * one that stops; the upper layer may rely on neither, since the rule
- * ReadySTX runs, not yet the specification's, forbids it every pair of
- * instants captured across a sleep. The setting belongs to the ether,
+ * one that stops; the upper layer may rely on neither, since a pairing
+ * of TREF with radio time holds only until the RAL next enters `SLEEP`
+ * (core-overview.md, Radio time). The setting belongs to the ether,
  * one for every node on it, and is fixed when the ether is initialized;
  * the comment on each value below says what it does to a pair of
  * instants captured either side of a sleep.
@@ -250,6 +273,12 @@ struct rstx_sim_phy {
 	 *  framing, no channel plan and no standard behind it, which is
 	 *  what makes the field below this binding's own to specify. */
 	enum rstx_ral_phy_standard standard;
+	/** `phyMaxPacketSize`, served as the port's `phy_max_packet_size`:
+	 *  no standard defines this radio, so the attribute is the one
+	 *  ral-config-service.md imports, which IEEE 802.15.4-2024 Table
+	 *  12-2 gives as 127 for every PHY it does not list, whatever this
+	 *  radio's own PSDU bound. */
+	uint16_t max_packet_size;
 	/** Octets of check field after the PSDU. Asserted equal to
 	 *  rstx_sim_config::crc_octets at rstx_sim_ether_init(), so the
 	 *  extent in the modelled duration and the field cannot
@@ -289,9 +318,9 @@ const struct rstx_sim_phy *rstx_sim_phy(void);
  * settings at all; it belongs to rstx_sim_phy().
  */
 struct rstx_sim_config {
-	uint32_t tick_freq_hz;	/**< RAL_TICK_FREQ_HZ; default 16000000 (nRF52 parity).
+	uint32_t tick_freq_hz;	/**< radioTimeFrequency; default 16000000 (nRF52 parity).
 	 */
-	uint8_t tick_counter_width;	/**< RAL_TICK_COUNTER_WIDTH, 8 to 64; default 64 (nRF52 parity), lower to exercise wraparound.
+	uint8_t tick_counter_width;	/**< radioTimeCounterWidth, 8 to 64; default 64 (nRF52 parity), lower to exercise wraparound.
 	 */
 	uint32_t min_schedule_lead;	/**< Scheduling lead in ticks; default 640 (40 us ramp-up). Served as `radioSchedulingLead`.
 	 */
@@ -305,27 +334,29 @@ struct rstx_sim_config {
 	/** The node's rmarker calibration, in radio ticks: the values
 	 *  `phyRxRmarkerOffset` and `phyTxRmarkerOffset` hold from the RAL
 	 *  instance's initialisation, which is where a calibration enters
-	 *  on a port that has one - the binding's, not a primitive's - so
-	 *  Core reads the transmit one with the rest when it is
-	 *  initialised. Default 0. */
+	 *  on a port that has one - the binding's, not a primitive's - and
+	 *  what a Set writes over afterwards; Core reads the transmit one
+	 *  with the rest when it is initialised and both again before it
+	 *  schedules an action. Default 0. */
 	uint32_t rx_rmarker_offset;
 	uint32_t tx_rmarker_offset;	/**< See `rx_rmarker_offset`. */
-	uint16_t psdu_offset;	/**< PSDU offset inside buffer_data; default 0.
+	uint16_t rsdu_offset;	/**< RSDU offset inside buffer_data; default 0.
 	 */
 	uint16_t buffer_space_margin;	/**< bufferSpaceMargin served by the port; default 0.
 	 */
-	uint16_t phy_max_psdu_length;	/**< PHY_MAX_PSDU_LENGTH; default 255.
-	 */
-	/** Octets of this binding's check field that the PSDU counts as its
-	 *  own last octets, the port's `psdu_fcs_octets`. Default 0: the
-	 *  field follows the PSDU on air and is in no PacketBuffer. A test
-	 *  sets it to crc_octets to give the oracle a PHY whose standard
-	 *  counts its frame check sequence inside the PSDU, as IEEE 802.15.4
-	 *  does: the field is then the PSDU's last octets, computed by this
-	 *  port over the octets aired ahead of it and delivered in the
-	 *  receiver's PSDU, a protected frame's MIC airing between the third
-	 *  region and the field and delivered behind the PSDU. Asserted to
-	 *  be 0 or crc_octets at rstx_sim_ether_init(). */
+	uint16_t rsdu_max_length;	/**< rsduMaxLength; default 255. */
+	/** Octets of this binding's check field that the simulated PHY
+	 *  header's length counts, the port's `psdu_fcs_octets`. Default 0:
+	 *  the field follows the RSDU and any MIC on air and no length a
+	 *  frame states counts it. A test sets it to crc_octets to give the
+	 *  oracle a PHY whose length field counts its frame check sequence,
+	 *  as the IEEE 802.15.4 PHR does: the length a reception reports then
+	 *  counts the field, which the RAL refuses a frame too short to
+	 *  hold. Either way the field is in no PacketBuffer: this port
+	 *  computes it over the octets aired ahead of it on transmit and
+	 *  checks it on receive, and a protected frame's MIC airs between
+	 *  the third region and it. Asserted to be 0 or crc_octets at
+	 *  rstx_sim_ether_init(). */
 	uint8_t psdu_fcs_octets;
 	uint32_t ticks_per_octet;	/**< Air time per octet; default 128 (BLE 1M at 16 MHz).
 	 */
@@ -341,18 +372,22 @@ struct rstx_sim_config {
 	 *  rx_detect_ticks. Default 1600 (100 us). */
 	uint32_t detect_interval;
 	/** Declared transmit placement bound, the port's
-	 *  `TX_PLACEMENT_ACCURACY`. Default 0, declared with both rmarker
+	 *  `radioTxPlacementAccuracy`. Default 0, declared with both rmarker
 	 *  offsets 0, which is what this model really does: with no
 	 *  `phyTxRmarkerOffset` stored the ether places a transmitted PTA
 	 *  on air exactly at `tx_at`, and a stored one moves it earlier
 	 *  by exactly its value, so zero is a true bound under the
-	 *  offsets it is declared with rather than an absent one. */
+	 *  offsets it is declared with rather than an absent one. On a node
+	 *  whose counter runs at another rate the PTA is in the ether tick
+	 *  in which that counter reaches `tx_at`, which is exact to the
+	 *  counter's resolution. */
 	uint32_t tx_placement_accuracy;
 	/** Declared t_rx measurement bound, the port's
-	 *  `TRX_MEASUREMENT_ACCURACY`. Default 0 on the same ground:
+	 *  `radioRxMeasurementTolerance`. Default 0 on the same ground:
 	 *  with no `phyRxRmarkerOffset` stored the reported t_rx IS the
-	 *  on-air PTA in this model. */
-	uint32_t trx_measurement_accuracy;
+	 *  on-air PTA in this model, as the receiving node's own counter
+	 *  reads it at the PTA's tick. */
+	uint32_t rx_measurement_tolerance;
 	/** System time: one system tick per this many radio ticks
 	 *  (exact-ratio binding). Default 488 (~32.768 kHz from 16
 	 *  MHz). */
@@ -453,7 +488,8 @@ struct rstx_sim_node {
 	enum rstx_sim_op op;	/**< Armed operation kind. @note internal */
 	bool op_started;	/**< Ramp-up reported to the RAL. @note internal */
 	struct rstx_ral_packet_buffer *op_packet;	/**< PacketBuffer of the armed operation. @note internal */
-	struct rstx_ral_rx_params op_rx;	/**< Armed RX parameters. @note internal */
+	struct rstx_ral_rx_params op_rx;	/**< Armed RX parameters: rx_min_at held as an unmasked reading of this node's counter, and rx_max_at as that reading increased by the window's span modulo 2^64, the end's distance from rx_min_at being the difference of the two. @note internal
+	 */
 	uint64_t op_tx_at;	/**< Instant this node's transmission puts its PTA on air: the armed target less phyTxRmarkerOffset. @note internal
 	 */
 	rstx_ral_conf_value_t op_channel;	/**< `phyCurrentChannelInfo` latched when this operation was armed; what the ether matches transmitter against receiver on, never the live attribute. @note internal
@@ -466,7 +502,7 @@ struct rstx_sim_node {
 	uint64_t rx_pta;	/**< PTA of the frame being received. @note internal */
 	/** Octets of the frame being received that reached RAM, which is
 	 *  the frame's PSDU length bounded by what the receiving buffer
-	 *  affords behind `psdu_offset` and by `rx_bound`.
+	 *  affords behind `rsdu_offset` and by `rx_bound`.
 	 *  @note internal */
 	uint16_t rx_len;
 	/** The frame's complete on-air PSDU length, `W`, which is what the
@@ -483,6 +519,25 @@ struct rstx_sim_node {
 	 *  with its on-air length, which the RAL refuses for that
 	 *  length. @note internal */
 	bool rx_truncated;
+	/** The transmitter of the frame being received, and that
+	 *  transmitter's `air_seq` for it, so a cancel of that transmission
+	 *  reaches the listeners holding its frame and no others.
+	 *  @note internal */
+	const struct rstx_sim_node *rx_source;
+	/** `air_seq` of the frame being received. @note internal */
+	uint32_t rx_source_seq;
+	/** Ether instant past which no octet of the frame being received is
+	 *  delivered: its end, or its frame deadline where that comes first.
+	 *  A listed position whose octet completes after it is not
+	 *  announced. @note internal */
+	uint64_t rx_trigger_until;
+	/** Whether the trigger chain passes over `defer_trigger_index`,
+	 *  which rstx_sim_node_defer_trigger_to_outcome() hands to the
+	 *  outcome instead. @note internal */
+	bool rx_trigger_skip;
+	/** This node's operation has put its frame on air, so a cancel of
+	 *  it leaves the frame unfinished. @note internal */
+	bool tx_on_air;
 
 	/** Introspection for conformance tests: when RX ramp-up began. */
 	uint64_t last_listen_start;
@@ -505,13 +560,13 @@ struct rstx_sim_node {
 	 *  against an instant a client scheduled must add it back. */
 	uint64_t last_tx_pta;
 	/** The octets this node's radio was ARMED to put on air - the
-	 *  PSDU, and the MIC after it where the partition claims
+	 *  RSDU, and the MIC after it where the partition claims
 	 *  protection - which is also how long the frame occupies the
 	 *  ether. Latched at the arm because that is the only instant a
 	 *  port with hardware-timed ramp-up has: `nrf52_port_tx_arm`
 	 *  writes the PHY header octet before TASKS_TXEN and the first
 	 *  software instant afterwards is already inside the frame.
-	 *  Reading `psdu_length` at the PTA instead would model a radio no
+	 *  Reading `rsdu_length` at the PTA instead would model a radio no
 	 *  port can build. @note internal */
 	uint16_t armed_air_len;
 	/** Introspection: radio not in power saving. */
@@ -554,23 +609,26 @@ struct rstx_sim_node {
 	 *  this node, WITHOUT failing the checksum (set via
 	 *  rstx_sim_node_tamper_next_rx()). */
 	bool tamper_next_rx;
-	/** PSDU index whose bits the tampering flips. @note internal */
+	/** RSDU index whose bits the tampering flips. @note internal */
 	uint16_t tamper_index;
 	/** Bits the tampering flips at tamper_index. @note internal */
 	uint8_t tamper_mask;
 	/** Bits the tampering flips at tamper_index2. @note internal */
 	uint8_t tamper_mask2;
-	/** Second PSDU index the tampering flips, or
+	/** Second RSDU index the tampering flips, or
 	 *  #RSTX_SIM_TAMPER_NONE. @note internal */
 	uint16_t tamper_index2;
-	/** Fault injection: remaining arm attempts to refuse (set via
-	 *  rstx_sim_node_set_fail_arms()); RSTX_SIM_FAIL_ARMS_ALWAYS
-	 *  refuses until cleared. */
+	/** Fault injection: remaining arm attempts to refuse as targets
+	 *  found too close (set via rstx_sim_node_set_fail_arms());
+	 *  RSTX_SIM_FAIL_ARMS_ALWAYS refuses until cleared. */
 	uint32_t fail_arms;
 	/** Fault injection: remaining wakes to refuse (set via
 	 *  rstx_sim_node_set_fail_wakes()); RSTX_SIM_FAIL_ARMS_ALWAYS
 	 *  refuses until cleared. */
 	uint32_t fail_wakes;
+	/** Fault injection: the port reports radio time lost (set via
+	 *  rstx_sim_node_set_time_lost()). */
+	bool time_lost;
 	/** Fault injection: radio ticks the virtual clock advances on
 	 *  each refused arm (set via
 	 *  rstx_sim_node_set_fail_arm_advance()). */
@@ -617,17 +675,17 @@ struct rstx_sim_node {
 	 *  check - so the replay reports what sim_rx_end would have.
 	 *  @note internal */
 	bool latched_truncated;
-	/** Fault injection: raise one more PSDU trigger after the next
+	/** Fault injection: raise one more RSDU trigger after the next
 	 *  reception has ended (set via
 	 *  rstx_sim_node_trigger_after_next_rx()). */
 	bool late_trigger;
-	/** PSDU index of the injected late trigger. @note internal */
+	/** RSDU index of the injected late trigger. @note internal */
 	uint16_t late_trigger_index;
-	/** Fault injection: hold the next reception's PSDU trigger at one
+	/** Fault injection: hold the next reception's RSDU trigger at one
 	 *  index until its outcome is decided (set via
 	 *  rstx_sim_node_defer_trigger_to_outcome()). */
 	bool defer_trigger;
-	/** PSDU index of the held trigger. @note internal */
+	/** RSDU index of the held trigger. @note internal */
 	uint16_t defer_trigger_index;
 	/** Whether the reception being received delivered the held
 	 *  trigger's octet, so the trigger is owed. @note internal */
@@ -651,7 +709,8 @@ struct rstx_sim_node {
 	 *  no octet of the caller's buffer, so the frame it produces is
 	 *  composed here and the ether reads it from here rather than
 	 *  from the PacketBuffer. One area for the one operation a RAL
-	 *  holds, sized for the widest PSDU and the MIC after it.
+	 *  holds, sized for the widest RSDU and the MIC after it, and
+	 *  zeroed at every operation's end.
 	 *  @note internal */
 	uint8_t tx_frame[RSTX_SIM_MAX_PSDU + RSTX_SW_CCM_MIC_MAX];
 	/** Octets of `tx_frame`, from its first, this port holds final:
@@ -680,8 +739,8 @@ struct rstx_sim_node {
 	 *  find a target the RAL validated behind its lead.
 	 *  @note internal */
 	uint64_t seal_spent;
-	/** The frame this node airs where its PSDU counts the check field
-	 *  (rstx_sim_config::psdu_fcs_octets): the octets the port read,
+	/** The frame this node airs where its length field counts the check
+	 *  field (rstx_sim_config::psdu_fcs_octets): the octets the port read,
 	 *  then the field it computed over them, which is what the ether
 	 *  carries in place of the storage it read from. @note internal */
 	uint8_t air_composed[RSTX_SIM_MAX_PSDU + RSTX_SW_CCM_MIC_MAX];
@@ -719,7 +778,9 @@ struct rstx_sim_node {
 #define RSTX_SIM_CRYPTO_FAIL_SELF_TEST 0x1u
 /** @brief Cipher fault: key installation refuses. */
 #define RSTX_SIM_CRYPTO_FAIL_KEY    0x2u
-/** @brief Cipher fault: the random source is unavailable. */
+/** @brief Cipher fault: the random source is missing or fails, the one
+ *         state a draw from it is refused in; without it the source
+ *         works and every draw succeeds. */
 #define RSTX_SIM_CRYPTO_FAIL_RANDOM 0x4u
 /** @brief Cipher fault: seal, unseal and decipher fail as the engine
  *         itself would, which is a cipher failure and not a bad tag. */
@@ -840,7 +901,7 @@ void rstx_sim_advance_to(struct rstx_sim_ether *ether, uint64_t abs_ticks);
  * with it and the reception concludes with ERROR_FRAME_CORRUPTED
  * (exercising the ral-execution-service.md corruption path). No
  * delivered octet changes: what this models is interference in the
- * field rather than in the PSDU, which rstx_sim_node_damage_next_rx()
+ * field rather than in the RSDU, which rstx_sim_node_damage_next_rx()
  * models. It is applied after any recomputation, so it decides a frame
  * that is also tampered.
  *
@@ -878,10 +939,10 @@ void rstx_sim_node_set_drop_rx(struct rstx_sim_node *node, bool drop);
  * Implementation-level test harness API, not an OpenSTX primitive.
  *
  * @param node       Node whose next reception is altered.
- * @param psdu_index Octet of the received PSDU whose low bit flips.
+ * @param rsdu_index Octet of the received RSDU whose low bit flips.
  */
 void rstx_sim_node_tamper_next_rx(struct rstx_sim_node *node,
-				  uint16_t psdu_index);
+				  uint16_t rsdu_index);
 
 /**
  * @brief The same injection over a chosen set of bits rather than the
@@ -895,14 +956,14 @@ void rstx_sim_node_tamper_next_rx(struct rstx_sim_node *node,
  * knows which bits its own parser accepts names them here.
  *
  * @param node          Simulated node that will receive.
- * @param psdu_index_a  First PSDU index to alter.
+ * @param rsdu_index_a  First RSDU index to alter.
  * @param mask_a        Bits to flip at that index.
- * @param psdu_index_b  Second PSDU index, or RSTX_SIM_TAMPER_NONE.
+ * @param rsdu_index_b  Second RSDU index, or RSTX_SIM_TAMPER_NONE.
  * @param mask_b        Bits to flip at the second index.
  */
 void rstx_sim_node_tamper_next_rx_masked(struct rstx_sim_node *node,
-					 uint16_t psdu_index_a, uint8_t mask_a,
-					 uint16_t psdu_index_b,
+					 uint16_t rsdu_index_a, uint8_t mask_a,
+					 uint16_t rsdu_index_b,
 					 uint8_t mask_b);
 
 /**
@@ -910,7 +971,7 @@ void rstx_sim_node_tamper_next_rx_masked(struct rstx_sim_node *node,
  *        leave the check field computed over the octets it replaced.
  *
  * Implementation-level, not an OpenSTX primitive. Interference in the
- * PSDU rather than in the field, which is the one injection that can
+ * RSDU rather than in the field, which is the one injection that can
  * tell a model computing the field over the frame from one computing it
  * over nothing: the value the listener computes moves and the value the
  * frame carries does not, so the frame is not delivered as received:
@@ -922,11 +983,11 @@ void rstx_sim_node_tamper_next_rx_masked(struct rstx_sim_node *node,
  * did.
  *
  * @param node       Node whose next reception is damaged.
- * @param psdu_index Octet of the received PSDU to alter.
+ * @param rsdu_index Octet of the received RSDU to alter.
  * @param mask       Bits to flip at that index.
  */
 void rstx_sim_node_damage_next_rx(struct rstx_sim_node *node,
-				  uint16_t psdu_index, uint8_t mask);
+				  uint16_t rsdu_index, uint8_t mask);
 
 /**
  * @brief Make this node's cipher backend refuse the named operations.
@@ -962,13 +1023,14 @@ void rstx_sim_node_set_crypto_faults(struct rstx_sim_node *node,
  * the frames this node has aired, and it is what separates a second
  * look at one frame from the next frame.
  *
- * What it reports is the PSDU, in the order it went on air. The check
- * field this binding specifies follows those octets on air and is in
- * neither the length nor the pointer, because it is in no PacketBuffer
- * either; rstx_sim_node_last_air_check() is where it is read. Where
- * the ether's PSDU counts the field (rstx_sim_config::psdu_fcs_octets)
- * it is the reported octets' last ones instead, after a protected
- * frame's MIC.
+ * What it reports is the RSDU and a protected frame's MIC, in the order
+ * they went on air. The check field this binding specifies follows
+ * those octets on air and is in neither the length nor the pointer,
+ * because it is in no PacketBuffer either;
+ * rstx_sim_node_last_air_check() is where it is read. Where the ether's
+ * length field counts the field (rstx_sim_config::psdu_fcs_octets) it
+ * is the reported octets' last ones instead, after a protected frame's
+ * MIC.
  *
  * @param node Node whose last transmission to report.
  * @param out  Set to the aired octets; untouched where none were aired.
@@ -984,8 +1046,8 @@ uint16_t rstx_sim_node_last_air(const struct rstx_sim_node *node,
  * Implementation-level test harness API, not an OpenSTX primitive. The
  * field never occupies a PacketBuffer and is not among the octets
  * rstx_sim_node_last_air() reports, so this is the only place a suite
- * can read what the model computed - except on an ether whose PSDU
- * counts the field (rstx_sim_config::psdu_fcs_octets), where it is
+ * can read what the model computed - except on an ether whose length
+ * field counts the field (rstx_sim_config::psdu_fcs_octets), where it is
  * also those octets' last ones, most significant octet first.
  *
  * @param node Node whose last transmission to report.
@@ -1042,7 +1104,7 @@ bool rstx_sim_node_key_held(const struct rstx_sim_node *node);
  *        Service's back.
  *
  * The service refuses a `phyCurrentChannelInfo` write while the RAL is
- * `PENDING` or `RUNNING`, so no sequence of commands reaches the state
+ * `ACTIVE`, so no sequence of commands reaches the state
  * in which an operation is armed and the attribute moves afterwards.
  * This produces that state directly - it is what a relaxed intake rule
  * would produce - and lets a suite assert the rule that has to survive
@@ -1095,6 +1157,15 @@ void rstx_sim_node_set_channel_limit(struct rstx_sim_node *node,
  * node believes an instant has arrived. Zero, the default, is an exact
  * identity.
  *
+ * A skewed counter is no epoch-aligned integer division of the system
+ * clock, which is what a Core binding declaring an integer ratio states
+ * (`radio_ticks_per_system_tick` in include/readystx/core.h), so a Core
+ * over a skewed node is bound with that field 0: the ratio
+ * rstx_sim_core_port_init() fills is the ether's, which holds for an
+ * unskewed node only. The simulator cannot refuse the pairing itself,
+ * since a Core port names the ether and not the node whose RAL the Core
+ * drives.
+ *
  * Implementation-level test harness API, not an OpenSTX primitive.
  *
  * @param node Node whose counter rate is set.
@@ -1126,10 +1197,11 @@ uint64_t rstx_sim_node_counter_now(const struct rstx_sim_node *node);
  *
  * The port's tx_arm/rx_arm report failure without touching the radio,
  * which the RAL turns into a rejection at intake: no lifecycle is
- * opened and the command answers REJECTED. This reproduces what
- * hardware does when the target instant is consumed between intake
- * validation and the arm, and what a radio that is not operational
- * does to every arm.
+ * opened and the command answers REJECTED. Each refused arm is the one
+ * refusal a port makes, a target found too close at the arm, reproduced
+ * without arranging the timing that consumes the lead; a count of
+ * several, or RSTX_SIM_FAIL_ARMS_ALWAYS, is a node that finds every
+ * target too close, as one whose processor reaches each arm late does.
  *
  * Implementation-level test harness API, not an OpenSTX primitive.
  *
@@ -1143,7 +1215,7 @@ void rstx_sim_node_set_fail_arms(struct rstx_sim_node *node, uint32_t count);
  * @brief Refuse the node's next `count` wakes.
  *
  * The port's wakeup op reports that the radio could not be made
- * operational, which the RAL answers with `ERROR_NOT_ALLOWED` and the
+ * operational, which the RAL answers with `ERROR_WAKEUP_FAILED` and the
  * RAL staying in SLEEP. What a layer above does with a refused wake
  * is what this reaches.
  *
@@ -1154,6 +1226,27 @@ void rstx_sim_node_set_fail_arms(struct rstx_sim_node *node, uint32_t count);
  *              RSTX_SIM_FAIL_ARMS_ALWAYS refuses until cleared.
  */
 void rstx_sim_node_set_fail_wakes(struct rstx_sim_node *node, uint32_t count);
+
+/**
+ * @brief Make the node's port report radio time lost, or stop reporting it.
+ *
+ * The port's `time_lost` op answers @p lost, in every state and across
+ * every wake, until this is called again, as a port that lost count of
+ * its counter's increments outside SLEEP reports it for the rest of its
+ * boot, and a loss newly reported ends an operation armed and not yet
+ * started through the bound RAL (rstx_ral_port_on_time_lost), as a port
+ * does where it detects one; a started one runs to its own end, but for
+ * a scan with no frame detected, which ends ERROR_DETECTION_TIMEOUT at
+ * once, and from then on the node detects no frame.
+ * The simulator's counter loses nothing on its own, so this is what
+ * reaches the RAL's answers to a loss.
+ *
+ * Implementation-level test harness API, not an OpenSTX primitive.
+ *
+ * @param node Node to configure.
+ * @param lost Whether the port reports radio time lost.
+ */
+void rstx_sim_node_set_time_lost(struct rstx_sim_node *node, bool lost);
 
 /**
  * @brief Deliver every Core wake alarm this many system ticks after the
@@ -1240,9 +1333,9 @@ enum rstx_sim_refusal {
  *
  * Each issue of `command` that reaches the platform while the count is
  * not spent - the seed's draw - is refused there, as a random source
- * short of entropy refuses it, and spends one of the count. An issue
+ * that fails refuses it, and spends one of the count. An issue
  * the RAL refuses before it reaches the platform, or one this node's
- * cipher faults refuse first (rstx_sim_node_set_crypto_faults()),
+ * cipher faults (rstx_sim_node_set_crypto_faults()) refuse first,
  * spends none, and every other command, and every issue after the count
  * is spent, is served as usual. That is what lets a test reach a rule
  * of a layer above for a transmission Core rejects at its intake
@@ -1291,10 +1384,11 @@ void rstx_sim_node_complete_next_abort(struct rstx_sim_node *node);
  * The port reports ramp-up from inside op_abort(), which is what a
  * radio does when the operation started between the upper layer's
  * decision to cancel and the abort reaching the hardware. The RAL owes
- * that report the same cancel barrier as a completion: a ramp-up
- * reported from inside the abort would move the cancelled command to
- * RUNNING. Nothing of a transmission is judged at its ramp-up; its
- * octets are judged at the PTA. One-shot: the next abort consumes it
+ * that report what it owes a completion from inside the abort: it closes
+ * nothing, and the cancelled command concludes as the cancel decided,
+ * ACTIVE until then, the ramp-up being no state transition. Nothing of
+ * a transmission is judged at its ramp-up; its octets are judged at the
+ * PTA. One-shot: the next abort consumes it
  * whether or not it fires, so a request that finds nothing to report
  * cannot go off at an unrelated abort later. It fires only for an
  * operation whose ramp-up has not already been reported, and counts in
@@ -1310,7 +1404,7 @@ void rstx_sim_node_start_next_abort(struct rstx_sim_node *node);
 enum rstx_sim_abort_report {
 	/** Nothing. */
 	RSTX_SIM_ABORT_REPORT_NONE = 0,
-	/** The armed reception's next PSDU trigger, through
+	/** The armed reception's next RSDU trigger, through
 	 *  rstx_ral_port_on_rx_data(), where a frame is on air into the
 	 *  node and a trigger of it is still to come. */
 	RSTX_SIM_ABORT_REPORT_TRIGGER,
@@ -1328,7 +1422,7 @@ enum rstx_sim_abort_report {
  *        outcome.
  *
  * The port makes `report` about the armed operation from inside
- * op_abort(), which is what a radio does when a PSDU trigger fires, or
+ * op_abort(), which is what a radio does when an RSDU trigger fires, or
  * a deadline the port judges at the radio's start stops the
  * transmission, between the upper layer's decision to cancel and the
  * abort reaching the hardware. The RAL owes it the same barrier as a
@@ -1391,7 +1485,7 @@ void rstx_sim_node_latch_next_abort(struct rstx_sim_node *node);
 bool rstx_sim_node_replay_latched(struct rstx_sim_node *node);
 
 /**
- * @brief Raise one PSDU trigger after the next reception has ended.
+ * @brief Raise one RSDU trigger after the next reception has ended.
  *
  * Models a bit-counter match that escapes into the context after its
  * own operation. A trigger event may not come later than the end
@@ -1402,16 +1496,16 @@ bool rstx_sim_node_replay_latched(struct rstx_sim_node *node);
  * Implementation-level test harness API, not an OpenSTX primitive.
  *
  * @param node       Node whose next reception raises the late trigger.
- * @param psdu_index PSDU index the injected trigger carries.
+ * @param rsdu_index RSDU index the injected trigger carries.
  */
 void rstx_sim_node_trigger_after_next_rx(struct rstx_sim_node *node,
-					 uint16_t psdu_index);
+					 uint16_t rsdu_index);
 
 /**
- * @brief Hold one PSDU trigger of the next reception until its outcome
+ * @brief Hold one RSDU trigger of the next reception until its outcome
  *        is decided.
  *
- * The trigger at @p psdu_index is not raised when its octet arrives.
+ * The trigger at @p rsdu_index is not raised when its octet arrives.
  * Where the reception delivered that octet, the trigger is raised from
  * the context that decides the outcome - the end of the frame or the
  * frame deadline - after that decision and before the outcome is
@@ -1429,12 +1523,12 @@ void rstx_sim_node_trigger_after_next_rx(struct rstx_sim_node *node,
  * Implementation-level test harness API, not an OpenSTX primitive.
  *
  * @param node       Node whose next reception holds the trigger back.
- * @param psdu_index PSDU index of the trigger to hold; only an index
- *                   the reception lists in `psdu_trigger_indexes` is
+ * @param rsdu_index RSDU index of the trigger to hold; only an index
+ *                   the reception lists in `rsdu_trigger_indexes` is
  *                   raised at all.
  */
 void rstx_sim_node_defer_trigger_to_outcome(struct rstx_sim_node *node,
-					    uint16_t psdu_index);
+					    uint16_t rsdu_index);
 
 #ifdef __cplusplus
 }

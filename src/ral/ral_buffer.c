@@ -78,23 +78,14 @@ static bool pool_member_live(const struct rstx_ral *ral,
 	return false;
 }
 
-/**
- * @brief Clip an offset into the PSDU to the room `buffer_data` holds.
- *
- * Where an offset into the PSDU lies against the room `buffer_data`
- * holds behind the `psdu` reference, where the ownership question is
- * asked: the octets an operation owns are octets of `buffer_data`,
- * so the question is asked over that room alone.
- *
- * @param pb The PacketBuffer.
- * @param at The offset into the PSDU.
- * @return @p at, or the room where @p at lies past it.
+/*
+ * A schedule command's `packet` is held to the same membership the
+ * Buffer Manager's commands are: a live instance of THIS RAL's pool.
  */
-static uint16_t room_at(const struct rstx_ral_packet_buffer *pb, uint32_t at)
+bool rstx_ral_buffer_live(const struct rstx_ral *ral,
+			  const struct rstx_ral_packet_buffer *packet_buffer)
 {
-	const uint16_t room = rstx_ral_psdu_room(pb);
-
-	return at > room ? room : (uint16_t)at;
+	return pool_member_live(ral, packet_buffer);
 }
 
 /**
@@ -107,15 +98,19 @@ static uint16_t room_at(const struct rstx_ral_packet_buffer *pb, uint32_t at)
  *
  * 1. no partition declared, whatever the addressing mode;
  * 2. `to < from`, or `to` past the bound `S` of the parameters' Valid
- *    Range `[0, S]` - `psdu_length - F` under absolute addressing, `F`
- *    being the FCS the PSDU carries, the named region's configured size
- *    otherwise, which is its size among the regions `rstx_ral_region_at`
- *    places - both read off the PacketBuffer as it stands, or, while a
- *    reception into it is active, off the partition that reception is
- *    measured against and delivered into. A region-relative range past
+ *    Range `[0, S]` - `rsdu_length` under absolute addressing, the
+ *    named region's configured size otherwise, which is its size among the regions `rstx_ral_region_at`
+ *    places over the declared partition - the length read off the
+ *    PacketBuffer as it stands, or, while a reception into it is
+ *    active, off the partition that reception is measured against and
+ *    delivered into. A region-relative range past
  *    its region is refused rather than truncated or spilled into the
  *    next one, and `from = to = S` lies inside both ranges and is well
- *    formed;
+ *    formed. Under the same condition and status, a range whose end, as
+ *    an offset into the RSDU, lies past the octets `buffer_data` holds
+ *    from the `rsdu` reference on, whatever `rsdu_length` a client has
+ *    written: no octet it names exists, as the transmit intake refuses
+ *    a `rsdu_length` that room cannot hold;
  * 3. any octet of the range the RAL's. `reading` carries the
  *    exception a read of an early-reported prefix takes, which a
  *    report of a write does not.
@@ -147,14 +142,14 @@ static enum rstx_ral_status range_status(const struct rstx_ral *ral,
 	uint16_t bound = 0U;
 	uint32_t origin;
 	/*
-	 * The length and the region sizes the range is judged against. While
-	 * a reception into the buffer is active they are the partition that
-	 * reception is measured against and delivers into, as declared - the
-	 * record its acceptance took - and not what a client or an earlier
-	 * reception has written into the fields since, so a prefix a data
-	 * event reports is a range this command serves. Otherwise the fields
-	 * as they stand. Where the octets lie, and whose they are, is the
-	 * buffer's own either way.
+	 * The length the range is judged against. While a reception into the
+	 * buffer is active it is the length the partition that reception is
+	 * measured against was declared at - the record its acceptance took -
+	 * and not what a client or an earlier reception has written into the
+	 * field since, so a prefix a data event reports is a range this
+	 * command serves. Otherwise the field as it stands. The regions are
+	 * the declared partition's either way, and where the octets lie, and
+	 * whose they are, is the buffer's own.
 	 */
 	const struct rstx_ral_packet_buffer *rec =
 		(ral->active_packet == pb &&
@@ -168,17 +163,9 @@ static enum rstx_ral_status range_status(const struct rstx_ral *ral,
 		return RSTX_RAL_ERROR_REGION_NOT_CONFIGURED;
 	}
 	if (addressing_mode == RSTX_RAL_BUFFER_REGION_ABSOLUTE) {
-		/* The PSDU directly: offset 0 is its first octet and the
-		 * bound is the frame content's end, `psdu_length - F`,
-		 * whatever region an octet falls in - the FCS is no octet a
-		 * client addresses. A `psdu_length` a client set below `F`
-		 * leaves `[0, S]` empty, so no range is well formed. */
-		const uint16_t fcs = rstx_ral_psdu_fcs_len(ral);
-
-		if (rec->psdu_length < fcs) {
-			return RSTX_RAL_ERROR_INVALID_BUFFER_RANGE;
-		}
-		bound = (uint16_t)(rec->psdu_length - fcs);
+		/* The RSDU directly: offset 0 is its first octet and the
+		 * bound is `rsdu_length`, whatever region an octet falls in. */
+		bound = rec->rsdu_length;
 	} else if (!rstx_ral_region_at(ral, rec, addressing_mode, &base,
 				       &bound)) {
 		return RSTX_RAL_ERROR_INVALID_PARAMETER;
@@ -186,13 +173,17 @@ static enum rstx_ral_status range_status(const struct rstx_ral *ral,
 	if (to < from || to > bound) {
 		return RSTX_RAL_ERROR_INVALID_BUFFER_RANGE;
 	}
-	/* An absolute offset is measured from the `psdu` reference, a
+	/* An absolute offset is measured from the `rsdu` reference, a
 	 * region-relative one from where the partition puts the region,
-	 * and ownership is asked of the offsets into the PSDU that
-	 * result. */
+	 * and ownership is asked of the offsets into the RSDU that
+	 * result, which lie inside `buffer_data`: a range ending past the
+	 * room behind the reference names octets that do not exist. */
 	origin = base;
-	if (rstx_ral_buffer_owned(ral, pb, room_at(pb, origin + from),
-				  room_at(pb, origin + to), reading)) {
+	if (origin + to > rstx_ral_rsdu_room(pb)) {
+		return RSTX_RAL_ERROR_INVALID_BUFFER_RANGE;
+	}
+	if (rstx_ral_buffer_owned(ral, pb, (uint16_t)(origin + from),
+				  (uint16_t)(origin + to), reading)) {
 		return RSTX_RAL_ERROR_DATA_NOT_READY;
 	}
 	return RSTX_RAL_SUCCESS;
@@ -219,7 +210,7 @@ int rstx_ral_buffer_create(struct rstx_ral *ral,
 		   buffer_size < rstx_ral_buffer_space_margin(ral)) {
 		/* A buffer of either type that cannot hold the
 		 * bufferSpaceMargin this RAL serves, the image's MIC
-		 * included, with a PSDU of any length behind it - no
+		 * included, with an RSDU of any length behind it - no
 		 * octets being one of them, so the margin alone is the
 		 * minimal buffer - where rule 1 has not refused it. */
 		status = RSTX_RAL_ERROR_INVALID_PARAMETER;
@@ -243,22 +234,22 @@ int rstx_ral_buffer_create(struct rstx_ral *ral,
 				(uint8_t)RSTX_RAL_BUFFER_TYPE_GENERAL_PURPOSE;
 			pb->buffer_data = buffer_data;
 			pb->buffer_size = buffer_size;
-			/* Where the port places the PSDU, fixed for the
+			/* Where the port places the RSDU, fixed for the
 			 * PacketBuffer's lifetime. */
-			pb->psdu = buffer_data + ral->port->psdu_offset;
-			pb->psdu_length = 0;
+			pb->rsdu = buffer_data + ral->port->rsdu_offset;
+			pb->rsdu_length = 0;
 			/*
 			 * The three region references have no partition
 			 * behind them until one is declared, which the
 			 * Buffer Manager leaves undefined; the declaration
 			 * is their only writer.
 			 */
-			pb->psdu_region_unsecured = NULL;
-			pb->psdu_region_authenticated = NULL;
-			pb->psdu_region_encrypted = NULL;
-			pb->psdu_region_unsecured_size = 0;
-			pb->psdu_region_authenticated_size = 0;
-			pb->psdu_region_encrypted_size = 0;
+			pb->rsdu_region_unsecured = NULL;
+			pb->rsdu_region_authenticated = NULL;
+			pb->rsdu_region_encrypted = NULL;
+			pb->rsdu_region_unsecured_size = 0;
+			pb->rsdu_region_authenticated_size = 0;
+			pb->rsdu_region_encrypted_size = 0;
 			pb->partition_unsecured_size = 0;
 			pb->partition_authenticated_size = 0;
 			pb->partition_encrypted_size = 0;
@@ -310,48 +301,45 @@ void rstx_ral_buffer_release(struct rstx_ral *ral,
 
 /*
  * The record an accepted reception's range commands read: the client's
- * instance with the length and the three region sizes the partition was
- * declared with, which the reception is measured against and delivers
- * into whatever the fields hold. Taken at the acceptance; no
- * declaration reaches the buffer while the reception owns it, so it
- * stays the partition in effect until the reception's terminal event,
- * from which the fields as they stand - the delivered frame's, after a
- * SUCCESS - are read again.
+ * instance with the length the partition was declared at, which the
+ * reception is measured against whatever the field holds, the regions
+ * being the declared partition's in every record. Taken at the
+ * acceptance; no declaration reaches the buffer while the reception
+ * owns it, so it stays the partition in effect until the reception's
+ * terminal event, from which the field as it stands - the delivered
+ * frame's, after a SUCCESS - is read again.
  */
 void rstx_ral_buffer_rx_record(struct rstx_ral *ral,
 			       const struct rstx_ral_packet_buffer *pb)
 {
 	ral->rx_packet = *pb;
-	ral->rx_packet.psdu_length = pb->partition_psdu_len;
-	ral->rx_packet.psdu_region_unsecured_size = pb->partition_unsecured_size;
-	ral->rx_packet.psdu_region_authenticated_size =
-		pb->partition_authenticated_size;
-	ral->rx_packet.psdu_region_encrypted_size =
-		pb->partition_encrypted_size;
+	ral->rx_packet.rsdu_length = pb->partition_rsdu_len;
 }
 
 /*
  * A successful reception's length, and the boundary it moves. The RAL
- * sets `psdu_length` to `W - M`, the frame less the MIC it removed, and
- * the last non-empty region of the partition as declared then ends at
- * `psdu_length - F`, the regions ahead of it keeping their declared
- * sizes. The length rules held the frame to at most the declaration on
- * every partition and, on a protected one, to at least its clear regions
- * and its FCS, so the end lies inside the declared last region; an
- * authenticated region that is the last is then the whole frame content
- * after the unsecured one, and its end does not move. A partition whose
- * three regions are empty has no last region to end.
+ * sets `rsdu_length` to the length of the received RSDU, and the last
+ * non-empty region of the partition as declared is reduced by the
+ * difference between the declared and the received length, the regions
+ * ahead of it keeping their declared sizes. The length rules held the
+ * RSDU to at most the declaration on every partition and, on a protected
+ * one, to at least its clear regions, so the end lies inside the
+ * declared last region; an authenticated region that is the last is
+ * then the whole RSDU after the unsecured one, and its end does not
+ * move. A partition whose three regions are empty has no last region to
+ * end.
  */
 void rstx_ral_buffer_rx_delivered(struct rstx_ral *ral,
 				  struct rstx_ral_packet_buffer *pb,
-				  uint16_t psdu_length)
+				  uint16_t rsdu_length)
 {
-	const uint16_t end = (uint16_t)(psdu_length - rstx_ral_psdu_fcs_len(ral));
+	const uint16_t end = rsdu_length;
 	uint16_t unsecured = pb->partition_unsecured_size;
 	uint16_t authenticated = pb->partition_authenticated_size;
 	uint16_t encrypted = pb->partition_encrypted_size;
 
-	pb->psdu_length = psdu_length;
+	(void)ral;
+	pb->rsdu_length = rsdu_length;
 	if (encrypted != 0U) {
 		encrypted = (uint16_t)(end - unsecured - authenticated);
 	} else if (authenticated != 0U) {
@@ -359,9 +347,9 @@ void rstx_ral_buffer_rx_delivered(struct rstx_ral *ral,
 	} else if (unsecured != 0U) {
 		unsecured = end;
 	}
-	pb->psdu_region_unsecured_size = unsecured;
-	pb->psdu_region_authenticated_size = authenticated;
-	pb->psdu_region_encrypted_size = encrypted;
+	pb->rsdu_region_unsecured_size = unsecured;
+	pb->rsdu_region_authenticated_size = authenticated;
+	pb->rsdu_region_encrypted_size = encrypted;
 }
 
 int rstx_ral_buffer_delete(struct rstx_ral *ral,
@@ -398,31 +386,31 @@ int rstx_ral_buffer_delete(struct rstx_ral *ral,
 int rstx_ral_buffer_configure_regions(struct rstx_ral *ral,
 				      struct rstx_ral_packet_buffer *packet_buffer,
 				      uint16_t region_unsecured_size, uint16_t region_authenticated_size,
-				      uint16_t psdu_length)
+				      uint16_t rsdu_length)
 {
 	enum rstx_ral_status status;
-	/*
-	 * The frame check sequence a PHY counts inside its PSDU, which is
-	 * the PSDU's last octets and lies in none of the three regions: the
-	 * port computes it and no client supplies it, so the third region
-	 * ends that many octets short of `psdu_length`.
-	 */
-	const uint16_t fcs = rstx_ral_psdu_fcs_len(ral);
 	struct rstx_ral_event evt = {
 		.id = RSTX_RAL_EVT_BUFFER_CONFIGURE_REGIONS_END,
 	};
 
 	/*
-	 * The refusal paragraphs are taken in the order the command's
-	 * description states them, the first that applies deciding:
-	 * ownership, then the buffer fit, then the partitions a RAL
-	 * supports, then the PHY's bound on a protected partition and its
-	 * MIC. A stale instance names no PacketBuffer and is answered
-	 * ahead of all of them. Sizes that describe no partition are this
-	 * RAL's refusal and sit where the first paragraph needing a
-	 * partition is: the fit reads `psdu_length` alone, and what a RAL
-	 * supports is judged over the regions the sizes describe.
+	 * The refusals are taken in the order the command's description
+	 * states them, the first that applies deciding: ownership, then the
+	 * numbered conditions of ERROR_INVALID_BUFFER_RANGE, then the
+	 * partitions a RAL supports. A stale instance names no PacketBuffer
+	 * and is answered ahead of all of them. The numbered conditions all
+	 * end with the one status, so their own order decides nothing.
 	 */
+	const bool sizes_held = (uint32_t)region_unsecured_size +
+				region_authenticated_size <= rsdu_length;
+	/* A partition is protected where its authenticated or encrypted
+	 * region is non-empty (ral-overview.md "RSDU Length"); the
+	 * encrypted region is what `rsdu_length` leaves after the two sized
+	 * regions, so one of them is non-empty exactly where the unsecured
+	 * region does not run to `rsdu_length`. */
+	const bool protected_partition =
+		(uint32_t)region_unsecured_size != rsdu_length;
+
 	if (!pool_member_live(ral, packet_buffer)) {
 		status = RSTX_RAL_ERROR_BUFFER_NOT_FOUND;
 	} else if (rstx_ral_buffer_owned(ral, packet_buffer, 0,
@@ -433,7 +421,7 @@ int rstx_ral_buffer_configure_regions(struct rstx_ral *ral,
 		 * writing, so it is refused and the partition standing at the
 		 * time keeps working (ral-buffer-manager-service.md
 		 * "Ownership of Buffer Data"). The extent asked is every
-		 * offset into the PSDU the buffer could hold, which reaches
+		 * offset into the RSDU the buffer could hold, which reaches
 		 * whatever a transmission has committed and is non-empty for
 		 * the reception that owns all of it. A transmission that has
 		 * committed nothing owns nothing, so a declaration for its
@@ -442,72 +430,58 @@ int rstx_ral_buffer_configure_regions(struct rstx_ral *ral,
 		 * record its intake took.
 		 */
 		status = RSTX_RAL_ERROR_BUFFER_NOT_READY;
-	} else if ((uint32_t)psdu_length + rstx_ral_buffer_space_margin(ral) >
+	} else if (!sizes_held) {
+		/* Condition 1: `rsdu_length` less than
+		 * `region_unsecured_size + region_authenticated_size`. */
+		status = RSTX_RAL_ERROR_INVALID_BUFFER_RANGE;
+	} else if (rsdu_length > ral->port->rsdu_max_length) {
+		/* Condition 2: `rsdu_length` past `rsduMaxLength`, on every
+		 * partition. */
+		status = RSTX_RAL_ERROR_INVALID_BUFFER_RANGE;
+	} else if (protected_partition &&
+		   (uint32_t)rsdu_length + rstx_ral_mic_size(ral) >
+		   ral->port->rsdu_max_length) {
+		/*
+		 * Condition 3: a protected partition past
+		 * `rsduMaxLength - micSize`. The width is the one `micSize`
+		 * holds now; the schedule commands measure the frame again at
+		 * their intake against the width it holds then.
+		 */
+		status = RSTX_RAL_ERROR_INVALID_BUFFER_RANGE;
+	} else if ((uint32_t)rsdu_length + rstx_ral_buffer_space_margin(ral) >
 		   packet_buffer->buffer_size) {
 		/*
-		 * The PSDU a declaration names has to fit the buffer less
-		 * the bufferSpaceMargin this RAL serves. The margin holds
-		 * the headroom ahead of the `psdu` reference - a port whose
-		 * PSDU starts past its own margin is refused at the bind -
-		 * and the tailroom a MIC takes behind the PSDU wherever a
-		 * cipher backend is bound, so a partition accepted here is
+		 * Condition 4: the RSDU a declaration names has to fit the
+		 * buffer less the bufferSpaceMargin this RAL serves. The
+		 * margin holds the headroom ahead of the `rsdu` reference - a
+		 * port whose RSDU starts past its own margin is refused at the
+		 * bind - and the tailroom a MIC takes behind the RSDU wherever
+		 * a cipher backend is bound, so a partition accepted here is
 		 * one a frame of it arrives into whole.
 		 */
 		status = RSTX_RAL_ERROR_INVALID_BUFFER_RANGE;
-	} else if ((uint32_t)region_unsecured_size + region_authenticated_size +
-		   fcs > psdu_length) {
-		/* The two sizes have to fit inside the PSDU that contains
-		 * them, or they describe no partition at all. The document
-		 * states that as a parameter range and gives the command no
-		 * status for breaking it, so this binding's status answers
-		 * it. Nor may they reach the frame check sequence at the
-		 * PSDU's end, which no region holds: sizes reaching into it
-		 * describe no partition of this PHY's PSDU either. One
-		 * comparison holds both, since the second bound contains the
-		 * first. */
-		status = RSTX_RAL_ERROR_INVALID_PARAMETER;
-	} else if (ral->port->crypto == NULL &&
-		   (uint32_t)region_unsecured_size + fcs != psdu_length) {
+	} else if (ral->port->crypto == NULL && protected_partition) {
 		/*
 		 * A RAL that has no cipher supports only the partitions
 		 * whose authenticated and encrypted regions are empty: it
 		 * can produce neither authentication nor encryption, and
 		 * accepting a request for either would mean transmitting
-		 * unprotected octets a client asked to be protected. The
-		 * encrypted region is what the declared length leaves after
-		 * the two sized regions and a frame check sequence the PSDU
-		 * counts, so it is empty exactly where the unsecured region
-		 * runs to that sequence. A RAL that binds one supports
-		 * every partition, a non-empty authenticated region on
-		 * every PHY included, whatever its key state: the
-		 * scheduling commands check the key.
+		 * unprotected octets a client asked to be protected. A RAL
+		 * that binds one supports every partition, a non-empty
+		 * authenticated region on every PHY included, whatever its
+		 * key state: the scheduling commands check the key. The
+		 * paragraph stating it follows the numbered list, so a
+		 * protected partition past a bound on a cipherless RAL is
+		 * refused for its range.
 		 */
 		status = RSTX_RAL_ERROR_UNSUPPORTED_PARTITION;
-	} else if ((uint32_t)region_unsecured_size + fcs != psdu_length &&
-		   (uint32_t)psdu_length + rstx_ral_mic_size(ral) >
-		   ral->port->phy_max_psdu_length) {
-		/*
-		 * A partition with a non-empty authenticated or encrypted
-		 * region puts a MIC of `micSize` octets on air behind the
-		 * PSDU, and the two together may not exceed the PHY's
-		 * maximum. The two protected regions together are what the
-		 * PSDU leaves after the unsecured region and the frame check
-		 * sequence, so one of them is non-empty exactly where the
-		 * unsecured region does not run to that sequence, as for the
-		 * refusal above. An unprotected partition is not measured
-		 * against the maximum here: the schedule commands' item 4
-		 * bounds its frame. The width is the one `micSize` holds now;
-		 * the schedule commands measure the frame again at their
-		 * intake against the width it holds then.
-		 */
-		status = RSTX_RAL_ERROR_INVALID_BUFFER_RANGE;
 	} else {
-		uint8_t *psdu;
+		uint8_t *rsdu;
 
-		packet_buffer->psdu_region_unsecured_size = region_unsecured_size;
-		packet_buffer->psdu_region_authenticated_size = region_authenticated_size;
-		packet_buffer->psdu_region_encrypted_size =
-			(uint16_t)(psdu_length - fcs - region_unsecured_size -
+		packet_buffer->rsdu_region_unsecured_size = region_unsecured_size;
+		packet_buffer->rsdu_region_authenticated_size = region_authenticated_size;
+		packet_buffer->rsdu_region_encrypted_size =
+			(uint16_t)(rsdu_length - region_unsecured_size -
 				   region_authenticated_size);
 		/* The partition as declared, which a successful reception's
 		 * moved boundary leaves alone. */
@@ -515,8 +489,8 @@ int rstx_ral_buffer_configure_regions(struct rstx_ral *ral,
 		packet_buffer->partition_authenticated_size =
 			region_authenticated_size;
 		packet_buffer->partition_encrypted_size =
-			packet_buffer->psdu_region_encrypted_size;
-		packet_buffer->partition_psdu_len = psdu_length;
+			packet_buffer->rsdu_region_encrypted_size;
+		packet_buffer->partition_rsdu_len = rsdu_length;
 		/*
 		 * The field the Buffer Manager gives this command to
 		 * write. It is set here rather than at intake because a
@@ -524,15 +498,17 @@ int rstx_ral_buffer_configure_regions(struct rstx_ral *ral,
 		 * whatever it was, and a length written ahead of the
 		 * refusal would describe a partition that is not there.
 		 * The two sizes above fix the boundaries and the field
-		 * fixes the end of the third region, whatever length the
-		 * client writes into it afterwards; only a reception is
-		 * measured against the length declared here.
+		 * fixes the end of the third region; a length the client
+		 * writes into it afterwards ends the regions earlier where
+		 * it is shorter and reaches no region where it is longer,
+		 * and a reception is measured against the length declared
+		 * here.
 		 */
-		packet_buffer->psdu_length = psdu_length;
+		packet_buffer->rsdu_length = rsdu_length;
 		packet_buffer->region_configured = true;
 		/*
 		 * Where each declared region starts, so a client can parse
-		 * one without arithmetic on the `psdu` reference. The
+		 * one without arithmetic on the `rsdu` reference. The
 		 * declaration is the only writer, and a reference states a
 		 * POSITION the partition fixes, not that the octets under it
 		 * are valid. The Buffer Manager defines a reference only
@@ -541,12 +517,12 @@ int rstx_ral_buffer_configure_regions(struct rstx_ral *ral,
 		 * What makes the CONTENT coherent is
 		 * `rstx_ral_buffer_ensure_available`.
 		 */
-		psdu = packet_buffer->psdu;
-		packet_buffer->psdu_region_unsecured = psdu;
-		packet_buffer->psdu_region_authenticated =
-			psdu + region_unsecured_size;
-		packet_buffer->psdu_region_encrypted =
-			psdu + region_unsecured_size + region_authenticated_size;
+		rsdu = packet_buffer->rsdu;
+		packet_buffer->rsdu_region_unsecured = rsdu;
+		packet_buffer->rsdu_region_authenticated =
+			rsdu + region_unsecured_size;
+		packet_buffer->rsdu_region_encrypted =
+			rsdu + region_unsecured_size + region_authenticated_size;
 		status = RSTX_RAL_SUCCESS;
 	}
 

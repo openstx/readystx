@@ -25,6 +25,9 @@
  * (CONFIG_READYSTX_BCAST_NSLOTS / _NTX).
  */
 
+#include <stddef.h>
+#include <string.h>
+
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 /* The part's own identifier, which every node's short address is
@@ -36,10 +39,41 @@
 #include <zephyr/sys/byteorder.h>
 #endif
 
+#if defined(CONFIG_READYSTX_SAMPLE_TFC_PERSIST)
+#include <zephyr/settings/settings.h>
+#include <zephyr/kvss/nvs.h>
+#include <zephyr/storage/flash_map.h>
+#include <zephyr/sys/crc.h>
+#endif
+
 #include <readystx/readystx.h>
 #include <nrf52/nrf52_port.h>
+#include <nrf52/nrf52_phy.h>
 
 LOG_MODULE_REGISTER(bcast_sample, CONFIG_READYSTX_LOG_LEVEL);
+
+/** The bound PHY's `radioSchedulingLead`, in radio ticks: the port
+ * descriptor's scheduling lead for the PHY this image binds. */
+#if defined(CONFIG_READYSTX_NRF52_PHY_IEEE)
+#define SAMPLE_SCHEDULE_LEAD RSTX_NRF52_IEEE_SCHEDULE_LEAD
+#else
+#define SAMPLE_SCHEDULE_LEAD RSTX_NRF52_BLE_SCHEDULE_LEAD
+#endif
+
+/**
+ * `BCAST_TX_LEAD` as this binding states it: the bound PHY's
+ * `radioSchedulingLead`, increased by the transmit calibration the
+ * sample gives the port (`phyTxRmarkerOffset`), radio ticks at
+ * RSTX_NRF52_TICK_FREQ_HZ, expressed in ticks of the system clock the
+ * port binds Core to, CONFIG_SYS_CLOCK_TICKS_PER_SEC, and rounded up,
+ * so that an instant this many system ticks after another lies at least
+ * the lead after it in radio time.
+ */
+#define SAMPLE_TX_LEAD_SYS                                              \
+	((uint32_t)DIV_ROUND_UP(((uint64_t)SAMPLE_SCHEDULE_LEAD +           \
+				 CONFIG_READYSTX_SAMPLE_TX_RMARKER) *       \
+					CONFIG_SYS_CLOCK_TICKS_PER_SEC,     \
+				RSTX_NRF52_TICK_FREQ_HZ))
 
 /** The stack this sample brings up. */
 static struct rstx_stack stack;
@@ -359,15 +393,17 @@ static void sample_hop_map(struct rstx_bcast_config *cfg)
  * run off the end anyway, because a constant that reaches here wrong is
  * one nothing else would report.
  *
- * @param cfg The configuration to write.
+ * @param cfg   The configuration to write.
+ * @param sched What the start is given, which carries the key.
  * @return 0, or -EINVAL where the key string is not 32 hexadecimal characters.
  */
-static int sample_protection(struct rstx_bcast_config *cfg)
+static int sample_protection(struct rstx_bcast_config *cfg,
+			     struct rstx_bcast_sched *sched)
 {
 #if defined(CONFIG_READYSTX_SECURITY)
 	static const char key_hex[] = CONFIG_READYSTX_SAMPLE_NETWORK_KEY;
 
-	for (size_t i = 0; i < sizeof(cfg->network_key); i++) {
+	for (size_t i = 0; i < sizeof(sched->network_key); i++) {
 		unsigned int hi;
 		unsigned int lo;
 
@@ -383,45 +419,830 @@ static int sample_protection(struct rstx_bcast_config *cfg)
 		if (hi > 15u || lo > 15u) {
 			return -EINVAL;
 		}
-		cfg->network_key[i] = (uint8_t)((hi << 4) | lo);
+		sched->network_key[i] = (uint8_t)((hi << 4) | lo);
 	}
 	cfg->protect = true;
+#if defined(CONFIG_READYSTX_SAMPLE_TFC_PERSIST)
+	/* The store kept in flash holds what the device carried under the
+	 * key across a reboot, so the key is not fresh. */
+	sched->key_fresh = false;
+#else
+	/* The key is installed at every boot, and a key installed after
+	 * the Core is initialised is treated as fresh; this binding keeps
+	 * no TFC store (sample_tfc_load). The key is compiled in, so a
+	 * reboot installs the same octets and the timesync node's TFC
+	 * comes back under them, its nonces kept apart only by the IV seed
+	 * its Core draws anew at the enable. */
+	sched->key_fresh = true;
+#endif
 #else
 	ARG_UNUSED(cfg);
+	ARG_UNUSED(sched);
 #endif
 	return 0;
 }
 
+/**
+ * @brief A duration in TU, in microseconds.
+ *
+ * Core's TU is its initial one, the whole radio ticks of the nRF52's
+ * 16 MHz clock in one 32.768 kHz period, 488 ticks or 30.5 us, which
+ * this sample does not change.
+ *
+ * @param tu The duration in TU.
+ * @return The duration in us.
+ */
+static uint64_t sample_tu_us(uint32_t tu)
+{
+	return (uint64_t)tu * (16000000u / 32768u) / 16u; /* bare: TU in us */
+}
+
+#if defined(CONFIG_READYSTX_SAMPLE_TFC_PERSIST)
+/** The settings subtree the TFC record is kept under. */
+#define SAMPLE_TFC_SUBTREE "rstx"
+/** The name of the record below the subtree. */
+#define SAMPLE_TFC_NAME "tfc"
+/** The full settings key: the subtree and the name. */
+#define SAMPLE_TFC_KEY SAMPLE_TFC_SUBTREE "/" SAMPLE_TFC_NAME
+/** R, the TFC values one written base reserves. */
+#define SAMPLE_TFC_RESERVE ((uint64_t)CONFIG_READYSTX_SAMPLE_TFC_PERSIST_RESERVE)
+/** K, the writes the active NVS sector holds between two boots. */
+#define SAMPLE_TFC_WRITES ((size_t)CONFIG_READYSTX_SAMPLE_TFC_PERSIST_WRITES)
+/** One write's room in an NVS sector: an allocation table entry and the
+ *  record's sixteen octets. */
+#define SAMPLE_TFC_ENTRY_OCTETS 24u /* bare: size of one NVS entry */
+/** The least interval between a write's end and the next arm, in us. */
+#define SAMPLE_TFC_ARM_CLEAR_US 1000u /* bare: 1 ms clear of the next arm */
+
+/** The record's states. */
+enum tfc_state {
+	/** No TFC the device carried reaches the base plus R. */
+	TFC_CLEAN = 0,
+	/** The store cannot say what the device carried, until a key is
+	 *  declared fresh. */
+	TFC_UNKNOWN = 1,
+};
+
+/** The record flash holds: a base, its state and their check. */
+struct tfc_rec {
+	uint64_t base;	/**< No TFC the device carried reaches base + R. */
+	uint32_t state;	/**< enum tfc_state. */
+	uint32_t check;	/**< tfc_rec_check() of the octets before it. */
+};
+
+/** The octets of a record its check covers: the base and the state. */
+#define SAMPLE_TFC_CHECKED_OCTETS offsetof(struct tfc_rec, check) /* bare: size */
+
+/* A record write is four flash words, which the write budget prices,
+ * with the check after the twelve octets it covers. */
+BUILD_ASSERT(sizeof(struct tfc_rec) == 16u, /* bare: size */
+	     "a record is four words");
+BUILD_ASSERT(offsetof(struct tfc_rec, check) == 12u, /* bare: offset */
+	     "the check follows base and state");
+
+/** The partition the settings subsystem keeps its NVS on, as settings
+ *  names it. */
+#if DT_HAS_CHOSEN(zephyr_settings_partition)
+#define SAMPLE_TFC_PARTITION DT_PARTITION_ID(DT_CHOSEN(zephyr_settings_partition))
+#else
+#define SAMPLE_TFC_PARTITION PARTITION_ID(storage_partition)
+#endif
+/** The octets read at a time when the partition is checked for writes. */
+#define SAMPLE_TFC_SCAN_OCTETS 64u /* bare: size of the scan buffer */
+
+/** Guards the store's state between the protocol and the writer. */
+static struct k_spinlock tfc_lock;
+/** The record flash holds, as last written. */
+static struct tfc_rec tfc_flash;
+/** Whether a record was read at boot. */
+static bool tfc_read_any;
+/** A base the next clean write is to store, 0 where none is due. */
+static uint64_t tfc_base_due;
+/** The greatest TFC kept since boot, or below the boot's base. */
+static uint32_t tfc_kept;
+/** Whether `tfc_kept` holds a value. */
+static bool tfc_kept_any;
+/** Whether the store cannot say what the device carried: latched, and
+ *  written to flash as TFC_UNKNOWN where it can be. */
+static bool tfc_unknown;
+/** Whether the unknown state is still to be written to flash. */
+static bool tfc_mark_due;
+/** Whether the reserve's end has been reported. */
+static bool tfc_end_said;
+/** Whether the active sector has refused a base since the store's last
+ *  step: no base is due until the next step, and the run is held below
+ *  the reserve. */
+static bool tfc_full;
+/** The settings partition's NVS instance, for its room. */
+static struct nvs_fs *tfc_fs;
+/** The off phase after a flood, less the arm's clearance, in us. */
+static uint32_t tfc_window_us;
+/** The uptime, in system ticks, at which the last flood ended. */
+static int64_t tfc_flood_end;
+
+/** The writer's queue, below the protocol's. */
+static struct k_work_q tfc_queue;
+K_THREAD_STACK_DEFINE(tfc_queue_stack,
+		      CONFIG_READYSTX_SAMPLE_TFC_PERSIST_STACK_SIZE);
+/** Writes the due base on `tfc_queue`. */
+static struct k_work tfc_write_work;
+
+/**
+ * @brief The check a record carries: the CRC-32 of its base and state.
+ *
+ * A flash cell fails towards a cleared bit, and a record whose base
+ * lost bits is otherwise a well-formed clean record with a lower base,
+ * TFC_CLEAN being 0; the check makes it one that fails, so the store
+ * reads it as corrupt.
+ *
+ * @param rec The record.
+ * @return The CRC-32 of its first SAMPLE_TFC_CHECKED_OCTETS octets.
+ */
+static uint32_t tfc_rec_check(const struct tfc_rec *rec)
+{
+	return crc32_ieee((const uint8_t *)rec, SAMPLE_TFC_CHECKED_OCTETS);
+}
+
+/**
+ * @brief Read the stored record, from settings_load_subtree_direct().
+ *
+ * A record of another length, unreadable, whose check fails, or naming
+ * no state this store writes is corrupt, and the store then cannot say
+ * what the device carried.
+ *
+ * @param key     The name below the subtree.
+ * @param len     The stored value's length.
+ * @param read_cb The settings read.
+ * @param cb_arg  Its argument.
+ * @param param   Unused.
+ * @return 0.
+ */
+static int tfc_base_load(const char *key, size_t len,
+			 settings_read_cb read_cb, void *cb_arg, void *param)
+{
+	struct tfc_rec rec;
+
+	ARG_UNUSED(param);
+	if (!settings_name_steq(key, SAMPLE_TFC_NAME, NULL)) {
+		return 0;
+	}
+	tfc_read_any = true;
+	if (len != sizeof(rec) ||
+	    read_cb(cb_arg, &rec, sizeof(rec)) != (ssize_t)sizeof(rec) ||
+	    rec.check != tfc_rec_check(&rec) || rec.state > TFC_UNKNOWN) {
+		tfc_unknown = true;
+		return 0;
+	}
+	tfc_flash = rec;
+	return 0;
+}
+
+/**
+ * @brief Whether the active NVS sector holds `writes` more writes.
+ *
+ * @param writes How many.
+ * @return True where it does.
+ */
+static bool tfc_room_for(size_t writes)
+{
+	return tfc_fs != NULL &&
+	       nvs_sector_max_data_size(tfc_fs) >= writes * SAMPLE_TFC_ENTRY_OCTETS;
+}
+
+/**
+ * @brief Write a record, where the active sector takes it without an erase.
+ *
+ * A clean record is written only where the sector also holds the unknown
+ * mark after it, so a store that latches after any clean write has room
+ * to say so.
+ *
+ * @param base  The base.
+ * @param state The state.
+ * @return 0; -ENOSPC where the active sector cannot take it, and the
+ *         mark after a clean one, without an erase, so it is not made;
+ *         -EIO where the write fails.
+ */
+static int tfc_rec_write(uint64_t base, enum tfc_state state)
+{
+	struct tfc_rec rec = { .base = base, .state = (uint32_t)state };
+
+	rec.check = tfc_rec_check(&rec);
+	if (!tfc_room_for((state == TFC_CLEAN) ? 2u : 1u)) {
+		return -ENOSPC;
+	}
+	if (settings_save_one(SAMPLE_TFC_KEY, &rec, sizeof(rec)) != 0) {
+		return -EIO;
+	}
+	tfc_flash = rec;
+	return 0;
+}
+
+/**
+ * @brief Latch the store unknown; its mark is due in flash.
+ */
+static void tfc_latch_unknown(void)
+{
+	k_spinlock_key_t key = k_spin_lock(&tfc_lock);
+
+	tfc_unknown = true;
+	tfc_base_due = 0u;
+	tfc_mark_due = true;
+	k_spin_unlock(&tfc_lock, key);
+}
+
+/**
+ * @brief Write the unknown mark, where flash takes it.
+ *
+ * Where the write fails, a boot reading the record that stands answers
+ * from it: one of the residuals READYSTX_SAMPLE_TFC_PERSIST states.
+ */
+static void tfc_mark_write(void)
+{
+	tfc_mark_due = false;
+	(void)tfc_rec_write(tfc_flash.base, TFC_UNKNOWN);
+}
+
+/**
+ * @brief Whether a write begun now ends the window's budget before the
+ *        next arm's clearance.
+ *
+ * @param since The uptime, in system ticks, at which the window opened.
+ * @return True where it does.
+ */
+static bool tfc_window_holds(int64_t since)
+{
+	return k_ticks_to_us_floor64(k_uptime_ticks() - since) +
+	       CONFIG_READYSTX_SAMPLE_TFC_PERSIST_WRITE_US <= tfc_window_us;
+}
+
+/**
+ * @brief Write the due base or the unknown mark, on the writer's queue,
+ *        between two floods.
+ *
+ * Runs after a flood whose next cycle is a flood, inside the off phase:
+ * with the scheduler locked, the time since the flood ended is checked
+ * against the window that leaves the next arm a millisecond clear past
+ * the write's budget before each write, and the write follows at once,
+ * so no thread runs between the two; an interrupt can, and is the
+ * residual. A base the active sector cannot take without an erase is
+ * not made: the store stays clean, no base is due again until its next
+ * step, and the run is held below the reserve the last base gave it,
+ * where the timesync node's run ends and starts again behind the step
+ * (restart_run). A write that fails latches the store unknown, its mark
+ * written at once where the window still holds a write and otherwise at
+ * the first later flood whose window check admits it. A write the window
+ * check refuses stays due and is tried again after each later flood
+ * whose next cycle is a flood (tfc_frame), so it lands at the first one
+ * whose window admits it, which need not be the next.
+ *
+ * @param work Unused.
+ */
+static void tfc_base_write(struct k_work *work)
+{
+	k_spinlock_key_t key = k_spin_lock(&tfc_lock);
+	uint64_t value = tfc_unknown ? 0u : tfc_base_due;
+	bool mark = tfc_mark_due;
+	int64_t since = tfc_flood_end;
+	int err = 0;
+
+	k_spin_unlock(&tfc_lock, key);
+	ARG_UNUSED(work);
+	if (value == 0u && !mark) {
+		return;
+	}
+	k_sched_lock();
+	if (!tfc_window_holds(since)) {
+		k_sched_unlock();
+		LOG_DBG("tfc store: write skipped for its window");
+		return;
+	}
+	if (value != 0u) {
+		err = tfc_rec_write(value, TFC_CLEAN);
+		if (err == 0 || err == -ENOSPC) {
+			key = k_spin_lock(&tfc_lock);
+			tfc_base_due = 0u;
+			tfc_full = (err == -ENOSPC);
+			k_spin_unlock(&tfc_lock, key);
+		} else {
+			tfc_latch_unknown();
+			mark = tfc_window_holds(since);
+		}
+	}
+	if (mark) {
+		tfc_mark_write();
+	}
+	k_sched_unlock();
+	if (err == -ENOSPC) {
+		LOG_WRN("tfc store: sector full, base %llu not made; held "
+			"below %llu until the store's step", (unsigned long long)value,
+			(unsigned long long)(tfc_flash.base + SAMPLE_TFC_RESERVE));
+	} else if (err != 0) {
+		LOG_ERR("tfc store: base %llu not written; held below %llu",
+			(unsigned long long)value,
+			(unsigned long long)(tfc_flash.base + SAMPLE_TFC_RESERVE));
+	}
+}
+
+/**
+ * @brief The per-timeframe record: after a flood, the writer's turn.
+ *
+ * Only after a flood whose next cycle is a flood too: the write fits the
+ * off phase before the next flood's first arm, and a cycle opening on a
+ * discovery window leaves no off phase it could use.
+ *
+ * @param b         The protocol instance.
+ * @param frame     The record.
+ * @param user_data Unused.
+ */
+static void tfc_frame(struct rstx_bcast *b, const struct rstx_bcast_frame *frame,
+		      void *user_data)
+{
+	enum rstx_bcast_state next = rstx_bcast_state_get(b);
+	k_spinlock_key_t key;
+	bool due;
+
+	ARG_UNUSED(user_data);
+	if ((frame->state != RSTX_BCAST_STATE_RUNNING &&
+	     frame->state != RSTX_BCAST_STATE_SYNCED) ||
+	    (next != RSTX_BCAST_STATE_RUNNING &&
+	     next != RSTX_BCAST_STATE_SYNCED) || tfc_window_us == 0u) {
+		return;
+	}
+	key = k_spin_lock(&tfc_lock);
+	due = tfc_base_due != 0u || tfc_mark_due;
+	if (due) {
+		tfc_flood_end = k_uptime_ticks();
+	}
+	k_spin_unlock(&tfc_lock, key);
+	if (due) {
+		(void)k_work_submit_to_queue(&tfc_queue, &tfc_write_work);
+	}
+}
+
+static void sample_tfc_rotate(void);
+
+/**
+ * @brief Whether the settings partition holds anything but erased flash.
+ *
+ * Read before the partition is mounted, since a mount writes to an
+ * erased one. Only an erased partition says that the device carried
+ * nothing under the key; one holding writes and no record the store
+ * reads - a name entry or a value lost to damage, or writes of another
+ * kind - cannot say.
+ *
+ * @return 0 where every octet reads erased, 1 where one does not, and a
+ *         negative errno where the partition cannot be read.
+ */
+static int tfc_partition_written(void)
+{
+	const struct flash_area *fa;
+	uint8_t buf[SAMPLE_TFC_SCAN_OCTETS];
+	uint8_t erased;
+	int rc = flash_area_open(SAMPLE_TFC_PARTITION, &fa);
+
+	if (rc != 0) {
+		return rc;
+	}
+	erased = flash_area_erased_val(fa);
+	for (size_t off = 0u; off < fa->fa_size && rc == 0; off += sizeof(buf)) {
+		size_t n = MIN(sizeof(buf), fa->fa_size - off);
+
+		rc = flash_area_read(fa, (off_t)off, buf, n);
+		for (size_t i = 0u; i < n && rc == 0; i++) {
+			if (buf[i] != erased) {
+				rc = 1;
+			}
+		}
+	}
+	flash_area_close(fa);
+	return rc;
+}
+
+/**
+ * @brief The store's flash at boot, before the network is brought up.
+ *
+ * A binding requirement of this store: everything here runs before the
+ * RAL and Core are initialised, so its erases - an NVS mount's, and the
+ * rotation of sample_tfc_rotate - fall where no radio operation can be
+ * late.
+ *
+ * The invariant: no TFC the device carried under the key reaches what
+ * the store answers, but for the residuals READYSTX_SAMPLE_TFC_PERSIST
+ * states: the unknown mark unwritten, its write failing or its turn not
+ * yet come, and a damaged entry header. The writer's queue is started,
+ * the partition checked for writes, mounted and the record loaded; a
+ * record that is unknown stays so, one in any state but clean, corrupt
+ * or unreadable is read as unknown, and so is a partition that holds
+ * writes and no record (tfc_partition_written). The rotation and the
+ * new base are sample_tfc_rotate's, the step a start after a reserved
+ * interval takes too. An
+ * erased partition holds no record: the device then counts from 0 under
+ * a key it may have carried TFC values under, its nonces apart only by
+ * its IV seed. The unknown store is left by declaring a key fresh, or
+ * by erasing the partition, which also forgets what was carried.
+ */
+static void sample_tfc_boot(void)
+{
+	void *storage = NULL;
+	int written = tfc_partition_written();
+
+	k_work_queue_start(&tfc_queue, tfc_queue_stack,
+			   K_THREAD_STACK_SIZEOF(tfc_queue_stack),
+			   K_LOWEST_APPLICATION_THREAD_PRIO, NULL);
+	k_work_init(&tfc_write_work, tfc_base_write);
+	if (settings_subsys_init() != 0 ||
+	    settings_load_subtree_direct(SAMPLE_TFC_SUBTREE, tfc_base_load,
+					 NULL) != 0 ||
+	    settings_storage_get(&storage) != 0 || storage == NULL) {
+		tfc_unknown = true;
+	}
+	tfc_fs = storage;
+	if (tfc_read_any && tfc_flash.state != TFC_CLEAN) {
+		tfc_unknown = true;
+	}
+	if (written < 0 || (written > 0 && !tfc_read_any)) {
+		LOG_ERR("tfc store: the settings partition %s",
+			(written < 0) ? "cannot be read" :
+			"holds writes and no record");
+		tfc_unknown = true;
+	}
+	sample_tfc_rotate();
+}
+
+/**
+ * @brief The store's step between two runs: a fresh sector and a new base.
+ *
+ * Taken at boot, and before the start after a reserved interval, both
+ * while no radio operation is pending, so the erase a rotation makes
+ * falls where none can be late. Where the active sector cannot take K
+ * more writes and the unknown mark it is rotated, and its room checked
+ * again; a clean base S then becomes S + R, written before anything
+ * airs, which bounds every TFC carried below it, so the run that
+ * follows has at least K writes and a reserve of its own. An unknown
+ * store is written so where flash takes it.
+ */
+static void sample_tfc_rotate(void)
+{
+	k_spinlock_key_t key;
+	uint64_t boot;
+
+	key = k_spin_lock(&tfc_lock);
+	tfc_base_due = 0u;
+	tfc_end_said = false;
+	tfc_full = false;
+	k_spin_unlock(&tfc_lock, key);
+	if (!tfc_room_for(SAMPLE_TFC_WRITES + 1u) &&
+	    (tfc_fs == NULL || nvs_sector_use_next(tfc_fs) != 0 ||
+	     !tfc_room_for(SAMPLE_TFC_WRITES + 1u))) {
+		LOG_ERR("tfc store: no room for %u writes",
+			(unsigned int)SAMPLE_TFC_WRITES);
+		tfc_unknown = true;
+	}
+	if (tfc_unknown) {
+		LOG_ERR("tfc store: cannot say what was carried; a start as "
+			"the timesync node needs a key declared fresh");
+		tfc_latch_unknown();
+		tfc_mark_write();
+		return;
+	}
+	boot = tfc_read_any ? tfc_flash.base + SAMPLE_TFC_RESERVE : 0u;
+	if (tfc_rec_write(boot, TFC_CLEAN) != 0) {
+		LOG_ERR("tfc store: boot write failed");
+		tfc_latch_unknown();
+		tfc_mark_write();
+		return;
+	}
+	if (boot > 0u) {
+		tfc_kept = (boot - 1u > UINT32_MAX) ? UINT32_MAX :
+			   (uint32_t)(boot - 1u);
+		tfc_kept_any = true;
+	}
+	LOG_INF("tfc store: %s, resuming at %llu",
+		tfc_read_any ? "record loaded" : "no record",
+		(unsigned long long)boot);
+	tfc_read_any = true;
+}
+
+/**
+ * @brief Whether the node raises Core's counter to the store's base.
+ *
+ * The timesync node does, where its store can say what it carried and
+ * holds a base; a follower takes its TFC from the network.
+ *
+ * @param role The role the build gives the node.
+ * @return true where sample_tfc_raise() writes the counter.
+ */
+static bool sample_tfc_raises(enum rstx_bcast_role role)
+{
+	return !tfc_unknown && role == RSTX_BCAST_ROLE_TS &&
+	       tfc_flash.base != 0u;
+}
+
+/**
+ * @brief Raise Core's counter to the boot TFC on the timesync node.
+ *
+ * The timesync node originates the network's TFC, so its first timeframe
+ * takes the boot TFC; a follower takes its TFC from the network. Core
+ * takes the write only before it schedules its first timeframe, so the
+ * Core it is made on is one that has scheduled none: at boot, or
+ * initialised again at a restart (sample_core_again).
+ *
+ * @param core The Core the protocol starts on.
+ * @param role The role the build gives the node.
+ * @return 0, or the refusal of the counter's write.
+ */
+static int sample_tfc_raise(struct rstx_core *core, enum rstx_bcast_role role)
+{
+	int err;
+
+	if (!sample_tfc_raises(role)) {
+		return 0;
+	}
+	err = rstx_core_config_set(core, RSTX_CORE_ATTR_TIMEFRAME_COUNTER,
+				   (tfc_flash.base < RSTX_CORE_TFC_LIMIT) ?
+				   tfc_flash.base : RSTX_CORE_TFC_LIMIT - 1u);
+	if (err != 0) {
+		LOG_ERR("coreTimeframeCounter %llu rejected",
+			(unsigned long long)tfc_flash.base);
+	}
+	return err;
+}
+
+/**
+ * @brief The off phase a write may use, from the run's layout.
+ *
+ * Read before the start from the network's slot, or after it from the
+ * slot it derived. The run's layout is fixed while it runs, and the
+ * record the window is measured from is handed in the chain at the
+ * conclusion of the flood's last action, so the window runs from that
+ * conclusion to the next timeframe's start, less the clearance
+ * (sample_tu_us).
+ *
+ * @param off_tu The TU from a flood's end to the next timeframe's start.
+ */
+static void sample_tfc_window(uint32_t off_tu)
+{
+	uint64_t off_us = sample_tu_us(off_tu);
+
+	tfc_window_us = (off_us > SAMPLE_TFC_ARM_CLEAR_US) ?
+			(uint32_t)(off_us - SAMPLE_TFC_ARM_CLEAR_US) : 0u;
+	if (tfc_window_us <= CONFIG_READYSTX_SAMPLE_TFC_PERSIST_WRITE_US) {
+		tfc_window_us = 0u;
+		LOG_ERR("tfc store: an off phase of %u TU leaves no write "
+			"window; the run is held below %llu", off_tu,
+			(unsigned long long)(tfc_flash.base + SAMPLE_TFC_RESERVE));
+	}
+}
+
+/**
+ * @brief The TFC store's read: the greatest TFC the device carried.
+ *
+ * Unknown where the store is latched so; otherwise the greatest kept since boot, or below the boot TFC, or no
+ * record.
+ *
+ * @param user Unused.
+ * @param last Where the greatest TFC goes.
+ * @return The record.
+ */
+static enum rstx_bcast_tfc_record sample_tfc_load(void *user, uint32_t *last)
+{
+	ARG_UNUSED(user);
+	if (tfc_unknown) {
+		return RSTX_BCAST_TFC_UNKNOWN;
+	}
+	if (!tfc_kept_any) {
+		return RSTX_BCAST_TFC_NONE;
+	}
+	*last = tfc_kept;
+	return RSTX_BCAST_TFC_LAST;
+}
+
+/**
+ * @brief The TFC store's write: keep the TFC below the flash's reserve.
+ *
+ * Called with the TFC of every timeframe the protocol is about to
+ * schedule. A TFC below the base's reserve, base + R, is kept. Once half
+ * the reserve is spent a new base, the TFC itself, is due, and the writer
+ * stores it after the first later flood whose window check admits it,
+ * unless the active sector has refused a base since the store's last
+ * step. On the timesync node a TFC at or above
+ * the reserve is not kept, and the protocol ends before that timeframe.
+ * A follower handed a TFC its base does not cover - a network numbered
+ * past it - writes that TFC as its base before returning, and keeps it
+ * where the write lands; where it does not, the store is latched unknown
+ * and the follower relays on.
+ *
+ * @param user Unused.
+ * @param tfc  The TFC of the timeframe about to be scheduled.
+ * @return 0 where it is kept, -ENOSPC where it is not.
+ */
+static int sample_tfc_save(void *user, uint32_t tfc)
+{
+	k_spinlock_key_t key;
+	bool end = false;
+	bool lag = false;
+	int err = 0;
+
+	ARG_UNUSED(user);
+	key = k_spin_lock(&tfc_lock);
+	if (tfc_unknown && !IS_ENABLED(CONFIG_READYSTX_SAMPLE_ROLE_TS)) {
+		/* A follower's latched store keeps nothing more. The
+		 * timesync node's reserve still stands: it runs to it. */
+		err = -ENOSPC;
+	} else if ((uint64_t)tfc >= tfc_flash.base + SAMPLE_TFC_RESERVE) {
+		err = -ENOSPC;
+		if (IS_ENABLED(CONFIG_READYSTX_SAMPLE_ROLE_TS)) {
+			end = !tfc_end_said;
+			tfc_end_said = true;
+		} else {
+			lag = true;
+		}
+	} else {
+		if (!tfc_kept_any || tfc > tfc_kept) {
+			tfc_kept = tfc;
+			tfc_kept_any = true;
+		}
+		if ((uint64_t)tfc >= tfc_flash.base + SAMPLE_TFC_RESERVE / 2u &&
+		    tfc_base_due == 0u && !tfc_unknown && !tfc_full) {
+			tfc_base_due = tfc;
+		}
+	}
+	k_spin_unlock(&tfc_lock, key);
+	if (end) {
+		LOG_ERR("tfc store: reserve reached at %u; the run ends and "
+			"starts again behind the store's step", tfc);
+	}
+	if (lag) {
+		/* A follower handed a TFC its base does not cover - a network
+		 * numbered past it - writes the covering base before the
+		 * timeframe is scheduled, at the opening, at least an off
+		 * phase before the next timeframe's first arm, where the
+		 * layout's off phase holds the write's budget: no TFC it airs
+		 * passes a clean record flash holds. One the sector cannot
+		 * take, or that fails, latches the store unknown, its mark
+		 * written at the first later flood whose window check admits
+		 * it, where the sector holds it,
+		 * since every clean write left room for it, and the follower
+		 * relays on. A layout with no write window does not reach
+		 * here: a persisting follower's start is refused on one
+		 * (main). */
+		if (tfc_window_us != 0u && tfc_rec_write(tfc, TFC_CLEAN) == 0) {
+			key = k_spin_lock(&tfc_lock);
+			tfc_kept = tfc;
+			tfc_kept_any = true;
+			tfc_base_due = 0u;
+			k_spin_unlock(&tfc_lock, key);
+			err = 0;
+		} else {
+			tfc_latch_unknown();
+			LOG_ERR("tfc store: a follower's base %u not written",
+				tfc);
+		}
+	}
+	return err;
+}
+
+/**
+ * @brief Whether the run ended at the store's reserve.
+ *
+ * True where the timesync node's store answered at its reserve that it
+ * did not keep a TFC since the store's last step: the run's
+ * `RSTX_BCAST_STATE_TFC_SPENT` is then the store's end, which the
+ * store's next step lifts, and not the counter's, which stays final.
+ *
+ * @return Whether the store's reserve was reached.
+ */
+static bool sample_tfc_store_ended(void)
+{
+	k_spinlock_key_t key = k_spin_lock(&tfc_lock);
+	bool ended = tfc_end_said;
+
+	k_spin_unlock(&tfc_lock, key);
+	return ended;
+}
+#else
+/**
+ * @brief The TFC store's read on this binding: no floor.
+ *
+ * The default image keeps nothing across a restart, so it cannot say
+ * which TFC values the device carried under the key, and answers so: a
+ * protected start of the timesync node is taken only under a key
+ * declared fresh.
+ *
+ * @param user Unused.
+ * @param last Unused.
+ * @return RSTX_BCAST_TFC_UNKNOWN.
+ */
+static enum rstx_bcast_tfc_record sample_tfc_load(void *user, uint32_t *last)
+{
+	ARG_UNUSED(user);
+	ARG_UNUSED(last);
+	return RSTX_BCAST_TFC_UNKNOWN;
+}
+
+/**
+ * @brief The TFC store's write on this binding: nothing is kept.
+ *
+ * @param user Unused.
+ * @param tfc  Unused.
+ * @return 0: nothing is asked of it, the read answering no floor.
+ */
+static int sample_tfc_save(void *user, uint32_t tfc)
+{
+	ARG_UNUSED(user);
+	ARG_UNUSED(tfc);
+	return 0;
+}
+
+/**
+ * @brief Whether the run ended at the store's reserve: never, on this
+ *        binding, whose store keeps nothing and refuses nothing.
+ *
+ * @return False.
+ */
+static bool sample_tfc_store_ended(void)
+{
+	return false;
+}
+#endif
+
+/**
+ * @brief Zero a key's octets so that the compiler keeps the stores.
+ *
+ * A plain memset of an object whose lifetime ends right after it is a
+ * dead store the optimiser may drop, which would leave the octets on
+ * the stack; writes through a volatile pointer are kept.
+ *
+ * @param key The octets to zero.
+ * @param len Their number.
+ */
+static void sample_key_wipe(uint8_t *key, size_t len)
+{
+	volatile uint8_t *v = key;
+
+	for (size_t i = 0; i < len; i++) {
+		v[i] = 0u;
+	}
+}
+
+#if defined(CONFIG_READYSTX_SAMPLE_TRACE) || defined(CONFIG_READYSTX_SAMPLE_TFC_PERSIST)
+/**
+ * @brief The per-timeframe record observer this sample registers.
+ *
+ * Hands the record to the trace and to the TFC store's writer, as the
+ * build selects them.
+ *
+ * @param b         The protocol instance.
+ * @param frame     The record.
+ * @param user_data Unused.
+ */
+static void sample_frame(struct rstx_bcast *b,
+			 const struct rstx_bcast_frame *frame, void *user_data)
+{
+#if defined(CONFIG_READYSTX_SAMPLE_TFC_PERSIST)
+	tfc_frame(b, frame, user_data);
+#endif
+#if defined(CONFIG_READYSTX_SAMPLE_TRACE)
+	trace_frame(b, frame, user_data);
+#endif
+}
+#endif
+
 /*
  * What this node floods and what it is handed. The timesync node's
- * application supplies every timeframe's payload - here a number
- * advanced at each opening, the least an application floods to tell one
+ * application hands down the payload of the floods that follow - here a number
+ * advanced once per timeframe, the least an application floods to tell one
  * timeframe's payload from the next - and a follower is handed it once
  * per timeframe. Neither is reported on the lines a console reader
  * parses: the delivery is logged at debug level, which a default build
  * compiles out.
  */
-/** The number the timesync node floods, advanced at each opening. */
+/** The number the timesync node floods, advanced once per timeframe. */
 static uint32_t payload_seq;
+/** The configured payload length, which every request is made at. */
+static uint8_t payload_len;
 
 /**
- * @brief The payload source: write the payload this timeframe floods.
+ * @brief Hand the protocol the payload of the floods that follow.
  *
- * @param b The protocol instance (unused).
- * @param payload Where the payload is written.
- * @param len Its length in octets.
- * @param user The callback's user data (unused).
+ * Advances the number and makes it the latest `PROTOCOL-DATA.request`,
+ * least significant octet first over the configured length: once before
+ * the start, for the first timeframe, and from every beacon the
+ * timesync node reports sent, which follows that timeframe's first
+ * commit, so each request is the next timeframe's payload. A stop between a
+ * beacon's airing and the report that it was sent - the stop cycle's
+ * (READYSTX_SAMPLE_STOP) - leaves that timeframe's payload as the request a restart
+ * floods first, so its number is flooded in two runs.
  */
-static void sample_payload(struct rstx_bcast *b, uint8_t *payload,
-			   uint8_t len, void *user)
+static void sample_payload_next(void)
 {
-	ARG_UNUSED(b);
-	ARG_UNUSED(user);
+	uint8_t payload[RSTX_CORE_MAX_DATA_LEN_LIMIT];
 
 	payload_seq++;
-	for (uint8_t k = 0; k < len; k++) {
+	for (uint8_t k = 0; k < payload_len; k++) {
 		payload[k] = (uint8_t)(payload_seq >> (8u * (k % 4u)));
 	}
+	(void)rstx_bcast_data_request(&bcast, payload, payload_len);
 }
 
 /**
@@ -446,6 +1267,152 @@ static void sample_data(struct rstx_bcast *b, const uint8_t *payload,
 	LOG_DBG("payload %u (%u octets)", seq, len);
 }
 
+static void bcast_event(struct rstx_bcast *b, enum rstx_bcast_state state,
+			const struct rstx_bcast_stats *stats, void *user);
+
+/** What the first start was given, which every start after the reserved
+ *  interval is given again; its key octets are zero, parsed anew for
+ *  each start, so no copy of them stays in RAM across the run. */
+static struct rstx_bcast_sched run_sched;
+/** The run's timeframe, as the configure took it, in TU. */
+static uint32_t run_timeframe_tu;
+/** Starts the protocol again once its reserved interval has ended. */
+static struct k_work_delayable restart_work;
+
+/**
+ * @brief Write the node's network identity to its Core.
+ *
+ * corePanId names this node's network, which a flood carries nowhere on
+ * air - it addresses no destination, so no PAN accompanies its frames -
+ * and which selects the channel sequence. Every frame announces the
+ * node's short address as its source, so the sample writes one in every
+ * build - the fragment's, or one it DERIVES from the part. Written at
+ * boot, and again on a Core initialised again at a restart, whose
+ * initialisation cleared both (sample_core_again).
+ *
+ * @param core The stack's Core.
+ * @param say Whether to log the values written.
+ * @return 0, or the refusal of a write.
+ */
+static int sample_identity(struct rstx_core *core, bool say)
+{
+	int err;
+
+#if CONFIG_READYSTX_SAMPLE_PAN_ID != 0xffff
+	err = rstx_core_config_set(core, RSTX_CORE_ATTR_PAN_ID,
+				   CONFIG_READYSTX_SAMPLE_PAN_ID);
+	if (err != 0) {
+		LOG_ERR("corePanId 0x%04x rejected",
+			CONFIG_READYSTX_SAMPLE_PAN_ID);
+		return err;
+	}
+	if (say) {
+		LOG_INF("corePanId 0x%04x", CONFIG_READYSTX_SAMPLE_PAN_ID);
+	}
+#endif
+	if (sample_short_addr() != 0xffffu) {
+		err = rstx_core_config_set(core, RSTX_CORE_ATTR_SHORT_ADDRESS,
+					   sample_short_addr());
+		if (err != 0) {
+			LOG_ERR("coreShortAddress 0x%04x rejected",
+				sample_short_addr());
+			return err;
+		}
+		if (say) {
+			LOG_INF("coreShortAddress 0x%04x, frames carry it as "
+				"source", sample_short_addr());
+		}
+	}
+	return 0;
+}
+
+#if defined(CONFIG_READYSTX_SAMPLE_TFC_PERSIST)
+/**
+ * @brief Initialise the stack's Core again over the RAL it ran on.
+ *
+ * Made at a restart before the timesync node raises its counter, which
+ * Core takes only before it schedules its first timeframe: the stopped
+ * run's last timeframe has ended, the protocol's stop has cancelled what
+ * it held and deleted its CorePackets, so no action of the run is
+ * submitted to the RAL and no CorePacket is live, which is what an
+ * initialisation over a RAL asks (rstx_core_init()). The initialisation
+ * turns protection off, removes the key and clears the identity, which
+ * is written again; the protocol's start writes its map, its offset and
+ * its key.
+ *
+ * @return 0, or the refusal of the initialisation or of an identity write.
+ */
+static int sample_core_again(void)
+{
+	int err = rstx_core_init(rstx_stack_core(&stack), &stack.ral,
+				 rstx_nrf52_core_port_get(), NULL, NULL);
+
+	if (err == 0) {
+		err = sample_identity(rstx_stack_core(&stack), false);
+	}
+	if (err != 0) {
+		LOG_ERR("Core not initialised again: %d", err);
+	}
+	return err;
+}
+#endif
+
+/**
+ * @brief Start the protocol again after its reserved interval.
+ *
+ * Runs on the system workqueue two timeframes after the run reported
+ * DONE or DONE_EARLY, so the run's last cycle - a timeframe, or a step
+ * and a window - has ended and Core takes the stop's write turning
+ * protection off. The instance is stopped and started on the same Core
+ * with what its first start was given, no protocol attribute written:
+ * Core's counter is kept across both, so the run's first TFC lies above
+ * every one the run before it carried, and on a secured image the
+ * start's enable draws a fresh IV seed. A persisting image takes its
+ * store's step between the two, as a boot does, and the timesync node
+ * initialises its Core again (sample_core_again) and raises its counter
+ * to the new base before that Core's first timeframe; where that step
+ * fails the store is unknown, the timesync node's start is refused, and
+ * the node stays idle until a reboot. A timesync node's TFC_SPENT at its store's
+ * reserve is restarted the same way, the store's step lifting that end
+ * (sample_tfc_store_ended); STALLED, REFUSED and a TFC_SPENT at the
+ * counter's end are not (bcast_event).
+ *
+ * @param work Unused.
+ */
+static void restart_run(struct k_work *work)
+{
+	enum rstx_bcast_state state = rstx_bcast_state_get(&bcast);
+	struct rstx_bcast_config cfg;
+	struct rstx_bcast_sched sched = run_sched;
+	int err;
+
+	ARG_UNUSED(work);
+	if (state != RSTX_BCAST_STATE_DONE &&
+	    state != RSTX_BCAST_STATE_DONE_EARLY &&
+	    !(state == RSTX_BCAST_STATE_TFC_SPENT && sample_tfc_store_ended())) {
+		return;
+	}
+	rstx_bcast_stop(&bcast);
+	err = sample_protection(&cfg, &sched);
+#if defined(CONFIG_READYSTX_SAMPLE_TFC_PERSIST)
+	sample_tfc_rotate();
+	if (err == 0 && sample_tfc_raises(sched.role)) {
+		err = sample_core_again();
+	}
+	if (err == 0) {
+		err = sample_tfc_raise(rstx_stack_core(&stack), sched.role);
+	}
+#endif
+	if (err == 0) {
+		err = rstx_bcast_start(&bcast, rstx_stack_core(&stack), &sched,
+				       bcast_event, NULL);
+	}
+	sample_key_wipe(sched.network_key, sizeof(sched.network_key));
+	if (err != 0) {
+		LOG_ERR("start after the run's end failed: %d", err);
+	}
+}
+
 /**
  * @brief The state callback: one console line per notification report_due()
  *        admits.
@@ -461,11 +1428,30 @@ static void bcast_event(struct rstx_bcast *b, enum rstx_bcast_state state,
 	ARG_UNUSED(b);
 	ARG_UNUSED(user);
 
+	/* A beacon sent hands down the next timeframe's payload; the
+	 * start's own report, which no beacon of the run precedes (every
+	 * start clears the counters), hands down nothing, the request
+	 * held across the start being the first timeframe's. */
+	if (state == RSTX_BCAST_STATE_RUNNING && stats->beacons_tx != 0u) {
+		sample_payload_next();
+	}
+	if (state == RSTX_BCAST_STATE_DONE ||
+	    state == RSTX_BCAST_STATE_DONE_EARLY ||
+	    (state == RSTX_BCAST_STATE_TFC_SPENT && sample_tfc_store_ended())) {
+		(void)k_work_schedule(&restart_work,
+				      K_USEC(sample_tu_us(2u * run_timeframe_tu)));
+	}
 	if (!report_due(state)) {
 		return;
 	}
 
 	switch (state) {
+	case RSTX_BCAST_STATE_DONE:
+	case RSTX_BCAST_STATE_DONE_EARLY:
+		/* The reserved interval has ended: the protocol is started
+		 * again (restart_run). */
+		LOG_INF("reserved interval ended; starting again");
+		break;
 	case RSTX_BCAST_STATE_SCANNING:
 		LOG_INF("scanning (resyncs=%u rearms=%u)",
 			stats->resyncs, stats->rearms);
@@ -493,18 +1479,33 @@ static void bcast_event(struct rstx_bcast *b, enum rstx_bcast_state state,
 			stats->rearms);
 		break;
 	case RSTX_BCAST_STATE_RUNNING:
+		/* `last_counter` is the TFC of the last beacon the node
+		 * sent, so before its first one - the start's report, on a
+		 * Core whose counter may have been raised - it names no
+		 * beacon, and the line says so rather than print a TFC
+		 * that never went on air. */
+		if (stats->beacons_tx == 0u) {
+			LOG_INF("running, no beacon sent yet (rearms=%u)",
+				stats->rearms);
+			break;
+		}
 		LOG_INF("tx beacon %llu (echoes=%u rearms=%u)",
 			(unsigned long long)stats->last_counter,
 			stats->echoes_rx, stats->rearms);
 		break;
 	case RSTX_BCAST_STATE_STALLED:
 		/* Nothing is committed to the Core schedule and nothing
-		 * could be: this node is off the air until it is restarted.
+		 * could be: Core refused what the node went on requesting,
+		 * or the skip closing the timeframe it ended in, so this
+		 * node is off the air until it is restarted.
 		 * The sample deliberately does NOT restart it - a stalled
 		 * node's state is the evidence of why it stalled, and
-		 * re-initializing the stack erases it. */
-		LOG_ERR("STALLED after %u rearms: no timeframe could be "
-			"committed, node is off the air", stats->rearms);
+		 * re-initializing the stack erases it. Nor does it restart
+		 * TFC_SPENT at a protected counter's end, whose rollover is
+		 * a provisioning step's; one at the store's reserve is
+		 * restarted (restart_run). */
+		LOG_ERR("STALLED after %u rearms: Core refused what this node "
+			"requested, node is off the air", stats->rearms);
 		break;
 	default:
 		break;
@@ -524,8 +1525,10 @@ static void bcast_event(struct rstx_bcast *b, enum rstx_bcast_state state,
  * write there would answer the freeze rather than the protection it
  * probes.
  */
-/** The configuration every restart takes. */
-static struct rstx_bcast_config stop_cfg;
+/** What every restart is given, the key parsed again for each start
+ *  and zeroed after it as run_sched's is; the instance holds the
+ *  attributes the first start ran, which every restart runs too. */
+static struct rstx_bcast_sched stop_sched;
 /** The work item that alternates the cycle's halves. */
 static struct k_work_delayable stop_work;
 /** Whether the run is stopped. */
@@ -585,6 +1588,8 @@ static void stop_cycle(struct k_work *work)
 {
 	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
 	struct rstx_core *core = rstx_stack_core(&stack);
+	struct rstx_bcast_config cfg;
+	struct rstx_bcast_sched sched = stop_sched;
 	int err;
 
 	if (!stop_stopped) {
@@ -616,7 +1621,11 @@ static void stop_cycle(struct k_work *work)
 		(void)rstx_core_config_set(core,
 					   RSTX_CORE_ATTR_SECURITY_ENABLED, 0u);
 	}
-	err = rstx_bcast_start(&bcast, core, &stop_cfg, bcast_event, NULL);
+	err = sample_protection(&cfg, &sched);
+	if (err == 0) {
+		err = rstx_bcast_start(&bcast, core, &sched, bcast_event, NULL);
+	}
+	sample_key_wipe(sched.network_key, sizeof(sched.network_key));
 	LOG_INF("stop %u: stopped at %u ms %s, protection %s, key %s, "
 		"restarted at %u ms: %d", stop_cycles,
 		(unsigned int)stop_at_ms,
@@ -641,6 +1650,7 @@ static void stop_cycle(struct k_work *work)
 int main(void)
 {
 	struct rstx_bcast_config cfg;
+	struct rstx_bcast_sched sched = { 0 };
 	enum rstx_bcast_role role =
 		IS_ENABLED(CONFIG_READYSTX_SAMPLE_ROLE_TS) ?
 		RSTX_BCAST_ROLE_TS : RSTX_BCAST_ROLE_FOLLOWER;
@@ -667,6 +1677,12 @@ int main(void)
 
 	/* Platform ports, RAL, Core, radio awake -- one call. No Core
 	 * callback: the protocol started below registers its own sink. */
+#if defined(CONFIG_READYSTX_SAMPLE_TFC_PERSIST)
+	/* The store's flash before the network: its mount, its boot write
+	 * and a rotation of the active sector fall where no radio operation
+	 * is pending (sample_tfc_boot). */
+	sample_tfc_boot();
+#endif
 	err = rstx_stack_init(&stack, NULL, NULL);
 	if (err != 0) {
 		LOG_ERR("stack init failed: %d", err);
@@ -710,34 +1726,10 @@ int main(void)
 	LOG_INF("tx power %d dBm (upper bound)",
 		CONFIG_READYSTX_SAMPLE_TX_POWER);
 
-	/* Network identity: corePanId names this node's network, which a
-	 * flood carries nowhere on air - it addresses no destination, so
-	 * no PAN accompanies its frames - and which selects the channel
-	 * sequence. Every frame announces the node's short address as its
-	 * source, so the sample writes one in every build - the
-	 * fragment's, or one it DERIVES from the part. */
-#if CONFIG_READYSTX_SAMPLE_PAN_ID != 0xffff
-	err = rstx_core_config_set(rstx_stack_core(&stack),
-				   RSTX_CORE_ATTR_PAN_ID,
-				   CONFIG_READYSTX_SAMPLE_PAN_ID);
+	/* Network identity (sample_identity). */
+	err = sample_identity(rstx_stack_core(&stack), true);
 	if (err != 0) {
-		LOG_ERR("corePanId 0x%04x rejected",
-			CONFIG_READYSTX_SAMPLE_PAN_ID);
 		return err;
-	}
-	LOG_INF("corePanId 0x%04x", CONFIG_READYSTX_SAMPLE_PAN_ID);
-#endif
-	if (sample_short_addr() != 0xffffu) {
-		err = rstx_core_config_set(rstx_stack_core(&stack),
-					   RSTX_CORE_ATTR_SHORT_ADDRESS,
-					   sample_short_addr());
-		if (err != 0) {
-			LOG_ERR("coreShortAddress 0x%04x rejected",
-				sample_short_addr());
-			return err;
-		}
-		LOG_INF("coreShortAddress 0x%04x, frames carry it as source",
-			sample_short_addr());
 	}
 
 #if CONFIG_READYSTX_SAMPLE_REPORT_EVERY != 1
@@ -756,7 +1748,8 @@ int main(void)
 	 * behind, and Glossy and RoF differ in which slots carry a
 	 * transmission at all - a difference no other line of this log
 	 * reports. */
-	rstx_bcast_config_default(&cfg, role);
+	rstx_bcast_config_default(&cfg);
+	sched.role = role;
 #if CONFIG_READYSTX_SAMPLE_TIMEFRAME_TU != 0
 	cfg.timeframe_tu = CONFIG_READYSTX_SAMPLE_TIMEFRAME_TU;
 	/* The scan window is a whole period, so it moves with it. */
@@ -768,16 +1761,28 @@ int main(void)
 	 * the start, which derives the least this node holds. */
 	cfg.action_slot_tu = CONFIG_READYSTX_SAMPLE_SLOT_TU;
 	sample_hop_map(&cfg);
-	err = sample_protection(&cfg);
+	err = sample_protection(&cfg, &sched);
 	if (err != 0) {
+		sample_key_wipe(sched.network_key, sizeof(sched.network_key));
 		LOG_ERR("network key unreadable: %d", err);
 		return err;
 	}
-	cfg.payload_cb = sample_payload;
-	cfg.data_cb = sample_data;
+	sched.data_cb = sample_data;
+	sched.tfc_load = sample_tfc_load;
+	sched.tfc_save = sample_tfc_save;
+#if defined(CONFIG_READYSTX_SAMPLE_TFC_PERSIST)
+	err = sample_tfc_raise(rstx_stack_core(&stack), role);
+	if (err != 0) {
+		sample_key_wipe(sched.network_key, sizeof(sched.network_key));
+		return err;
+	}
+#endif
 	/* What this sample's callbacks take inside an end event, which the
 	 * start holds every action slot to. */
 	cfg.callback_ns = CONFIG_READYSTX_SAMPLE_CALLBACK_NS;
+	/* The lead the RAL this sample binds requires ahead of a
+	 * transmission, which the start anchors its first beacon past. */
+	cfg.tx_lead_sys = SAMPLE_TX_LEAD_SYS;
 	LOG_INF("flood: %u slots, %u tx per node, %s", cfg.nslots, cfg.ntx,
 		cfg.mode == RSTX_BCAST_ROF ? "rof" : "glossy");
 	/* The length is agreed network-wide and read off every frame, so a
@@ -789,11 +1794,52 @@ int main(void)
 	 * reaches its end - DONE, or DONE_EARLY where the last flood's ASC
 	 * ended early, as a timesync node's does at the default layout
 	 * where it hears its followers' relays in that timeframe - only
-	 * after some 36 hours. */
+	 * after some 36 hours, and is started again then (restart_run). */
 	LOG_INF("reserved interval: %u TU", (unsigned int)cfg.duration_tu);
-	err = rstx_bcast_start(&bcast, rstx_stack_core(&stack), &cfg,
+	/* The attributes, written before the first request, which is held
+	 * to the payload length they carry, and before the start, which
+	 * runs them. */
+	err = rstx_bcast_configure(&bcast, &cfg);
+	if (err != 0) {
+		sample_key_wipe(sched.network_key, sizeof(sched.network_key));
+		LOG_ERR("bcast configure failed: %d", err);
+		return err;
+	}
+	/* The first timeframe's payload, held across the start; a
+	 * follower holds it and floods nothing of it. */
+	payload_len = cfg.payload_len;
+	if (role == RSTX_BCAST_ROLE_TS) {
+		sample_payload_next();
+	}
+#if defined(CONFIG_READYSTX_SAMPLE_TFC_PERSIST)
+	/* The store's write window, from the network's slot, before the
+	 * start, so no record the start's chain hands in meets a window
+	 * not yet known. A follower writes a covering base at an opening,
+	 * which needs a window: on a layout with none, or a slot the
+	 * start would derive and the window cannot be read ahead of, its
+	 * start is refused rather than let a covering write latch a mark
+	 * no window can write. */
+	if (cfg.action_slot_tu != 0u) {
+		uint32_t flood_tu = (uint32_t)cfg.nslots * cfg.action_slot_tu;
+
+		sample_tfc_window((cfg.timeframe_tu > flood_tu) ?
+				  cfg.timeframe_tu - flood_tu : 0u);
+	}
+	if (role != RSTX_BCAST_ROLE_TS && tfc_window_us == 0u) {
+		sample_key_wipe(sched.network_key, sizeof(sched.network_key));
+		LOG_ERR("tfc store: a persisting follower needs a write "
+			"window and a slot of the network's; start refused");
+		return -EINVAL;
+	}
+#endif
+	run_sched = sched;
+	memset(run_sched.network_key, 0, sizeof(run_sched.network_key));
+	run_timeframe_tu = cfg.timeframe_tu;
+	k_work_init_delayable(&restart_work, restart_run);
+	err = rstx_bcast_start(&bcast, rstx_stack_core(&stack), &sched,
 			       bcast_event, NULL);
 	if (err != 0) {
+		sample_key_wipe(sched.network_key, sizeof(sched.network_key));
 		LOG_ERR("bcast start failed: %d", err);
 		return err;
 	}
@@ -809,20 +1855,31 @@ int main(void)
 		(unsigned int)cfg.nslots * slot_tu,
 		(unsigned int)(cfg.timeframe_tu - cfg.nslots * slot_tu));
 
+#if defined(CONFIG_READYSTX_SAMPLE_TFC_PERSIST)
+	/* A timesync node on a slot the start derived reads its window
+	 * now; until it is read no base is written, which only holds the
+	 * run below its reserve. */
+	if (cfg.action_slot_tu == 0u) {
+		sample_tfc_window(cfg.timeframe_tu - cfg.nslots * slot_tu);
+	}
+#endif
+#if defined(CONFIG_READYSTX_SAMPLE_TRACE) || defined(CONFIG_READYSTX_SAMPLE_TFC_PERSIST)
+	rstx_bcast_frame_cb_set(&bcast, sample_frame, NULL);
+#endif
 #if defined(CONFIG_READYSTX_SAMPLE_TRACE)
 	/* Announced at boot because it tells a decoder what the `trc`
 	 * lines below are. */
 	trace_slots = cfg.nslots;
-	rstx_bcast_frame_cb_set(&bcast, trace_frame, NULL);
 	LOG_INF("trace v%d: %u slots per record, %d octet blocks",
 		TRACE_VERSION, cfg.nslots,
 		CONFIG_READYSTX_SAMPLE_TRACE_BYTES);
 #endif
 
 #if defined(CONFIG_READYSTX_SAMPLE_STOP)
-	/* After the first start, which the cycle repeats with the same
-	 * configuration. */
-	stop_cfg = cfg;
+	/* After the first start, which the cycle repeats on the attributes
+	 * the instance holds. */
+	stop_sched = sched;
+	memset(stop_sched.network_key, 0, sizeof(stop_sched.network_key));
 	k_work_init_delayable(&stop_work, stop_cycle);
 	k_work_schedule(&stop_work, stop_run_length(0u));
 	LOG_INF("stop cycle: run %d ms plus up to %d, stopped %d ms",
@@ -831,6 +1888,7 @@ int main(void)
 		CONFIG_READYSTX_SAMPLE_STOP_PAUSE_MS);
 #endif
 
+	sample_key_wipe(sched.network_key, sizeof(sched.network_key));
 	/* Everything runs from radio/work context; main just idles. */
 	return 0;
 }

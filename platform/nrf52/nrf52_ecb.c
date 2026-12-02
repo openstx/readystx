@@ -12,9 +12,7 @@
  * CCM construction above it is unchanged portable code, and this file
  * only answers the question "what is AES-128 of this block under this
  * key". That is what makes an image built with the engine put the
- * same octets on air as one built without it, and it is why the whole
- * crypto suite is this file's conformance test whenever it runs on a
- * board.
+ * same octets on air as one built without it.
  *
  * The engine is worth binding because the block is what costs: the
  * peripheral answers in a few microseconds where the portable provider

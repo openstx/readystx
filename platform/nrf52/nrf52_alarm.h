@@ -66,7 +66,7 @@
  * item runs: the item then finds the instant moved and calls nothing,
  * and the new instant's own compare delivers the new function.
  * Withdrawing the queued item instead (k_work_cancel) would also mark a
- * RUNNING item as cancelling, and the kernel refuses to resubmit an
+ * running work item as cancelling, and the kernel refuses to resubmit an
  * item in that state until its handler returns, so an alarm Core arms
  * from inside the alarm's own call, whose instant passes before that
  * call returns, would never be delivered.
@@ -138,7 +138,10 @@ extern "C" {
  * command that slept the radio, the queue taking the alarm's item and
  * the item's call - and from the end of a wait to the pin's reading,
  * which moves the pin's compare by no more than it lasts. The figure
- * is measured rather than derived.
+ * is not derived from the code: it is five whole ticks, a margin over
+ * the deepest share recorded on that path, at most 2.7 ticks with the
+ * tick a waited-out instant's wait ends past it (79.8 us on the
+ * nRF52840, 81.3 us on the nRF52832).
  */
 #define RSTX_NRF52_ALARM_HOP_TICKS 5u
 

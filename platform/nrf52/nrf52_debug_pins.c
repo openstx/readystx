@@ -44,7 +44,7 @@
  *           correction is the bound PHY's own.
  *   txen    toggle when COMPARE[SCHEDULE] fires TASKS_TXEN.
  *   rxen    toggle when COMPARE[SCHEDULE] fires TASKS_RXEN.
- *   bcmatch toggle on EVENTS_BCMATCH, the PSDU trigger edge.
+ *   bcmatch toggle on EVENTS_BCMATCH, the RSDU trigger edge.
  *           Optional: without a pin of its own it shares txen, which
  *           is safe because the two cannot occur in one operation -
  *           the schedule compare drives TASKS_TXEN only on a transmit,
@@ -59,7 +59,7 @@
  *
  *           Against the addr edge of the same board it measures what
  *           no serial log can: where the bit counter actually anchors.
- *           A trigger at PSDU index i must land (hdr_octets + i + 1)
+ *           A trigger at RSDU index i must land (hdr_octets + i + 1)
  *           octets of airtime after addr, 8 us per octet on Bluetooth
  *           LE 1M and 32 us on 802.15.4, and one octet of error there
  *           is the difference between reporting an octet and promising

@@ -42,6 +42,6 @@ absorbing each block once all its octets are available
 (`rstx_sw_ccm_mac_start`, `rstx_sw_ccm_mac_feed`,
 `rstx_sw_ccm_mac_finish`), which together compute the one seal.
 
-The rules ReadySTX holds `src/` to do not apply: nothing here
-implements normative text, and nothing here is reached by a rule of the
-specifications except through the port that binds it.
+What lives here implements the cipher's standard rather than the
+OpenSTX specifications, and the RAL's cipher rules reach it through the
+port that binds it.

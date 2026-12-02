@@ -50,8 +50,8 @@ static struct rstx_ral_packet_buffer *slot_buffer_create(struct rstx_core *core,
  * Declare the region partition of a slot's PacketBuffer.
  *
  * While `coreSecurityEnabled` is FALSE the frame is unprotected and its
- * `Security Enabled` bit is clear, so the whole PSDU less its frame
- * check sequence is `BUFFER_REGION_UNSECURED`, the unsecured partition
+ * `Security Enabled` bit is clear, so the whole RSDU is
+ * `BUFFER_REGION_UNSECURED`, the unsecured partition
  * the transmit and receive procedures name, on a RAL that has a cipher
  * as on one that has none. While it is TRUE the frame is protected: the
  * Core header of `hdr` octets is `BUFFER_REGION_AUTHENTICATED` and
@@ -65,45 +65,35 @@ static struct rstx_ral_packet_buffer *slot_buffer_create(struct rstx_core *core,
  * The length declared is the caller's, and the two paths pass
  * different ones. A transmission declares the frame it is about to
  * send, because the sender built it. A reception declares the longest
- * PSDU it accepts, because there the length is what the reception
+ * RSDU it accepts, because there the length is what the reception
  * discovers: only the third region's END moves with it, and nothing
  * addresses that region by an offset from its end, so the declaration
  * is exact for whatever arrives.
  *
  * @param core The Core instance.
  * @param pb The slot's PacketBuffer.
- * @param psdu_length The PSDU length declared.
+ * @param rsdu_length The `rsdu_length` declared.
  * @param hdr `H`, the octets of the Core header.
  * @return The status the RAL's declaration ended with, FAILURE where it emitted
  *         none.
  */
 static enum rstx_ral_status slot_regions_try(struct rstx_core *core,
 					     struct rstx_ral_packet_buffer *pb,
-					     uint16_t psdu_length, uint16_t hdr)
+					     uint16_t rsdu_length, uint16_t hdr)
 {
-	/*
-	 * What the three regions cover: the PSDU less a frame check
-	 * sequence the PHY counts inside it, which lies in none of
-	 * them. A length too short to hold it covers nothing, and the
-	 * partition below refuses it.
-	 */
-	const uint16_t fcs = rstx_core_psdu_fcs_len(core);
-	const uint16_t extent =
-		(psdu_length > fcs) ? (uint16_t)(psdu_length - fcs) : 0U;
-
 	struct rstx_ral_event evt;
 
 	/* While security is on the authenticated region is the protected
-	 * header, which every PSDU Core declares holds: a transmission's
+	 * header, which every RSDU Core declares holds: a transmission's
 	 * because Core built that header inside it, a reception's because
 	 * its length is that header's `H` and more. */
 	rstx_core_cap_arm(core, RSTX_RAL_EVT_BUFFER_CONFIGURE_REGIONS_END);
 	(void)rstx_ral_buffer_configure_regions(core->ral, pb,
 						core->security_enabled ?
-						0U : extent,
+						0U : rsdu_length,
 						core->security_enabled ?
 						hdr : 0U,
-						psdu_length);
+						rsdu_length);
 	if (!rstx_core_cap_take(core, &evt)) {
 		return RSTX_RAL_FAILURE;
 	}
@@ -112,7 +102,7 @@ static enum rstx_ral_status slot_regions_try(struct rstx_core *core,
 
 /*
  * Declare the partition of the frame this buffer is about to transmit,
- * at the `psdu_length` the transmit procedure names, `H + data_len + F`,
+ * at the `rsdu_length` the transmit procedure names, `H + data_len`,
  * which the RAL then sets as the buffer's own, the frame's own header of
  * `hdr` octets being the authenticated region where the frame is
  * protected. One request: a refusal here is a partition this Core cannot
@@ -120,21 +110,19 @@ static enum rstx_ral_status slot_regions_try(struct rstx_core *core,
  */
 bool rstx_core_regions_declare_tx(struct rstx_core *core,
 				  struct rstx_ral_packet_buffer *pb,
-				  uint16_t psdu_length, uint16_t hdr,
+				  uint16_t rsdu_length, uint16_t hdr,
 				  bool *secured)
 {
-	bool ok = slot_regions_try(core, pb, psdu_length, hdr) ==
+	bool ok = slot_regions_try(core, pb, rsdu_length, hdr) ==
 		  RSTX_RAL_SUCCESS;
 
 	*secured = ok && core->security_enabled;
 	return ok;
 }
 
-uint32_t rstx_core_packet_room(const struct rstx_core *core,
-			       uint16_t max_data_len)
+uint32_t rstx_core_packet_room(uint16_t max_data_len)
 {
-	return (uint32_t)RSTX_CORE_HDR_SIZE_MAX + max_data_len +
-	       rstx_core_psdu_fcs_len(core);
+	return (uint32_t)RSTX_CORE_HDR_SIZE_MAX + max_data_len;
 }
 
 uint32_t rstx_core_buffer_room(const struct rstx_core *core,
@@ -145,19 +133,19 @@ uint32_t rstx_core_buffer_room(const struct rstx_core *core,
 }
 
 /*
- * The longest PSDU a PacketBuffer accepts on air, given the `room` it
+ * The longest RSDU a PacketBuffer accepts on air, given the `room` it
  * holds behind the RAL's `bufferSpaceMargin`: that room, which the create
- * kept within the bound PHY's `phyMaxPacketSize` less `M` and the frame
- * check sequence, and for a protected frame no more than
- * `phyMaxPacketSize` less the MIC of `coreMicSize` octets it carries
- * behind its PSDU, since the PSDU and the MIC together are what the PHY's
- * maximum bounds. `coreMicSize` is what the RAL's `micSize` was written
- * from when security was turned on, and neither can move while it is on.
- * What a reception's `frame_timeout` is sized for.
+ * kept within `rsduMaxLength` less `M`, and for a protected frame no
+ * more than `rsduMaxLength` less the MIC of `coreMicSize` octets it
+ * carries behind its RSDU, since the RSDU and the MIC together are what
+ * `rsduMaxLength` bounds. `coreMicSize` is what the RAL's `micSize` was
+ * written from when security was turned on, and neither can move while
+ * it is on. What the largest frame a CorePacket accepts is reckoned to
+ * air from.
  */
-uint16_t rstx_core_rx_psdu_bound(const struct rstx_core *core, uint32_t room)
+uint16_t rstx_core_rx_rsdu_bound(const struct rstx_core *core, uint32_t room)
 {
-	uint32_t phy = core->phy_max_psdu;
+	uint32_t phy = core->rsdu_max_length;
 
 	if (core->security_enabled) {
 		phy = (phy > core->mic_size) ? phy - core->mic_size : 0U;
@@ -172,30 +160,31 @@ uint16_t rstx_core_rx_psdu_bound(const struct rstx_core *core, uint32_t room)
  * Declare the partition of a reception, before Core issues its
  * `RAL_Rx_Schedule_Command`, in the form the receive procedure gives.
  * While `coreSecurityEnabled` is FALSE it is the unsecured partition at
- * the largest PSDU the PacketBuffer accepts: what the buffer holds
+ * the largest RSDU the PacketBuffer accepts: what the buffer holds
  * behind the RAL's own `bufferSpaceMargin`, which the Buffer Manager's
- * fit admits and the create kept inside the PHY's maximum. While it is
+ * fit admits and the create kept inside `rsduMaxLength`. While it is
  * TRUE the header of `hdr` octets that the reception's `frame_control`
  * describes is the authenticated and not encrypted region and the
  * payload the authenticated and encrypted one, at
- * `psdu_length = H + max_data_len + F`, `max_data_len` being the
+ * `rsdu_length = H + max_data_len`, `max_data_len` being the
  * CorePacket's: the most this CorePacket delivers behind that header.
  * One request and no retry: a declaration the RAL refuses - a protected
- * PSDU whose MIC the PHY's maximum leaves no room for - fails the
+ * RSDU whose MIC `rsduMaxLength` leaves no room for - fails the
  * reception, which is then not scheduled.
  */
 bool rstx_core_regions_declare_rx(struct rstx_core *core,
 				  const struct rstx_core_packet *packet,
-				  uint16_t hdr, bool *secured)
+				  uint16_t hdr, bool *secured,
+				  uint16_t *rsdu_length)
 {
-	uint32_t psdu = core->security_enabled ?
-			(uint32_t)hdr + packet->max_data_len +
-			rstx_core_psdu_fcs_len(core) :
+	uint32_t rsdu = core->security_enabled ?
+			(uint32_t)hdr + packet->max_data_len :
 			rstx_core_buffer_room(core, packet->pb);
-	bool ok = slot_regions_try(core, packet->pb, (uint16_t)psdu, hdr) ==
+	bool ok = slot_regions_try(core, packet->pb, (uint16_t)rsdu, hdr) ==
 		  RSTX_RAL_SUCCESS;
 
 	*secured = ok && core->security_enabled;
+	*rsdu_length = (uint16_t)rsdu;
 	return ok;
 }
 
@@ -285,19 +274,18 @@ int rstx_core_packet_create(struct rstx_core *core, uint16_t max_data_len)
 	 */
 	const uint32_t mic = (core->nonce_size != 0U) ?
 			     (uint32_t)core->mic_size : 0U;
-	const uint32_t fixed = (uint32_t)RSTX_CORE_HDR_SIZE_MAX + mic +
-			       rstx_core_psdu_fcs_len(core);
-	/* `L + max_data_len + F + bufferSpaceMargin`, the octets Core
-	 * provides for `buffer_data`. */
-	const uint32_t need = rstx_core_packet_room(core, max_data_len) +
+	const uint32_t fixed = (uint32_t)RSTX_CORE_HDR_SIZE_MAX + mic;
+	/* `L + max_data_len + bufferSpaceMargin`, the octets Core provides
+	 * for `buffer_data`. */
+	const uint32_t need = rstx_core_packet_room(max_data_len) +
 			      core->buffer_margin;
 	uint8_t i;
 
-	if (max_data_len == 0U || fixed >= core->phy_max_psdu ||
-	    max_data_len > core->phy_max_psdu - fixed) {
+	if (max_data_len == 0U || fixed >= core->rsdu_max_length ||
+	    max_data_len > core->rsdu_max_length - fixed) {
 		/* Outside the Valid Range: greater than 0 and at most
-		 * `PHY_MAX_PSDU_LENGTH - L - M - F`, judged before
-		 * anything is allocated. */
+		 * `rsduMaxLength - L - M`, judged before anything is
+		 * allocated. */
 		status = RSTX_CORE_ERROR_INVALID_VALUE;
 	} else {
 		for (i = 0; i < RSTX_CORE_PACKET_POOL; i++) {
@@ -326,7 +314,7 @@ int rstx_core_packet_create(struct rstx_core *core, uint16_t max_data_len)
 				 * transmission writes ahead of it;
 				 * `tx_build_header` moves it behind the
 				 * frame's own. */
-				packet->data = packet->pb->psdu +
+				packet->data = packet->pb->rsdu +
 					       RSTX_CORE_HDR_SIZE_MAX;
 				packet->data_len = 0;
 				packet->max_data_len = max_data_len;

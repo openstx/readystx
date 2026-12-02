@@ -80,16 +80,17 @@ const struct rstx_ral_port *rstx_nrf52_ble_port_get(void);
  * number, ends `RAL_Conf_Set_Cmd` with `INVALID_VALUE` and changes
  * nothing.
  *
- * `PHY_MAX_PSDU_LENGTH` is the standard's 127: the RAL PSDU is the
- * 802.15.4 one, whose last two octets are the FCS. The radio computes
- * the FCS on transmit and the port delivers the received one there, a
- * protected frame's MIC behind the PSDU, so `psdu_length` counts it and
- * a client supplies none of its content. `bufferSpaceMargin` is 2, which
- * is what a caller adds to the PSDU when sizing `buffer_data`: the two
- * octets the PHR is stored as, the LENGTH octet and the S1 octet, ahead
- * of it. PCNF1.MAXLEN is compared against the PHR (measured), which
- * counts exactly the octets the PSDU does, so a buffer of that size
- * affords the value its PSDU needs.
+ * `rsduMaxLength` is 125: the standard's 127-octet PSDU less the two
+ * octets of the FCS that ends it, which is no RSDU octet. The radio
+ * computes the FCS on transmit and checks it on reception, and the port
+ * places none of it in `buffer_data`; a protected frame's MIC follows
+ * the RSDU. `bufferSpaceMargin` is 4, which is what a caller adds to the
+ * RSDU when sizing `buffer_data`: the two octets the PHR is stored as,
+ * the LENGTH octet and the S1 octet, ahead of it, and the two octets the
+ * FCS occupies behind it, which the radio writes the link-quality octet
+ * or, on a frame it truncates, the check field into. PCNF1.MAXLEN is
+ * compared against the PHR (measured), which counts the FCS, so a buffer
+ * of that size affords the value its RSDU needs.
  *
  * Only available where the RADIO has the mode (nRF52840, nRF52833).
  * There is one radio per SoC, shared by both of this platform's ports:

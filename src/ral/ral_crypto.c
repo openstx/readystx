@@ -42,23 +42,19 @@ static uint16_t clear_of(const struct rstx_ral_packet_buffer *pb)
 }
 
 /**
- * @brief Place the authenticated and encrypted regions of a PSDU.
+ * @brief Place the authenticated and encrypted regions of an RSDU.
  *
- * The three regions of a PSDU of `len` octets, as the declared
- * partition places them. The MIC is not one of them and `len` does not
- * count it: it follows the third region on air. `fcs` is the frame
- * check sequence the PHY counts inside its PSDU, which `len` does
- * count and which is the PSDU's last octets and in no region, so the
- * third region ends that many octets short of `len`.
+ * The three regions of an RSDU of `len` octets, as the declared
+ * partition places them. Neither the MIC nor the FCS is one of them and
+ * `len` counts neither: the MIC follows the third region on air and the
+ * FCS follows the MIC.
  *
  * Returns false for a length that cannot hold the two regions the
- * partition fixes by size and that sequence, which is a frame this
- * partition does not describe rather than a frame that failed to
- * verify.
+ * partition fixes by size, which is a frame this partition does not
+ * describe rather than a frame that failed to verify.
  *
  * @param pb The PacketBuffer whose partition is read.
- * @param len The PSDU length, not counting the MIC.
- * @param fcs Octets of frame check sequence the PSDU ends with.
+ * @param len The RSDU length, not counting the MIC.
  * @param tail Octets `buffer_data` must hold past @p len.
  * @param aad Set to the authenticated region.
  * @param aad_len Set to its octets.
@@ -68,20 +64,20 @@ static uint16_t clear_of(const struct rstx_ral_packet_buffer *pb)
  *         cannot hold.
  */
 static bool regions_of(const struct rstx_ral_packet_buffer *pb, uint16_t len,
-		       uint16_t fcs, uint16_t tail, uint8_t **aad,
+		       uint16_t tail, uint8_t **aad,
 		       uint16_t *aad_len, uint8_t **body, uint16_t *body_len)
 {
-	uint8_t *psdu = pb->psdu;
+	uint8_t *rsdu = pb->rsdu;
 	uint32_t clear = clear_of(pb);
 
-	if (clear + fcs > len) {
+	if (clear > len) {
 		return false;
 	}
 	/*
 	 * The cipher reads these octets and, on the way in, writes over
 	 * them, which is what makes this check different from the ones
 	 * the Executor already does on the same lengths. On the way out
-	 * `len` is the `psdu_length` of the record the intake took, which
+	 * `len` is the `rsdu_length` of the record the intake took, which
 	 * the transmit intake bounded by the buffer and nothing moves
 	 * after it; on the way in it is the received length, which
 	 * belongs to the port and is not re-checked between the length
@@ -90,28 +86,28 @@ static bool regions_of(const struct rstx_ral_packet_buffer *pb, uint16_t len,
 	 * the seal leaves the MIC where the port transmits from, and the
 	 * received MIC on the way in.
 	 */
-	if ((uint32_t)len + tail > rstx_ral_psdu_room(pb)) {
+	if ((uint32_t)len + tail > rstx_ral_rsdu_room(pb)) {
 		return false;
 	}
-	*aad = psdu + pb->partition_unsecured_size;
+	*aad = rsdu + pb->partition_unsecured_size;
 	*aad_len = pb->partition_authenticated_size;
-	*body = psdu + clear;
-	*body_len = (uint16_t)(len - fcs - clear);
+	*body = rsdu + clear;
+	*body_len = (uint16_t)(len - clear);
 	return true;
 }
 
 /**
- * @brief The PSDU's first octet.
+ * @brief The RSDU's first octet.
  *
- * The PSDU's first octet, which is where the frame's clear region
+ * The RSDU's first octet, which is where the frame's clear region
  * begins and what a port composing the frame is handed.
  *
  * @param pb The PacketBuffer.
- * @return The `psdu` reference.
+ * @return The `rsdu` reference.
  */
-static uint8_t *psdu_of(const struct rstx_ral_packet_buffer *pb)
+static uint8_t *rsdu_of(const struct rstx_ral_packet_buffer *pb)
 {
-	return pb->psdu;
+	return pb->rsdu;
 }
 
 /*
@@ -136,9 +132,9 @@ static uint8_t *psdu_of(const struct rstx_ral_packet_buffer *pb)
  * completes its pair, and no octet is read before it is committed: the
  * caller may still write those.
  *
- * It writes no octet of the caller's PSDU and does not write
- * `psdu_length`: the MIC is not one of the three regions and the field
- * does not count it, so the PSDU the port airs is the one the client set
+ * It writes no octet of the caller's RSDU and does not write
+ * `rsdu_length`: the MIC is not one of the three regions and the field
+ * does not count it, so the RSDU the port airs is the one the client set
  * and the MIC follows it. What the port does not hold final when its
  * radio reaches it is a deadline missed, judged there.
  */
@@ -150,11 +146,9 @@ enum rstx_ral_status rstx_ral_crypto_seal(struct rstx_ral *ral,
 	 * whatever has been declared for the client's instance since. */
 	const struct rstx_ral_packet_buffer *pb = &ral->tx_packet;
 	const struct rstx_ral_crypto_backend *cr = ral->port->crypto;
-	/* What the cipher covers is the PSDU `psdu_length` states, less a
-	 * frame check sequence its PHY counts inside it, which the port
-	 * computes after the MIC. */
-	const uint16_t plain_len = pb->psdu_length;
-	const uint16_t fcs = rstx_ral_psdu_fcs_len(ral);
+	/* What the cipher covers is the RSDU `rsdu_length` states; the FCS
+	 * is no RSDU octet and the port generates it after the MIC. */
+	const uint16_t plain_len = pb->rsdu_length;
 	uint8_t *aad, *body;
 	uint16_t aad_len, body_len;
 	uint16_t clear_len;
@@ -175,14 +169,17 @@ enum rstx_ral_status rstx_ral_crypto_seal(struct rstx_ral *ral,
 	 * - and report ERROR_ENCRYPTION_FAILED, which keeps them apart
 	 * from the ERROR_NOT_ALLOWED a misordered call is answered with.
 	 * The caller ends the transmission with it immediately after the
-	 * event of the command that ran the cipher has been delivered.
+	 * event of the command that ran the cipher has been delivered,
+	 * where the radio has not started the transmission; once it has,
+	 * the caller leaves the transmission running to the first octet
+	 * the cipher did not produce.
 	 * The key is not a question here: the schedule rejected a
 	 * protected transmission issued without one, the partition this
 	 * reads is the one that schedule judged, which no later
 	 * declaration reaches, and no key is installed, removed or
-	 * withdrawn while the transmission is PENDING or RUNNING.
+	 * withdrawn while the transmission is ACTIVE.
 	 */
-	if (!regions_of(pb, plain_len, fcs, 0u, &aad, &aad_len,
+	if (!regions_of(pb, plain_len, 0u, &aad, &aad_len,
 			&body, &body_len)) {
 		return RSTX_RAL_ERROR_ENCRYPTION_FAILED;
 	}
@@ -196,7 +193,7 @@ enum rstx_ral_status rstx_ral_crypto_seal(struct rstx_ral *ral,
 	 */
 	clear_to = (committed < clear_len) ? committed : clear_len;
 	if (clear_to > ral->tx_clear_staged) {
-		cr->seal_clear(ral->port, psdu_of(pb), ral->tx_clear_staged,
+		cr->seal_clear(ral->port, rsdu_of(pb), ral->tx_clear_staged,
 			       clear_to);
 		ral->tx_clear_staged = clear_to;
 	}
@@ -227,9 +224,9 @@ enum rstx_ral_status rstx_ral_crypto_seal(struct rstx_ral *ral,
 		 * its output where the port transmits from, so an engine that
 		 * stopped part-way left its half-work in the port's storage
 		 * and nothing of the caller's. There is no residue to report
-		 * and no latch: the transmission ends with this refusal, and
-		 * the next one from this buffer runs the cipher from the same
-		 * input and builds the same frame.
+		 * and nothing carried to the next transmission: that one, from
+		 * this buffer, runs the cipher from the same input and builds
+		 * the same frame.
 		 */
 		return RSTX_RAL_ERROR_ENCRYPTION_FAILED;
 	}
@@ -249,7 +246,7 @@ enum rstx_ral_status rstx_ral_crypto_seal(struct rstx_ral *ral,
 	}
 
 	/*
-	 * Neither `psdu_length` nor the commit position moves. The MIC is
+	 * Neither `rsdu_length` nor the commit position moves. The MIC is
 	 * no frame-content octet, so it is not one a client commit has to
 	 * reach: the commit position is set at the transmission's
 	 * acceptance and moved by a successful commit, and by nothing
@@ -263,7 +260,7 @@ enum rstx_ral_status rstx_ral_crypto_seal(struct rstx_ral *ral,
  * Close the transmit lifecycle's cipher state.
  *
  * Nothing here can fail, and that is most of what the out-of-place seal
- * buys. The cipher transforms no octet of the caller's PSDU - it reads
+ * buys. The cipher transforms no octet of the caller's RSDU - it reads
  * the client's plaintext and leaves the sealed frame where the port
  * transmits from - and writes no field of the caller's buffer, so there
  * is nothing to undo and no engine to ask. What is left is the record
@@ -288,22 +285,22 @@ void rstx_ral_crypto_close(struct rstx_ral *ral)
 /**
  * @brief Octets of the encrypted region a received frame carries.
  *
- * Octets of the encrypted region a frame of `air_len` octets on air
- * carries: its frame content, `W - M - F`, less the clear regions, and
- * never past the region the partition declared. The octets behind them
- * on air are the MIC and the FCS, which no keystream touches.
+ * Octets of the encrypted region a frame whose RSDU and MIC take
+ * `air_len` octets carries: its RSDU, `air_len - M`, less the clear
+ * regions, and never past the region the partition declared. The octets
+ * behind them on air are the MIC and the FCS, which no keystream
+ * touches.
  *
  * @param ral The RAL instance.
  * @param pb The reception's PacketBuffer.
- * @param air_len The frame's length on air.
+ * @param air_len The frame's RSDU and MIC octets.
  * @return The octets, at most the declared encrypted region.
  */
 static uint16_t rx_body_len(const struct rstx_ral *ral,
 			    const struct rstx_ral_packet_buffer *pb,
 			    uint16_t air_len)
 {
-	uint32_t ahead = (uint32_t)clear_of(pb) + ral->mic_size +
-			 rstx_ral_psdu_fcs_len(ral);
+	uint32_t ahead = (uint32_t)clear_of(pb) + ral->mic_size;
 	uint32_t body;
 
 	if (air_len <= ahead) {
@@ -317,7 +314,7 @@ static uint16_t rx_body_len(const struct rstx_ral *ral,
 }
 
 /*
- * Make the range [0, psdu_index] of the active reception plain before
+ * Make the range [0, rsdu_index] of the active reception plain before
  * the data event that reports it is emitted.
  *
  * The clear regions arrive as they were sent, so only the encrypted
@@ -338,7 +335,7 @@ static uint16_t rx_body_len(const struct rstx_ral *ral,
  * holds the event back.
  */
 enum rstx_ral_rx_reveal rstx_ral_crypto_rx_reveal(struct rstx_ral *ral,
-						  uint16_t psdu_index,
+						  uint16_t rsdu_index,
 						  uint16_t air_len)
 {
 	struct rstx_ral_packet_buffer *pb = ral->active_packet;
@@ -354,10 +351,10 @@ enum rstx_ral_rx_reveal rstx_ral_crypto_rx_reveal(struct rstx_ral *ral,
 	if (cr == NULL || !rstx_ral_port_secured(pb)) {
 		return RSTX_RAL_RX_PLAIN;
 	}
-	if ((uint32_t)psdu_index + 1U <= clear) {
+	if ((uint32_t)rsdu_index + 1U <= clear) {
 		return RSTX_RAL_RX_PLAIN;
 	}
-	to = (uint32_t)psdu_index + 1U - clear;
+	to = (uint32_t)rsdu_index + 1U - clear;
 	if (to > rx_body_len(ral, pb, air_len)) {
 		to = rx_body_len(ral, pb, air_len);
 	}
@@ -372,7 +369,7 @@ enum rstx_ral_rx_reveal rstx_ral_crypto_rx_reveal(struct rstx_ral *ral,
 	 * asked to transform, so the erasure a failed reception owes
 	 * covers them either way.
 	 */
-	if (cr->decipher(ral->port, ral->op_nonce, pb->psdu + clear,
+	if (cr->decipher(ral->port, ral->op_nonce, pb->rsdu + clear,
 			 ral->rx_deciphered, (uint16_t)to,
 			 &ral->rx_keystream) != 0) {
 		ral->rx_deciphered = (uint16_t)to;
@@ -384,7 +381,7 @@ enum rstx_ral_rx_reveal rstx_ral_crypto_rx_reveal(struct rstx_ral *ral,
 
 /*
  * Verify and decrypt a completed reception in place, reporting how the
- * cipher fared and what the PSDU length is once the tag is off.
+ * cipher fared and what the RSDU length is once the tag is off.
  *
  * The cipher runs under the nonce the reception's client committed, as
  * read from the memory its `nonce` parameter referenced at the commit,
@@ -423,13 +420,13 @@ enum rstx_ral_status rstx_ral_crypto_verify(struct rstx_ral *ral,
 	}
 	/*
 	 * The tag comes off and nothing else does, so what is left is the
-	 * PSDU the sender sealed. It is `micSize` octets, the `M` the
+	 * RSDU the sender sealed. It is `micSize` octets, the `M` the
 	 * Executor subtracts from the received length and the width the
 	 * instance holds while this reception is active, since no Set
 	 * reaches it then.
 	 */
 	*plain_len = (uint16_t)(air_len - ral->mic_size);
-	if (!regions_of(pb, *plain_len, rstx_ral_psdu_fcs_len(ral),
+	if (!regions_of(pb, *plain_len,
 			ral->mic_size, &aad, &aad_len, &body, &body_len)) {
 		/* Every received length the length rules admitted holds
 		 * the regions, so this guards the region arithmetic and no
@@ -437,12 +434,10 @@ enum rstx_ral_status rstx_ral_crypto_verify(struct rstx_ral *ral,
 		return RSTX_RAL_ERROR_DECRYPTION_FAILED;
 	}
 	/*
-	 * The tag is where the port delivers it, behind the PSDU: right
-	 * after the third region, or after the frame check sequence a PHY
-	 * counts inside its PSDU, which the port places ahead of the tag
-	 * whatever order the two had on air.
+	 * The tag is where the port delivers it, behind the RSDU, right
+	 * after the third region.
 	 */
-	mic = body + body_len + rstx_ral_psdu_fcs_len(ral);
+	mic = body + body_len;
 	body_plain = (ral->rx_deciphered < body_len) ? ral->rx_deciphered :
 						       body_len;
 	rc = cr->unseal(ral->port, ral->op_nonce, aad_len ? aad : NULL,
@@ -483,11 +478,11 @@ void rstx_ral_crypto_rx_erase(struct rstx_ral *ral,
 	}
 	from = clear_of(pb);
 	to = from + ral->rx_deciphered;
-	if (to > rstx_ral_psdu_room(pb)) {
-		to = rstx_ral_psdu_room(pb);
+	if (to > rstx_ral_rsdu_room(pb)) {
+		to = rstx_ral_rsdu_room(pb);
 	}
 	if (to > from) {
-		memset(pb->psdu + from, 0, to - from);
+		memset(pb->rsdu + from, 0, to - from);
 	}
 	ral->rx_deciphered = 0U;
 }
@@ -542,10 +537,10 @@ int rstx_ral_crypto_configure_key(struct rstx_ral *ral, const uint8_t *key,
 		/*
 		 * The key installed before is replaced or withdrawn from
 		 * here on whatever the outcome, so its copies go first. A
-		 * key the backend refuses, or one the cipher fails its
-		 * self-test under, cannot be installed, and whatever the
-		 * backend took of it goes too, before the event reports the
-		 * failure.
+		 * key that is not there (a NULL `key`), one the backend
+		 * refuses, or one the cipher fails its self-test under,
+		 * cannot be installed, and whatever the backend took of it
+		 * goes too, before the event reports the failure.
 		 */
 		key_clear(ral);
 		if (key == NULL || cr->set_key(ral->port, key) != 0 ||
@@ -605,7 +600,8 @@ int rstx_ral_crypto_iv_seed(struct rstx_ral *ral, uint8_t *iv_out,
 		/* No fixed or zero value instead: the event carries no
 		 * `iv`, and the destination it would have been delivered to
 		 * is left as it was, the source being bound to write
-		 * nothing when it fails. */
+		 * nothing when it fails. A destination no seed can be
+		 * delivered to is answered the same way. */
 		status = RSTX_RAL_ERROR_CSPRNG_UNAVAILABLE;
 	} else {
 		/*

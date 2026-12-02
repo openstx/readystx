@@ -25,7 +25,7 @@
  *
  * The same header carries the other half of the radio clock's
  * arithmetic: the TIMER counts 32 bits and the port declares a 64-bit
- * counter (RAL_TICK_COUNTER_WIDTH = 64), so every reading is extended
+ * counter (`radioTimeCounterWidth` = 64), so every reading is extended
  * in software by the wraps the TIMER has made since the previous one.
  * Radio time is that extended count plus the offset the bridge
  * maintains, and every quantity below is 64 bits wide.
@@ -184,21 +184,101 @@ static inline bool rstx_nrf52_timer_reached(uint32_t raw_target,
 }
 
 /**
+ * @brief A distance in radio ticks, exact past 2^64.
+ *
+ * A distance in radio ticks: `hi` whole multiples of 2^64 and `lo` more.
+ * A reception places its window's end and the deadlines hung from it by
+ * their distance from an instant ahead of all of them, unreduced modulo
+ * the counter's period, and a window's span, `frame_timeout` and the
+ * PHY-characteristic part of the detection interval are each a 64-bit
+ * count, so their sums need more than 64 bits; this carries them whole.
+ */
+struct rstx_nrf52_ticks {
+	/** The distance modulo 2^64, in ticks. */
+	uint64_t lo;
+	/** The whole multiples of 2^64 ticks the distance holds. */
+	uint32_t hi;
+};
+
+/**
+ * @brief A 64-bit tick count as a distance.
+ *
+ * @param t The count, in ticks.
+ * @return @p t as a struct rstx_nrf52_ticks.
+ */
+static inline struct rstx_nrf52_ticks rstx_nrf52_ticks_of(uint64_t t)
+{
+	struct rstx_nrf52_ticks r = { t, 0U };
+
+	return r;
+}
+
+/**
+ * @brief The exact sum of a distance and a tick count.
+ *
+ * @param a The distance.
+ * @param b The count added to it, in ticks.
+ * @return @p a + @p b, the carry out of the low 64 bits kept in `hi`.
+ */
+static inline struct rstx_nrf52_ticks
+rstx_nrf52_ticks_add(struct rstx_nrf52_ticks a, uint64_t b)
+{
+	struct rstx_nrf52_ticks r;
+
+	r.lo = a.lo + b;
+	r.hi = a.hi + ((r.lo < b) ? 1U : 0U);
+	return r;
+}
+
+/**
+ * @brief Whether a 64-bit position lies past a distance.
+ *
+ * @param pos The position, in ticks from the same origin as @p d.
+ * @param d The distance.
+ * @return True where @p pos is greater than @p d.
+ */
+static inline bool rstx_nrf52_ticks_past(uint64_t pos,
+					 struct rstx_nrf52_ticks d)
+{
+	return d.hi == 0U && pos > d.lo;
+}
+
+/**
+ * @brief Whether a distance is zero.
+ *
+ * @param d The distance.
+ * @return True where @p d is no tick at all.
+ */
+static inline bool rstx_nrf52_ticks_zero(struct rstx_nrf52_ticks d)
+{
+	return d.hi == 0U && d.lo == 0U;
+}
+
+/**
  * @brief What is left of a receive deadline.
  *
  * What is left of a receive deadline `dist` ticks from an origin, `pos`
  * ticks after that origin: the distance less the time since, and nothing
  * once the deadline is reached. Distances and not signed differences of
  * counter values, so a deadline half a period or more ahead is ahead
- * (struct rstx_nrf52_phy_window in nrf52_phy.h).
+ * (struct rstx_nrf52_phy_window in nrf52_phy.h), and exact past 2^64
+ * ticks, so a deadline that far ahead is reached at its own instant.
  *
  * @param dist The deadline's distance from its origin, in ticks.
  * @param pos The ticks elapsed since that origin.
  * @return @p dist less @p pos, or 0 once @p pos reaches @p dist.
  */
-static inline uint64_t rstx_nrf52_deadline_remain(uint64_t dist, uint64_t pos)
+static inline struct rstx_nrf52_ticks
+rstx_nrf52_deadline_remain(struct rstx_nrf52_ticks dist, uint64_t pos)
 {
-	return (dist > pos) ? dist - pos : 0U;
+	struct rstx_nrf52_ticks r = { 0U, 0U };
+
+	if (dist.hi == 0U && dist.lo <= pos) {
+		return r;
+	}
+	r.lo = dist.lo - pos;
+	r.hi = dist.hi - ((dist.lo < pos) ? 1U : 0U);
+	return r;
 }
 
 /**
@@ -214,9 +294,10 @@ static inline uint64_t rstx_nrf52_deadline_remain(uint64_t dist, uint64_t pos)
  * @param remain The ticks left of the deadline.
  * @return True where @p remain is inside the arm range.
  */
-static inline bool rstx_nrf52_deadline_writable(uint64_t remain)
+static inline bool rstx_nrf52_deadline_writable(struct rstx_nrf52_ticks remain)
 {
-	return remain < (uint64_t)RSTX_NRF52_TIMER_ARM_RANGE_TICKS;
+	return remain.hi == 0U &&
+	       remain.lo < (uint64_t)RSTX_NRF52_TIMER_ARM_RANGE_TICKS;
 }
 
 /** What the periodic reading does with a target the arm deferred. */
@@ -265,11 +346,13 @@ struct rstx_nrf52_bridge {
 	 * radio ticks, carried into the next interval. Dropping it costs
 	 * under one tick per interval, and how fast that accumulates
 	 * depends on the interval LENGTH rather than on the mechanism -
-	 * over the 1246 and 1247 always-on ticks the shipped duty cycle
-	 * bridges across its 1280 TU off phase it walks a node out of its
-	 * own 50 us receive guard in about 1400 intervals, under a minute
-	 * and a half at one per 2048 TU timeframe, and at 1247 alone in
-	 * about 1100, about 70 s. That is the exact silent failure the
+	 * over the 1245 and 1246 always-on ticks the tree's terms give the
+	 * shipped duty cycle's 1280 TU off phase, whose remainders are 5 and
+	 * 14 thirty-seconds of a radio tick, it walks a node out of its own
+	 * 50 us receive guard in about 2700 intervals, under three minutes
+	 * at one per 2048 TU timeframe, and at 1246 alone in about 1800,
+	 * under two minutes; the 1243 and 1244 an nRF52840 pair measured
+	 * walk it out sooner. That is the exact silent failure the
 	 * bridge exists to prevent, arrived at by arithmetic instead of by
 	 * silicon. */
 	uint32_t frac;
@@ -336,6 +419,27 @@ static inline uint64_t rstx_nrf52_bridge_pin_target(uint64_t now,
 }
 
 /**
+ * @brief Whether a pin's compare has fired, from the always-on counter.
+ *
+ * The RTC raises COMPARE as its counter is incremented to the value the
+ * compare holds (nRF52 Product Specification, RTC, Compare), and the
+ * bridge routes that event over PPI into the TIMER's capture, so a
+ * counter that has reached the target is one whose compare has been
+ * captured, whether or not its handler has run - provided the counter
+ * was read before the compare was aborted: the abort's EVTENCLR stops
+ * the event reaching the TIMER, so a target reached after it is one the
+ * TIMER never captured, and the caller reads the counter first.
+ *
+ * @param now The tick the counter is on (rstx_nrf52_rtc_tick's view).
+ * @param target The tick the pin's compare was set for.
+ * @return True where @p now has reached @p target.
+ */
+static inline bool rstx_nrf52_bridge_pin_fired(uint64_t now, uint64_t target)
+{
+	return now >= target;
+}
+
+/**
  * @brief The tick the always-on counter's RTC COUNTER register and the TIMER's
  *        captures are on.
  *
@@ -383,25 +487,6 @@ static inline uint64_t rstx_nrf52_rtc_tick(uint64_t read, uint32_t counter,
 	}
 	return read;
 }
-
-/**
- * The reading error this port declares to Core for the two radio time
- * readings Core compares across `SLEEP`, the one taken as the RAL enters
- * it and the one taken as it leaves it (`sleep_reading_error_ticks` in
- * `struct rstx_core_port`). Beyond each reading's place inside the
- * system tick it is paired with, the two stand from a counter that
- * counted the sleep at the nominal ratio by under three radio ticks: the
- * wake reading and the closing capture it is counted from are integer
- * TIMER counts, which stand from the clock together by under one; the
- * remainder the bridge carries across the interval
- * (rstx_nrf52_bridge_span) by under one more; and where the reading at
- * the sleep's beginning is the floor the release published
- * (rstx_nrf52_bridge_serve) rather than the bridge's conversion of its
- * tick, that floor's and the opening capture's integer counts by under
- * one more, the third. Core adds one system tick and its own rounding to
- * it.
- */
-#define RSTX_NRF52_SLEEP_READING_ERROR_TICKS 3u
 
 /**
  * @brief Whether one radio instant is behind another.
@@ -457,6 +542,33 @@ static inline uint64_t rstx_nrf52_bridge_span(uint64_t lf, uint32_t frac_in,
 	}
 	return lf / RSTX_NRF52_BRIDGE_DEN * RSTX_NRF52_BRIDGE_NUM +
 	       part / RSTX_NRF52_BRIDGE_DEN;
+}
+
+/**
+ * @brief Whether radio time may have missed a TIMER wrap between two checks.
+ *
+ * Whether radio time may have lost a whole TIMER period between two
+ * checks of it against the always-on counter, `radio` radio ticks and
+ * `lf` low-frequency ticks apart, the TIMER running at both: the
+ * always-on counter's span, converted, exceeds the radio span by half the
+ * TIMER's period or more. An extension that misses a wrap leaves radio
+ * time a whole period short, while the two crystals' tolerances part the
+ * spans by under half a period over any span shorter than half the
+ * period over their relative drift, days at the parts' tolerances. A
+ * radio span AHEAD of the always-on one - the nRF52832's system clock
+ * stopping across a debugger halt the TIMER counts - is never a loss.
+ *
+ * @param radio The radio time elapsed between the checks, in radio ticks.
+ * @param lf The always-on counter's ticks elapsed between them.
+ * @return True where the always-on span leads the radio span by half the
+ *         TIMER's period or more.
+ */
+static inline bool rstx_nrf52_timer_wrap_missed(uint64_t radio, uint64_t lf)
+{
+	uint64_t sys = rstx_nrf52_bridge_span(lf, 0U, NULL);
+
+	return sys >= radio &&
+	       sys - radio >= (uint64_t)RSTX_NRF52_TIMER_ARM_RANGE_TICKS;
 }
 
 /**

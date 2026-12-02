@@ -18,6 +18,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "nrf52_bridge.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -83,9 +85,7 @@ extern "C" {
  * afterwards, never re-initializes). A second call clears the counter
  * and restarts the reading. Port init calls this once, after every
  * allocation that can fail, so a failed init has not called it and the
- * one retried after it does; the platform_bridge suite's boot-time,
- * compare and deadline legs also call it, ahead of the leg whose init
- * succeeds.
+ * one retried after it does.
  */
 void rstx_nrf52_timer_start(void);
 
@@ -98,6 +98,36 @@ void rstx_nrf52_timer_start(void);
  * @return The radio time now, in radio ticks.
  */
 uint64_t rstx_nrf52_timer_now(void);
+
+/**
+ * @brief Whether radio time is lost.
+ *
+ * Checks radio time against the always-on counter
+ * (rstx_nrf52_timer_wrap_missed) and returns whether it has lost a TIMER
+ * wrap since boot.
+ *
+ * @return True where radio time is lost.
+ */
+bool rstx_nrf52_timer_lost(void);
+
+/**
+ * @brief Take the next check's base as the RAL leaves SLEEP.
+ *
+ * Takes the base from the clocks now, the bridge having moved the
+ * offset; a loss already declared stands.
+ */
+void rstx_nrf52_timer_check_base(void);
+
+/**
+ * @brief Hand a loss of radio time just declared to the RAL.
+ *
+ * Records it for the port's work item, which replays what the radio
+ * recorded and then ends an operation not yet started through the RAL
+ * (rstx_ral_port_on_time_lost), outside any RAL call, or a listening
+ * scan with no frame locked; no frame is locked from then on. Callable
+ * with interrupts locked.
+ */
+void rstx_nrf52_port_time_lost(void);
 
 /**
  * @brief The always-on counter's tick.
@@ -228,7 +258,9 @@ bool rstx_nrf52_timer_schedule_take(void);
  * range; and RSTX_NRF52_TIMER_REACHED where the counter reached the
  * deadline before the write held, returned only once the counter has
  * reached it (rstx_nrf52_timer_reached), so the caller reports the
- * deadline expired then and never before it falls. Called only with an
+ * deadline expired then and never before it falls, or where a deadline
+ * that far ahead meets radio time lost, which can no longer place it.
+ * Called only with an
  * operation armed, which no arm accepts while the bridge is open
  * (rstx_nrf52_timer_arm_schedule).
  *
@@ -237,7 +269,7 @@ bool rstx_nrf52_timer_schedule_take(void);
  * @return 0 when armed, RSTX_NRF52_TIMER_DEFERRED when deferred,
  *         RSTX_NRF52_TIMER_REACHED when reached.
  */
-int rstx_nrf52_timer_arm_deadline(uint64_t from, uint64_t dt);
+int rstx_nrf52_timer_arm_deadline(uint64_t from, struct rstx_nrf52_ticks dt);
 
 /**
  * @brief Park CC[DEADLINE] and drop a deferred deadline.
@@ -259,12 +291,14 @@ void rstx_nrf52_timer_park_deadline(void);
 bool rstx_nrf52_timer_deadline_take(void);
 
 /**
- * @brief Record that a deadline the periodic reading wrote was reached before
- *        the write held.
+ * @brief Record a receive deadline the timer reports expired off its
+ *        compare.
  *
- * From the periodic reading (nrf52_timer.c): the deadline it wrote was
- * reached before the write held. Records the expiry for the work item,
- * as the deadline compare's interrupt does.
+ * From nrf52_timer.c, at two sites: the periodic reading wrote a deferred
+ * deadline and found it reached before the write held, or the check that
+ * declared radio time lost found one deferred, which can no longer be
+ * placed. Records the expiry for the work item, as the deadline
+ * compare's interrupt does.
  */
 void rstx_nrf52_port_deadline(void);
 
@@ -333,6 +367,17 @@ void rstx_nrf52_timer_bridge_open(uint64_t lf_tick);
  *        it.
  */
 void rstx_nrf52_timer_bridge_resume(void);
+/**
+ * @brief The TIMER's raw 32-bit counter, unextended.
+ *
+ * A wall clock for a wait the port bounds while the radio clock is
+ * bridged: the counter runs from rstx_nrf52_timer_bridge_resume() on,
+ * and a difference of two readings is the radio ticks between them
+ * modulo 2^32.
+ *
+ * @return The counter, captured through CC[NOW].
+ */
+uint32_t rstx_nrf52_timer_raw(void);
 /**
  * @brief Close a bridged interval and recompute the offset.
  *

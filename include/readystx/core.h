@@ -16,12 +16,18 @@
  *   - Packet Manager Service  (core-packet-manager-service.md)
  *   - Configuration Service   (core-configuration-service.md)
  *
- * The primitive-to-C mapping follows the same rules as the RAL binding.
+ * The primitive-to-C mapping follows the same rules as the RAL binding,
+ * but for the int a command returns: 0 where the synchronously emitted
+ * intake or terminal status was ACCEPTED or SUCCESS, and otherwise a
+ * negative errno value standing for that status, several statuses
+ * sharing one. The status itself is the end event's, which remains the
+ * normative interface.
  * Core is implemented as an event-driven state machine on top of the RAL:
  * slot actions are submitted to the RAL with absolute radio-time targets
  * derived from TREF and the TUC, and the only timer it uses is the
  * system-time wake alarm its binding offers, for a skip it sleeps the
- * radio in.
+ * radio in and for an action whose radio time lies beyond half the
+ * radio counter's period.
  *
  * @note Calling contract, and it is a correctness precondition rather
  *       than a style rule. Core inherits the RAL's contract
@@ -133,11 +139,13 @@ enum rstx_core_status {
 	/** `ERROR_ACTIVE_COMMAND_NOT_FOUND`: the cancel handle does not
 	 *  identify an active TX or RX command. */
 	RSTX_CORE_ERROR_ACTIVE_COMMAND_NOT_FOUND,
+	/** `ERROR_ACTIVE_COMMAND_CLOSED`: the RAL command Core had issued
+	 *  for the command a cancel identifies closed its lifecycle before
+	 *  the RAL cancelled it. */
+	RSTX_CORE_ERROR_ACTIVE_COMMAND_CLOSED,
 	/** `ERROR_INVALID_VALUE`: value failed validation (config write,
 	 *  a Tref_Set instant whose radio time extrapolation a signed
-	 *  64-bit difference cannot carry), or a Tref_Sync this node
-	 *  cannot carry out: the radio refused the wake the
-	 *  correspondence pair needs. */
+	 *  64-bit difference cannot carry). No Tref_Sync ends with it. */
 	RSTX_CORE_ERROR_INVALID_VALUE,
 	/** `ERROR_INVALID_ACTION`: Tref_Sync handle does not identify a
 	 *  closed RX action. */
@@ -174,11 +182,17 @@ enum rstx_core_status {
  * data_len are read and written directly by the upper layer; a
  * CorePacket committed to an accepted TX action is immutable until
  * that action's lifecycle closes (core-packet-manager-service.md).
- * That binds the upper layer's contents and Core's alike: Core writes
- * the header at the acceptance and nothing of the frame afterwards, a
- * later change of the TFC rewriting none of it. What the payload
+ * Its contents are `data` and `data_len`, the payload, and Core writes
+ * none of them either. The Core header lies outside them: Core writes it
+ * at the acceptance and, on an unprotected frame, the TFC field again
+ * before the frame's command is issued where a synchronization has
+ * numbered the frame's timeframe since. What the payload
  * holds once a transmission of it has concluded is stated at
- * rstx_core_schedule_tx.
+ * rstx_core_schedule_tx. While a CorePacket is bound to an RX action
+ * whose lifecycle has not closed, the upper layer does not write data
+ * or data_len: a reception that ends SUCCESS sets them to the payload
+ * received, and one that ends otherwise leaves where data begins and
+ * data_len as they were, the octets not guaranteed.
  *
  * @par Specification Binds `CorePacket` (core-overview.md "The
  * CorePacket object"); the public fields mirror the spec's
@@ -196,7 +210,8 @@ struct rstx_core_packet {
 	struct rstx_ral_packet_buffer *pb;
 	/** `max_data_len` of the `CORE_Packet_Create_Command` that created
 	 *  the CorePacket: the most payload octets it holds, which a
-	 *  protected reception into it declares its PSDU from.
+	 *  protected reception into it declares its RSDU from and no
+	 *  reception into it delivers more than.
 	 *  @note internal */
 	uint16_t max_data_len;
 	/** Lifecycle bookkeeping flags. @note internal */
@@ -224,14 +239,16 @@ enum rstx_core_conf_attr {
 	 *  has ended. */
 	RSTX_CORE_ATTR_TU_SIZE = 0,
 	/** `coreTxOffset`: distance in TU between the start of a transmit
-	 *  slot and the PTA of the transmitted PPDU, read/write,
-	 *  default 0. Core places every PTA this far past its slot's start
-	 *  and refuses no slot or action for it: a client that contains
-	 *  its operations in their slots sizes the slots past it, and sets
-	 *  it before scheduling to cover `coreRxGuard` and
-	 *  `corePrePtaDuration` together - a reception's window opens one
-	 *  guard ahead of the PTA, and the headers of a frame at that edge
-	 *  are on air ahead of it - since the default covers neither. */
+	 *  slot and the PTA of the transmitted PPDU, read/write. Until
+	 *  written it is the least whole number of TU no shorter than
+	 *  `coreRxGuard` and `corePrePtaDuration` together, as Core holds
+	 *  them when it is initialised: a reception's window opens one
+	 *  guard ahead of the PTA and the headers of a frame at that edge
+	 *  are on air ahead of it, so the default holds both inside the
+	 *  slot. Core places every PTA this far past its slot's start and
+	 *  refuses no slot or action for it: a client that contains its
+	 *  operations in their slots sizes the slots past it, and writes it
+	 *  past its own drift room where it has one. */
 	RSTX_CORE_ATTR_TX_OFFSET,
 	/** `coreShortAddress`: the short address the local node uses in
 	 *  the network, read/write. `0xffff` means none is assigned,
@@ -245,11 +262,13 @@ enum rstx_core_conf_attr {
 	 *  one, and the PAN a received destination PAN is compared with. */
 	RSTX_CORE_ATTR_PAN_ID,
 	/** `coreUpcomingScheduleCapacity` (read-only, constant): maximum
-	 *  schedule entries not yet run to completion. */
+	 *  schedule entries not yet run to completion, an entry being a
+	 *  slot (including skips) or a timeframe start. */
 	RSTX_CORE_ATTR_UPCOMING_SCHEDULE_CAPACITY,
-	/** `coreExpiredScheduleCapacity` (read-only, constant): maximum
-	 *  completed receive commands retained for
-	 *  `CORE_Tref_Sync_Command`. */
+	/** `coreExpiredScheduleCapacity` (read-only, constant, at least 1):
+	 *  maximum number of RX actions Core retains after the lifecycles
+	 *  of the commands that scheduled them have closed, so that their
+	 *  handles stay valid for `CORE_Tref_Sync_Command`. */
 	RSTX_CORE_ATTR_EXPIRED_SCHEDULE_CAPACITY,
 	/** `coreChannelMap`: the channels this node uses, as a set - bit
 	 *  `n` set means channel `n` is in use. Read/write, default 0,
@@ -276,7 +295,7 @@ enum rstx_core_conf_attr {
 	 *  of the part of the next slot's arm the offset does not cover, so
 	 *  the two edges are the floor exactly only on an instance that has
 	 *  confirmed none. Read/write; valid range 0 to
-	 *  `2^(RAL_TICK_COUNTER_WIDTH - 2)`, the quarter of the bound
+	 *  `2^(radioTimeCounterWidth - 2)`, the quarter of the bound
 	 *  port's counter that keeps the floor alone from exhausting the
 	 *  half-wraparound every interval check compares against.
 	 *  Initialised from `CONFIG_READYSTX_CORE_RX_GUARD_TICKS`, clamped
@@ -324,32 +343,33 @@ enum rstx_core_conf_attr {
 	RSTX_CORE_ATTR_PRE_PTA_DURATION,
 	/** `coreOctetDuration` (read-only, constant): the on-air duration in
 	 *  radio ticks of one octet of a frame's Core header, payload or
-	 *  MIC - the RAL's `phyOctetDuration` as Core read it when it was
-	 *  initialised. A Set is refused ERROR_NOT_ALLOWED.
+	 *  MIC - the airtime the RAL's RAL_Time_Airtime_Command answered when
+	 *  Core was initialised for a one-octet unprotected RSDU less the one
+	 *  it answered for an empty one. A Set is refused ERROR_NOT_ALLOWED.
 	 *  Implementation-level, not an OpenSTX primitive, for the reason
 	 *  `corePrePtaDuration` is; proposed upstream with it. */
 	RSTX_CORE_ATTR_OCTET_DURATION,
 	/** `coreTrailerDuration` (read-only, constant): the on-air duration in
 	 *  radio ticks of what a frame carries after its payload and MIC - its
-	 *  `F` octets of frame check sequence at `phyOctetDuration` each, and
-	 *  the RAL's `phyTrailerDuration` - as Core read both when it was
-	 *  initialised. A frame of an `H`-octet header, an `n`-octet payload
-	 *  and an `M`-octet MIC airs
+	 *  frame check sequence and what the PHY airs behind it - the airtime
+	 *  the RAL's RAL_Time_Airtime_Command answered when Core was
+	 *  initialised for an empty unprotected RSDU. A frame of an `H`-octet
+	 *  header, an `n`-octet payload and an `M`-octet MIC airs
 	 *  `(H + n + M) * coreOctetDuration + coreTrailerDuration` past its
-	 *  PTA, the figure every reception's `frame_timeout` is for its
-	 *  largest frame. The FCS is counted here because `F` is the RAL's
-	 *  `fcsLength` and no Core attribute carries it, so the attribute is
-	 *  not `phyTrailerDuration`, which counts only what the PHY airs after
-	 *  the complete on-air PSDU. A Set is refused ERROR_NOT_ALLOWED.
+	 *  PTA on a RAL whose airtime grows by the same duration for every
+	 *  RSDU octet. The FCS is counted here because no Core attribute
+	 *  carries its width. A Set is refused ERROR_NOT_ALLOWED.
 	 *  Implementation-level, not an OpenSTX primitive, for the reason
 	 *  `corePrePtaDuration` is; proposed upstream with it. */
 	RSTX_CORE_ATTR_TRAILER_DURATION,
-	/** `coreDetectionInterval` (read-only, constant): the interval in
-	 *  radio ticks after `rx_max_at` within which a reception that
-	 *  detects no frame ends - the RAL's `phyDetectionInterval` as Core
-	 *  read it when it was initialised. A reception runs past its
+	/** `coreDetectionInterval` (read-only): the interval in radio
+	 *  ticks after `rx_max_at` within which a reception that detects
+	 *  no frame ends - the RAL's `phyDetectionInterval` as Core reads
+	 *  it again at each read of this attribute and before each
+	 *  reception it issues, the value read last where the RAL refuses
+	 *  the read. A reception runs past its
 	 *  window's late edge for the longer of this and the largest frame's
-	 *  airtime, so a layer above that contains a slot's operation in the
+	 *  airtime increased by `coreRxRmarkerOffset`, so a layer above that contains a slot's operation in the
 	 *  slot sizes it past the offset, `coreRxGuard` and that longer
 	 *  figure. A Set is refused ERROR_NOT_ALLOWED. Implementation-level,
 	 *  not an OpenSTX primitive, for the reason `corePrePtaDuration` is;
@@ -389,21 +409,51 @@ enum rstx_core_conf_attr {
 	 *  OpenSTX primitive: no attribute of the Core Configuration Service
 	 *  carries it; proposed upstream. */
 	RSTX_CORE_ATTR_ACTION_LEAD,
-	/** `coreTimeframeCounter` (read-only): the TFC of the most recently
-	 *  scheduled timeframe, the number a frame of that timeframe carries
-	 *  in its `TFC` field where its Core header has one: Core numbers
-	 *  each timeframe it schedules one above the one before it, modulo
-	 *  2^32, and a synchronization sets it from a received frame; on a
-	 *  fresh instance it reads 0, the number the first timeframe takes.
-	 *  The upper layer SHOULD NOT let the TFC of a network come back to
-	 *  a value it has taken under the same key, which it cannot keep
-	 *  without the number, so Core serves it; `protocols/bcast` reads it
-	 *  for its stop before the TFC wraps. Answered by
-	 *  rstx_core_timeframe_counter(). A Set is refused
-	 *  ERROR_NOT_ALLOWED. Implementation-level, not an OpenSTX
-	 *  primitive: no attribute of the Core Configuration Service carries
-	 *  it; proposed upstream. */
+	/** `coreTimeframeCounter`: the TFC of the next timeframe Core
+	 *  schedules, the number a frame of that timeframe carries in its
+	 *  `TFC` field where its Core header has one. Core gives each
+	 *  timeframe it schedules the number the counter holds and then
+	 *  steps the counter one above it, modulo 2^32, and a synchronization sets the TFC of the timeframe a frame was
+	 *  received in, so the counter then reads one above it; on a fresh
+	 *  instance it reads 0. A Set is accepted only before Core
+	 *  schedules its first timeframe, ERROR_NOT_ALLOWED after, and only
+	 *  where it does not lower the counter, ERROR_INVALID_VALUE
+	 *  otherwise; the first timeframe takes the value written. The
+	 *  upper layer SHOULD NOT let the TFC of a network come back to a
+	 *  value it has taken under the same key, which it cannot keep
+	 *  without the number, so Core serves it and lets the upper layer
+	 *  start above what it carried, on an instance initialised for that
+	 *  start where one has run before; `protocols/bcast` reads
+	 *  it for its stop before the TFC wraps. Answered by
+	 *  rstx_core_timeframe_counter(). Implementation-level, not an
+	 *  OpenSTX primitive: no attribute of the Core Configuration Service
+	 *  carries it; proposed upstream. */
 	RSTX_CORE_ATTR_TIMEFRAME_COUNTER,
+	/** `coreMaxFrameLength` (read-only, constant): the most octets of
+	 *  Core header, payload and MIC a frame carries together - the RAL's
+	 *  `rsduMaxLength` as Core read it when it was initialised. The
+	 *  largest frame airs
+	 *  `coreMaxFrameLength * coreOctetDuration + coreTrailerDuration`
+	 *  past its PTA. A Set is refused ERROR_NOT_ALLOWED.
+	 *  Implementation-level, not an OpenSTX primitive, for the reason
+	 *  `corePrePtaDuration` is; proposed upstream with it. */
+	RSTX_CORE_ATTR_MAX_FRAME_LENGTH,
+	/** `coreRxRmarkerOffset` (read-only): the interval in radio ticks
+	 *  from the moment a part of a received PPDU is on air to the moment
+	 *  the RAL determines it, by which a reception of a frame whose PTA
+	 *  is at `rx_max_at` may end after the end on air of that frame - the
+	 *  RAL's `phyRxRmarkerOffset` as Core reads
+	 *  it again at each read of this attribute and before each action it
+	 *  issues, the value read last where the RAL refuses the read, and 0
+	 *  where the RAL does not support it. A reception whose frame's PTA
+	 *  is at `rx_max_at` runs past its window's late edge for the longer
+	 *  of `coreDetectionInterval` and the largest frame's airtime
+	 *  increased by this, so a layer above that contains a slot's
+	 *  operation in the slot sizes it past the offset, `coreRxGuard` and
+	 *  that longer figure. A Set is refused ERROR_NOT_ALLOWED.
+	 *  Implementation-level, not an OpenSTX primitive, for the reason
+	 *  `corePrePtaDuration` is; proposed upstream with it. */
+	RSTX_CORE_ATTR_RX_RMARKER_OFFSET,
 	/** Number of attribute identifiers; not an attribute itself. */
 	RSTX_CORE_ATTR_COUNT,
 };
@@ -674,9 +724,8 @@ typedef void (*rstx_core_event_cb_t)(struct rstx_core *core,
  * Implementation-level, not an OpenSTX primitive: the spec explicitly
  * leaves the binding of Core to a concrete system time source
  * unspecified (core-overview.md "System time"); this struct is that
- * binding, with the exact-ratio field, the system-time wake alarm Core
- * takes a skip's sleep permission through, and the reading error
- * Core's comparison across a sleep counts.
+ * binding, with the exact-ratio field and the system-time wake alarm
+ * Core takes a skip's sleep permission through.
  */
 struct rstx_core_port {
 	/** `SYSTEM_TIME_FREQUENCY` (core-overview.md "SystemInstant") in
@@ -686,7 +735,9 @@ struct rstx_core_port {
 	 * Exact radio-ticks-per-system-tick ratio when the system clock is
 	 * an epoch-aligned integer division of the radio clock (simulator
 	 * binding); 0 when no exact integer ratio exists, in which case
-	 * Core scales intervals by the frequency quotient.
+	 * Core scales intervals by the frequency quotient. A radio clock
+	 * that drifts against the system clock is no such division, so a
+	 * binding over one declares 0.
 	 */
 	uint32_t radio_ticks_per_system_tick;
 	/** Read the always-on system time counter (readable while the
@@ -714,7 +765,9 @@ struct rstx_core_port {
 	 * radio sleeps, and it is the only timer Core uses. NULL where
 	 * the binding offers none, and Core then never takes a skip's
 	 * permission to sleep the radio, which the permission leaves it
-	 * free not to.
+	 * free not to, and concludes an action whose radio time (`tx_at`,
+	 * `rx_min_at`) lies half the radio counter's period or more ahead
+	 * rather than holding it.
 	 */
 	int (*alarm_set)(const struct rstx_core_port *port,
 			 rstx_system_instant_t at, void (*fn)(void *arg),
@@ -733,24 +786,6 @@ struct rstx_core_port {
 	 * a binding that calls at the instant.
 	 */
 	uint32_t alarm_delivery_ticks;
-	/**
-	 * `SLEEP_READING_ERROR`, as proposed upstream, in radio time
-	 * ticks: the bound on how far, where the
-	 * RAL's counter counts the sleep at the nominal ratio, the two radio
-	 * time readings Core compares across a sleep of the RAL - the one
-	 * taken as it enters `SLEEP` and the one taken as it leaves it -
-	 * stand together from that count, beyond each reading's place inside
-	 * the system tick it is paired with: what the RAL's service of radio
-	 * time in `SLEEP` and its return to its own clock round. It bounds
-	 * nothing of a counter that stops or slows in `SLEEP`, what such a
-	 * counter did not count being what the comparison measures. Core
-	 * moves the radio instants it holds across a sleep only where the
-	 * two clocks disagree by one system tick and this much, and by half
-	 * a radio tick more where a system tick is not a whole number of
-	 * radio ticks, or by more; 0 for a binding whose readings stand from
-	 * such a count by nothing but their places inside their ticks.
-	 */
-	uint32_t sleep_reading_error_ticks;
 	/**
 	 * The longest interval, in radio time ticks, from the conclusion
 	 * of an action to the instant the RAL processes the command Core
@@ -784,12 +819,16 @@ struct rstx_core_port {
  *        time port.
  *
  * Reads `radioTimeFrequency`, `radioTimeCounterWidth`,
- * `radioSchedulingLead`, `phyTxRmarkerOffset`, `radioWakeupTime`,
- * `phyDetectionInterval`, `phyOctetDuration`, `phyTrailerDuration`,
- * `phyPrePtaDuration`, `phyMaxPacketSize`, `bufferSpaceMargin`,
- * `nonceSize` and `fcsLength` through the RAL Configuration Service and
- * keeps them for the instance's life, a refused `phyTxRmarkerOffset`
- * read standing as a calibration of zero, and registers the single event
+ * `radioSchedulingLead`, `phyTxRmarkerOffset`, `wakeupDuration`,
+ * `phyDetectionInterval`, `phyPrePtaDuration`, `rsduMaxLength`,
+ * `bufferSpaceMargin` and `nonceSize` through the RAL Configuration
+ * Service, and the airtime of an empty and of a one-octet unprotected
+ * RSDU through RAL_Time_Airtime_Command, and keeps them for the
+ * instance's life - but for `phyTxRmarkerOffset` and
+ * `phyDetectionInterval`, read again before it judges or submits each action and
+ * at each read of `coreActionLead` or `coreDetectionInterval` - a
+ * refused `phyTxRmarkerOffset` read standing as a calibration of zero,
+ * and registers the single event
  * callback. Every attribute of the instance takes its initial value,
  * `coreSecurityEnabled` `FALSE` and `coreMicSize` 4 among them, no key
  * counts as written, and no IV seed is held. On a RAL that has a cipher
@@ -800,13 +839,21 @@ struct rstx_core_port {
  * and the PacketBuffers a previous Core created for its CorePackets are
  * NOT released either - initialisation loses the pointers to them, so an
  * instance whose packets are still live is stopped through
- * rstx_core_packet_delete rather than initialised over. Does not wake
+ * rstx_core_packet_delete rather than initialised over, and one with an
+ * action whose RAL command is outstanding is initialised over only once
+ * that action has concluded, since the RAL's end event for it would
+ * reach an instance that holds nothing of it. Where `core` is the
+ * instance the RAL's events go to, with a RAL command outstanding, the
+ * initialisation is refused before it changes anything, the instance
+ * included, so that end event still reaches the action; over a running
+ * instance bound to another RAL, or registered behind an interposing
+ * client's context, the guard does not see it and avoiding the call is
+ * the caller's, as is keeping no RAL registered to an instance whose
+ * storage has been reused. Does not wake
  * the radio: initialization works on a RAL in SLEEP. Core wakes a RAL in
- * SLEEP itself wherever it needs one - before it samples a
- * correspondence pair and before it submits an action - and re-anchors
- * the radio instants it holds against a sleep it saw begin and can read
- * the wake of, so an application may sleep the RAL whenever nothing is
- * submitted to it. Disarms any wake alarm the binding holds for a
+ * SLEEP itself before it submits an action, and pairs TREF with radio
+ * time again after every wake, so an application may sleep the RAL
+ * whenever nothing is submitted to it. Disarms any wake alarm the binding holds for a
  * previous instance.
  *
  * Implementation-level, not an OpenSTX primitive: instance lifecycle
@@ -832,10 +879,12 @@ struct rstx_core_port {
  *         Configuration Service refuses one of the reads other than
  *         `phyTxRmarkerOffset`, when
  *         `radioTimeFrequency` reads 0, when half the radio counter's
- *         period is shorter than two system ticks, or
- *         when the RAL refuses the key's removal; each of those is
- *         -EIO, and a refused initialisation gives the RAL's
- *         registration back and removes nothing.
+ *         period is shorter than two system ticks,
+ *         when the RAL refuses the key's removal, or when `core` is
+ *         the instance the RAL's events go to and has a RAL command
+ *         outstanding; each of those is -EIO, and a refused
+ *         initialisation gives the RAL's registration back and removes
+ *         nothing.
  */
 int rstx_core_init(struct rstx_core *core, struct rstx_ral *ral,
 		   const struct rstx_core_port *port,
@@ -877,15 +926,20 @@ int rstx_core_schedule_timeframe(struct rstx_core *core, uint32_t duration_tu);
  *        `CORE_Schedule_Tx_Command`.
  *
  * @par Specification Binds the `dst_addr_mode`, `dst_addr`,
- * `dst_pan_id`, `src_addr_mode`, `aux_sec_present`, `src_addr` and
- * `aux_sec` parameters of `CORE_Schedule_Tx_Command`
- * (core-execution-service.md). The two optional parameters, `src_addr`
- * and `aux_sec`, each carry a marker saying whether they are given,
- * which is how this binding spells an optional parameter: a value whose
- * marker is clear is not given, whatever it holds. Grouped into a struct
- * rather than spread across the call so that a frame's addressing
- * travels as one thing, and so that a caller wanting the broadcast
- * default passes NULL.
+ * `dst_pan_id`, `src_addr_mode`, `aux_sec_present`, `tfc_present`,
+ * `tuc_present`, `src_addr` and `aux_sec` parameters of
+ * `CORE_Schedule_Tx_Command` (core-execution-service.md). The two
+ * optional parameters, `src_addr` and `aux_sec`, each carry a marker
+ * saying whether they are given, which is how this binding spells an
+ * optional parameter: a value whose marker is clear is not given,
+ * whatever it holds. Grouped into a struct rather than spread across the
+ * call so that a frame's addressing travels as one thing. Every member
+ * reads as its zero value where the caller leaves it so, and a caller
+ * passing NULL gives every member its zero value: no destination, no
+ * source, no `Aux Sec`, and, since `tfc_present` and `tuc_present` are
+ * then `FALSE`, neither time field. The parameters have no default of
+ * the specification's, so a caller that wants a frame to carry the TFC
+ * or the TUC sets the member that asks for it.
  */
 struct rstx_core_tx_params {
 	/** `dst_addr_mode`: destination addressing mode for this frame.
@@ -923,6 +977,18 @@ struct rstx_core_tx_params {
 	 *  frame it adds none whatever this holds. Cleared, a protected
 	 *  frame goes without the field, which protection does not require. */
 	bool aux_sec_present;
+	/** `tfc_present`: whether the frame carries the TFC. Set, Core
+	 *  writes the `TFC` field with `TFC Present`; cleared, the TFC is
+	 *  absent for the transmission, and the frame carries neither. A
+	 *  protected frame's nonce takes the TFC of the timeframe either
+	 *  way. */
+	bool tfc_present;
+	/** `tuc_present`: whether the frame carries the TUC. Set, Core
+	 *  writes the `TUC` field with `TUC Present`; cleared, the TUC is
+	 *  absent for the transmission, and the frame carries neither. A
+	 *  protected frame's nonce takes the frame's TUC,
+	 *  `TUC_slot + coreTxOffset`, either way. */
+	bool tuc_present;
 	/** `aux_sec`: an IV seed, read only while `has_aux_sec` is set. The
 	 *  IV seed to use in the nonce and, where `aux_sec_present` is set,
 	 *  in the `Aux Sec` field; Core does not check where it comes from.
@@ -965,9 +1031,9 @@ struct rstx_core_tx_params {
  * `H` - `Security Enabled` set exactly while `coreSecurityEnabled` is
  * `TRUE`, and `Aux Sec` on a protected frame whose `aux_sec_present` asks
  * for it - declares the frame's region partition with
- * `psdu_length = H + data_len + F`, the header authenticated and the
+ * `rsdu_length = H + data_len`, the header authenticated and the
  * payload encrypted on a protected frame and the whole frame unsecured on
- * any other, and then writes the header and reports the PSDU touched; a
+ * any other, and then writes the header and reports the RSDU touched; a
  * declaration or mark the RAL refuses concludes the action with
  * ERROR_TX_FAILED behind its ACCEPTED status, and nothing of the frame is
  * written into a partition the RAL refused - which is what a frame the
@@ -978,10 +1044,13 @@ struct rstx_core_tx_params {
  * `CORE_Schedule_Tx_CommandEndEvent` (terminal, from the RAL event context:
  * SUCCESS, ERROR_TX_FAILED or CANCELLED), closing the lifecycle. The
  * CorePacket is committed (immutable) from acceptance until then
- * (core-packet-manager-service.md), and Core writes nothing of it either:
- * the header written at the acceptance, and a protected frame's nonce fixed
- * there, stay as they are when a later synchronization changes the TFC, and
- * the channel is selected from the TFC the frame carries.
+ * (core-packet-manager-service.md), and Core writes no payload octet of it
+ * either. A protected frame's header, written at the acceptance, and its
+ * nonce, fixed there, stay as they are when a later synchronization
+ * changes the TFC,
+ * while an unprotected frame's TFC is written again, before its command is
+ * issued, with the number its timeframe has then; the channel is selected
+ * from the TFC the frame carries.
  *
  * What the CorePacket holds once the lifecycle has closed is what the
  * caller wrote, whatever status concludes the action and whether or not
@@ -995,11 +1064,12 @@ struct rstx_core_tx_params {
  * @param core        Core instance.
  * @param duration_tu Slot duration in TU, greater than 0.
  * @param core_packet CorePacket carrying the payload to transmit.
- * @param params      Per-frame header parameters, or NULL for the
- *                    broadcast default (`dst_addr_mode = NONE`,
- *                    `src_addr_mode = NONE`, `aux_sec_present = FALSE`),
- *                    which is the only shape a frame with no addressing
- *                    and no `Aux Sec` takes. Read as the call is issued:
+ * @param params      Per-frame header parameters, or NULL for every
+ *                    member at its zero value (`dst_addr_mode = NONE`,
+ *                    `src_addr_mode = NONE`, `aux_sec_present = FALSE`,
+ *                    `tfc_present = FALSE`, `tuc_present = FALSE`): a
+ *                    frame whose Core header is its Frame Control field
+ *                    alone. Read as the call is issued:
  *                    Core takes a copy at the intake, so a change the
  *                    caller makes to the struct afterwards, from inside
  *                    the command's own `CORE_CommandStatusEvent`
@@ -1060,12 +1130,16 @@ struct rstx_core_rx_params {
  * no TU. On acceptance Core allocates the slot, and before it issues
  * `RAL_Rx_Schedule_Command` it declares the partition of the CorePacket's
  * PacketBuffer: while `coreSecurityEnabled` is `FALSE` the unsecured
- * partition at the largest PSDU the PacketBuffer accepts, and while it is
+ * partition at the largest RSDU the PacketBuffer accepts, and while it is
  * `TRUE` the header `frame_control` describes, of size `H`, authenticated
  * and not encrypted and the payload authenticated and encrypted, with
- * `psdu_length = H + max_data_len + F`; a declaration the RAL refuses
- * concludes the action ERROR_RX_FAILED behind its ACCEPTED status, with no
- * `RAL_Rx_Schedule_Command` issued. Core then translates the slot to
+ * `rsdu_length = H + max_data_len`; a declaration the RAL refuses, and
+ * while protection is on one whose supplied `frame_control` describes a
+ * malformed header, which is judged after receive step 2's wake and
+ * before any channel is written,
+ * concludes the action ERROR_RX_FAILED behind its ACCEPTED status, with
+ * no `RAL_Rx_Schedule_Command` issued. NULL parameters supply no
+ * `frame_control` and are not judged. Core then translates the slot to
  * `RAL_Rx_Schedule_Command` around the slot start with the configured
  * guard, the action's own CorePacket's PacketBuffer as its `packet` and, as
  * its `frame_timeout`, the on-air duration past the PTA of the largest
@@ -1085,8 +1159,9 @@ struct rstx_core_rx_params {
  * the RAL event context: SUCCESS with the CorePacket,
  * ERROR_DETECTION_TIMEOUT, ERROR_RX_FAILED or CANCELLED), closing the
  * lifecycle. A reception whose Core header Core refuses - another format,
- * or a destination PAN naming another network - is ERROR_RX_FAILED like any
- * other frame it could not use. The reception radio timestamp is retained
+ * or a destination PAN naming another network - or whose payload is longer
+ * than the CorePacket's `max_data_len`, is ERROR_RX_FAILED like any other
+ * frame it could not use. The reception radio timestamp is retained
  * internally for rstx_core_tref_sync() via the handle; radio time is never
  * exposed.
  *
@@ -1149,12 +1224,19 @@ int rstx_core_schedule_skip(struct rstx_core *core, uint32_t duration_tu,
  *
  * @par Specification Binds `CORE_Cancel_Command`
  * (core-execution-service.md). Solicits `CORE_Cancel_CommandEndEvent`
- * (synchronous terminal: SUCCESS, or ERROR_ACTIVE_COMMAND_NOT_FOUND for an
- * unknown handle). On success the underlying RAL operation (if submitted)
- * is aborted through `RAL_Cancel_Command` and the cancelled action's own
- * end event is emitted with command_status = CANCELLED. The remainder of
- * the cancelled slot is treated as a skip; its TU interval is not reused
- * (core-overview.md "Slot order").
+ * (synchronous terminal: SUCCESS, ERROR_ACTIVE_COMMAND_NOT_FOUND for a
+ * handle that identifies no active TX or RX command, or
+ * ERROR_ACTIVE_COMMAND_CLOSED). An action whose RAL command Core has not
+ * yet issued is ceased: its own end event is emitted with
+ * command_status = CANCELLED, and the cancel ends SUCCESS. For one whose
+ * RAL command Core has issued, Core issues `RAL_Cancel_Command`: where
+ * the RAL cancels it, the action's end event carries the status the RAL
+ * reports, CANCELLED, and the cancel ends SUCCESS; where the lifecycle of
+ * that RAL command closed before the RAL cancelled it, the cancel ends
+ * ERROR_ACTIVE_COMMAND_CLOSED and the action concludes with the status
+ * of the RAL end event that closed it. The remainder of a cancelled slot
+ * is treated as a skip; its TU interval is not reused (core-overview.md
+ * "Slot order").
  *
  * @param core           Core instance.
  * @param command_handle Handle of the action to cancel, from
@@ -1175,13 +1257,15 @@ int rstx_core_cancel(struct rstx_core *core, rstx_core_handle_t command_handle);
  * @par Specification Binds `CORE_Tref_Set_Command`
  * (core-synchronization-service.md). Solicits
  * `CORE_Tref_Set_CommandEndEvent` (synchronous terminal: SUCCESS with
- * the new TREF; ERROR_INVALID_VALUE when the RAL refuses the wake the
- * correspondence pair needs, or when the instant is not a valid
+ * the new TREF; ERROR_INVALID_VALUE when the instant is not a valid
  * SystemInstant, which this binding reads as an instant whose radio
  * time extrapolation a signed 64-bit radio time difference cannot
- * carry). Core captures the corresponding radio time and associates
- * TUC 0 with the instant; the correspondence capture and extrapolation
- * follow the port binding. The new TREF takes effect immediately: under a standing
+ * carry). Core records the instant and associates TUC 0 with it; it
+ * captures the corresponding radio time where it can read it at the
+ * command, and otherwise leaves TREF unpaired until the pairing it makes
+ * before it next issues radio time, which wakes nothing and refuses
+ * nothing; the correspondence capture and extrapolation follow the port
+ * binding. The new TREF takes effect immediately: under a standing
  * schedule every slot not yet submitted to the RAL moves with it and
  * keeps its TUC, and the next timeframe starts where the moved one
  * ends. The timeframe counter and the confirmation the receive
@@ -1223,22 +1307,22 @@ int rstx_core_tref_get(struct rstx_core *core);
  * `CORE_Tref_Sync_CommandEndEvent` (synchronous terminal: SUCCESS with
  * the new TREF; ERROR_INVALID_ACTION if the handle does not identify an
  * RX action whose lifecycle has closed; ERROR_NOT_SYNCHRONIZABLE if the
- * received Core header carries no TUC or the reception did not end
- * SUCCESS; ERROR_INVALID_VALUE if the RAL refuses the wake the
- * correspondence pair needs). Core back-computes the sender's start of
- * the reception's timeframe as the retained PTA radio timestamp minus
- * received TUC times coreTuSize as it stood at the reception, where that
- * TUC has not wrapped, avoiding
- * system-time quantization, and moves the current TREF by how far that
- * lies from where this node's grid put the same timeframe - which is the
- * back-computation itself for a reception of the current timeframe.
- * Where the received header carries a TFC, the TFC set is the frame's
- * for the timeframe it was received in, advanced by the timeframes
- * scheduled since, and Core holds a TFC from then on; from a header
+ * received Core header carries no TUC, the reception did not end
+ * SUCCESS while coreSecurityEnabled is TRUE, or it took place outside
+ * the most recently scheduled timeframe or before the RAL last entered
+ * SLEEP). Core back-computes TREF as the retained PTA radio timestamp
+ * minus received TUC times coreTuSize as it stands at the command,
+ * where that TUC has not wrapped, avoiding system-time quantization,
+ * and expresses it in system time from a pair it reads at the command,
+ * or from the most recent pair where it cannot read one, which refuses
+ * nothing. Where the received header carries a TFC, the TFC set is the
+ * frame's, and Core holds a TFC from then on; from a header
  * carrying none it sets the TFC of no timeframe and begins no hold; a
  * reception already queued takes the TFC of its timeframe where its
- * nonce is built and its header checked, and a transmission already
- * accepted keeps the header and the channel it was accepted with. The
+ * nonce is built and its header checked, a protected transmission
+ * already accepted keeps the header and the channel it was accepted
+ * with, and an unprotected one whose command Core has not yet issued
+ * takes the TFC of its timeframe in its header and its channel. The
  * new TREF takes effect immediately.
  *
  * @param core           Core instance.
@@ -1265,31 +1349,6 @@ int rstx_core_tref_sync(struct rstx_core *core,
 rstx_system_instant_t rstx_core_system_now(const struct rstx_core *core);
 
 /**
- * @brief The lead the RAL's transmit intake applies, in whole system
- *        time ticks.
- *
- * Implementation-level, not an OpenSTX primitive:
- * `radioSchedulingLead` increased by the RAL instance's
- * `phyTxRmarkerOffset`, which is the interval a transmission's `tx_at`
- * must lie ahead of the intake's sample of radio time, both as Core
- * read them when it was initialised, and expressed in the clock
- * rstx_core_tref_set() takes, rounded up so that an instant placed
- * this many system ticks ahead of another lies at least the lead ahead
- * of it in radio time.
- *
- * Core knows both clocks and the layer above knows neither ratio, so
- * the conversion is served here rather than restated there. What reads
- * it is a protocol anchoring a reference ahead of "now" for an action
- * it commits at once: rstx_bcast_start() derives its start headroom
- * from it.
- *
- * @param core Initialised Core instance.
- *
- * @return The transmit intake's lead, in system time ticks.
- */
-rstx_system_instant_t rstx_core_tx_lead_sys(const struct rstx_core *core);
-
-/**
  * @brief Ticks that consecutive discovery receive slots of one duration
  *        leave uncovered between them.
  *
@@ -1300,7 +1359,7 @@ rstx_system_instant_t rstx_core_tx_lead_sys(const struct rstx_core *core);
  * directly, though a write of `coreRxGuard`, of `coreTxOffset` or of
  * the RAL's `phyTxRmarkerOffset` moves it, and so does the capacity of
  * the CorePacket the windows receive into: the late edge holds the
- * airtime of the largest PSDU that CorePacket's PacketBuffer accepts.
+ * airtime of the largest frame that CorePacket accepts.
  *
  * It is something an upper layer has to KNOW. A protocol whose
  * discovery window is a whole timeframe AND whose grid advances by
@@ -1316,8 +1375,8 @@ rstx_system_instant_t rstx_core_tx_lead_sys(const struct rstx_core *core);
  * where that offset exceeds the guard, and covered beyond the slot's
  * own start where it does not. Both ends are measured here, from the
  * same arithmetic that places the window, because a layer above can
- * compute neither: its terms are the port's, the RAL's stored transmit
- * calibration and two Core attributes, and their effect on the window's
+ * compute neither: its terms are the port's, the RAL's stored
+ * calibrations and two Core attributes, and their effect on the window's
  * edges is Core's to know.
  *
  * A duration too short for the whole-slot form keeps the guarded
@@ -1328,6 +1387,13 @@ rstx_system_instant_t rstx_core_tx_lead_sys(const struct rstx_core *core);
  * Measured at the `coreTuSize` the instance holds when called, its
  * initial value where nothing has written one, so a caller deriving
  * a step writes the size it will run on first.
+ *
+ * Answered from the `phyDetectionInterval`, `phyRxRmarkerOffset` and
+ * `phyTxRmarkerOffset` Core read last, and read by nothing here: Core
+ * reads them again before each action it submits and at each read of
+ * `coreDetectionInterval`, `coreRxRmarkerOffset` or `coreActionLead`, so a
+ * caller that has written a calibration since reads one of those
+ * attributes first.
  *
  * @param core         Core instance.
  * @param slot_tu      Duration of the discovery slot in TU, which is
@@ -1353,8 +1419,8 @@ uint64_t rstx_core_scan_blind_ticks(const struct rstx_core *core,
  * times the interval since the reference was last confirmed, reading it
  * when the reception is submitted, so a value set reaches every
  * reception Core has not yet submitted. Every value is a legal rate: 0
- * turns the term off, and a rate whose product the term cannot carry
- * saturates it at its cap.
+ * turns the term off, and a rate whose term is past the widest guard
+ * the radio counter admits saturates it there.
  *
  * Implementation-level, not an OpenSTX primitive: no OpenSTX document
  * names a clock-rate bound, and the drift term it serves is this
@@ -1389,7 +1455,7 @@ uint64_t rstx_core_system_time_accuracy_get(const struct rstx_core *core);
  *        headers inside its slot on the bound PHY.
  *
  * Implementation-level, not an OpenSTX primitive: the PTA is the
- * beginning of the PSDU on air, so a PHY's sync header and PHY header
+ * beginning of the RSDU on air, so a PHY's sync header and PHY header
  * are transmitted BEFORE the instant Core anchors a slot to, and an
  * offset that does not cover that span leaves the beginning of every
  * transmission outside its slot. Core refuses nothing below the floor:
@@ -1419,16 +1485,16 @@ uint32_t rstx_core_tx_offset_floor_tu(const struct rstx_core *core);
  * @brief On-air duration, past the PTA, of the largest frame a
  *        CorePacket of `max_data_len` accepts.
  *
- * Implementation-level, not an OpenSTX primitive: the
- * `frame_timeout` Core arms every reception into such a CorePacket
- * with - the largest complete on-air PSDU its PacketBuffer accepts, the
- * MIC of `coreMicSize` octets behind it while `coreSecurityEnabled` is
- * `TRUE`, and the octets the PHY airs after both that the PSDU does not
- * count, computed from the RAL's `phyOctetDuration` and
- * `phyTrailerDuration` as Core read them when it was initialised: for a
- * largest frame of `L`, the payload and `M`, `coreOctetDuration` that
- * many times and `coreTrailerDuration`, a convenience over those
- * attributes.
+ * Implementation-level, not an OpenSTX primitive: the largest frame
+ * such a CorePacket accepts - the largest Core header `L` and
+ * `max_data_len`, bounded while `coreSecurityEnabled` is `TRUE` by
+ * `rsduMaxLength` less the MIC of `coreMicSize` octets and followed
+ * there by that MIC - at `coreOctetDuration` an octet, and
+ * `coreTrailerDuration` behind it, a convenience over those attributes.
+ * On a RAL whose airtime grows by `coreOctetDuration` for every RSDU
+ * octet, a reception into such a CorePacket is armed with no longer a
+ * `frame_timeout`: the RAL's answer for the RSDU the reception
+ * declares, which is this figure for an unprotected one.
  *
  * It is the part of a received frame that follows the PTA. The part
  * ahead of it is `corePrePtaDuration`, which a reception's window opens
@@ -1436,7 +1502,9 @@ uint32_t rstx_core_tx_offset_floor_tu(const struct rstx_core *core);
  * their slots sizes `coreTxOffset` for the guard and that attribute
  * together - which rstx_core_tx_offset_floor_tu() alone does not
  * cover - and the slot behind the offset for `coreRxGuard` and the
- * longer of this figure and `coreDetectionInterval`, and computes them
+ * longer of this figure increased by `coreRxRmarkerOffset`, by which a
+ * reception of the frame ends after it, and `coreDetectionInterval`,
+ * and computes them
  * from the attributes or reads this one here; behind those it leaves
  * the part of `coreActionLead` the offset does not cover.
  *
@@ -1452,14 +1520,14 @@ uint64_t rstx_core_rx_frame_air_ticks(const struct rstx_core *core,
 				      uint16_t max_data_len);
 
 /**
- * @brief The TFC of the most recently scheduled timeframe, as Core
- *        numbers it.
+ * @brief The TFC of the next timeframe Core schedules.
  *
  * Implementation-level, not an OpenSTX primitive: the value a Get
- * of `coreTimeframeCounter` answers, the number a frame of that
- * timeframe carries in its `TFC` field where its Core header has one,
- * which advances by one, modulo 2^32, at each further timeframe's
- * scheduling and which a synchronization sets from a received frame.
+ * of `coreTimeframeCounter` answers, the number a frame of the next
+ * timeframe Core schedules carries in its `TFC` field where its Core
+ * header has one, which advances by one, modulo 2^32, at each
+ * timeframe's scheduling and which a synchronization sets to one above
+ * the TFC of the frame it takes.
  * The attribute is the read a layer above is served; this is the
  * binding's direct read of the same value, with no event, and nothing
  * writes the counter through it.
@@ -1755,21 +1823,21 @@ int rstx_core_config_get(struct rstx_core *core,
  * (core-packet-manager-service.md). Solicits
  * `CORE_Packet_Create_CommandEndEvent` (synchronous terminal): SUCCESS
  * with the created CorePacket, whose data_len is 0; ERROR_INVALID_VALUE
- * where `max_data_len` is 0 or past `PHY_MAX_PSDU_LENGTH - L - M - F` -
- * `L` being `RSTX_CORE_HDR_SIZE_MAX`, `M` `coreMicSize` on a RAL that has
- * a cipher and 0 otherwise, `F` the RAL's `fcsLength`; or
- * ERROR_BUFFER_ALLOC_FAILED where Core cannot allocate
- * `L + max_data_len + F + bufferSpaceMargin` octets for `buffer_data` or
+ * where `max_data_len` is 0 or past `rsduMaxLength - L - M` - `L` being
+ * `RSTX_CORE_HDR_SIZE_MAX`, `M` `coreMicSize` on a RAL that has a cipher
+ * and 0 otherwise; or ERROR_BUFFER_ALLOC_FAILED where Core cannot
+ * allocate `L + max_data_len + bufferSpaceMargin` octets for
+ * `buffer_data` or
  * the RAL cannot create the PacketBuffer. The checks run in that order,
  * so a refused `max_data_len` allocates nothing.
  *
  * The PacketBuffer is created through `RAL_Buffer_Create_Command` as a
  * GeneralPurposePacketBuffer over exactly
- * `L + max_data_len + F + bufferSpaceMargin` octets of a pool slot
+ * `L + max_data_len + bufferSpaceMargin` octets of a pool slot
  * inside this Core instance, so the CorePacket holds `max_data_len`
  * payload octets behind the largest header and a frame its buffer does
  * not hold is refused where its partition is declared. `data` starts `L`
- * octets into the PSDU, where a payload of `max_data_len` octets reaches
+ * octets into the RSDU, where a payload of `max_data_len` octets reaches
  * no octet past the buffer whatever header a transmission writes ahead
  * of it. No region partition is declared here; each action declares its
  * own, a protected reception from the `max_data_len` given here. The

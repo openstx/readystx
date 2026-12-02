@@ -27,8 +27,9 @@
  *     conclusion of a radio operation, emitted from the RAL execution
  *     context.
  *   - As a convenience, command functions also return an int that mirrors
- *     the synchronously emitted intake/terminal status (0 on
- *     ACCEPTED/SUCCESS, negative otherwise). The events remain the
+ *     the synchronously emitted intake/terminal status: 0 on
+ *     ACCEPTED/SUCCESS, and otherwise the negated status value,
+ *     `-(int)command_status` of that end event. The events remain the
  *     normative interface; tests assert on emitted events.
  *
  * @note Calling contract, and it is a correctness precondition rather
@@ -70,7 +71,7 @@ extern "C" {
 /**
  * @brief A point in radio time, in radio ticks.
  *
- * Unsigned, valid range [0, 2^RAL_TICK_COUNTER_WIDTH - 1]. The counter
+ * Unsigned, valid range [0, 2^radioTimeCounterWidth - 1]. The counter
  * width and tick frequency are properties of the platform port (see
  * struct rstx_ral_port); bits above the counter width are 0.
  *
@@ -103,12 +104,12 @@ enum rstx_ral_state {
 	RSTX_RAL_STATE_SLEEP = 0,
 	/** Radio operational; no radio operation scheduled or ongoing. */
 	RSTX_RAL_STATE_IDLE,
-	/** An accepted TX/RX command is tracked as the active command and
-	 *  its radio operation will run in the future. */
-	RSTX_RAL_STATE_PENDING,
-	/** A radio operation is actively in progress (including ramp-up
-	 *  and ramp-down). */
-	RSTX_RAL_STATE_RUNNING,
+	/** The RAL tracks an active command, whose radio operation is
+	 *  either scheduled to run in the future or in progress (including
+	 *  ramp-up time, transmission or reception, and ramp-down time).
+	 *  Entered when a TX/RX schedule command is accepted, left when its
+	 *  lifecycle closes; the radio beginning ramp-up is no transition. */
+	RSTX_RAL_STATE_ACTIVE,
 };
 
 /* ------------------------------------------------------------------ */
@@ -172,10 +173,10 @@ enum rstx_ral_status {
 	RSTX_RAL_REJECTED,
 	/** `CANCELLED`: active command terminated by RAL_Cancel_Command. */
 	RSTX_RAL_CANCELLED,
-	/** `FAILURE`: the requested value could not be obtained. The
-	 *  status RAL_Time_Instant_Now_CommandEndEvent's range reserves
-	 *  for that case, which no port of this tree reaches: every one
-	 *  obtains an instant in every state. */
+	/** A status no RAL command of this binding ends with.
+	 *  Implementation-level, not an OpenSTX primitive: Core
+	 *  returns it where it captured no end event for a command it
+	 *  issued. */
 	RSTX_RAL_FAILURE,
 	/** `ERROR_DETECTION_TIMEOUT`: no incoming frame detected by the
 	 *  detection deadline of a scan = false RX - rx_max_at plus the
@@ -193,13 +194,10 @@ enum rstx_ral_status {
 	 *  or not. */
 	RSTX_RAL_ERROR_FRAME_TIMEOUT,
 	/** `ERROR_FRAME_REJECTED`: the received frame is of a length the
-	 *  reception does not accept: its complete on-air PSDU `W`,
-	 *  counting the MIC, is shorter than the MIC and the FCS, its
-	 *  `W - M` is longer than the declared `psdu_length`, or on a
-	 *  protected partition it is shorter than the two clear regions,
-	 *  the MIC and the FCS together. The configured rules the
-	 *  snapshot also names are unresolved there, and this RAL
-	 *  configures none. */
+	 *  reception does not accept: it is too short to hold the FCS and,
+	 *  on a protected partition, the MIC, its RSDU is longer than the
+	 *  declared `rsdu_length`, or on a protected partition its RSDU is
+	 *  shorter than the two clear regions. */
 	RSTX_RAL_ERROR_FRAME_REJECTED,
 	/** `ERROR_FRAME_CORRUPTED`: uncorrectable data errors in the
 	 *  received PSDU (CRC failure maps here). */
@@ -213,7 +211,7 @@ enum rstx_ral_status {
 	 *  deadline. */
 	RSTX_RAL_ERROR_TX_DATA_LATE,
 	/** `ERROR_NOT_ALLOWED` / `NOT_ALLOWED`: command not permitted in
-	 *  the current RAL state, or attribute unsupported/read-only. */
+	 *  the current RAL state, or attribute unsupported. */
 	RSTX_RAL_ERROR_NOT_ALLOWED,
 	/** `ERROR_COMMIT_OUT_OF_ORDER`: a RAL_Tx_Data_Commit_Command's
 	 *  target position lies before the commit position, which never
@@ -225,7 +223,7 @@ enum rstx_ral_status {
 	 *  or whose buffer, of either type, is shorter than
 	 *  `bufferSpaceMargin` where TCPB rule 1 has not refused it, from
 	 *  a Buffer_Configure_Regions whose region sizes describe no
-	 *  partition of the PSDU they are given, judged after the buffer
+	 *  partition of the RSDU they are given, judged after the buffer
 	 *  fit and before the partitions a RAL supports, and from a region
 	 *  value that names no region on a buffer whose partition is
 	 *  declared - answered by both range commands before the range is
@@ -243,17 +241,20 @@ enum rstx_ral_status {
 	RSTX_RAL_ERROR_BUFFER_CREATE_TCPB_NO_SPACE_AVAILABLE,
 	/** `ERROR_INVALID_BUFFER_RANGE`: a range command's to < from, or its
 	 *  from or to past the bound S of the parameters' Valid Range [0,
-	 *  S] - psdu_length less the FCS the PSDU carries (`fcsLength`)
-	 *  under absolute addressing, the named region's configured size
-	 *  otherwise - read from the PacketBuffer's fields as they stand, or
-	 *  from the partition in effect while a reception into it is active,
-	 *  a region's configured size being its size among the regions those
-	 *  fix, so a region-relative range past its region is refused with
-	 *  it too; a data commit's `until` past its Valid Range; or a
-	 *  partition declared at a psdu_length past buffer_size less
-	 *  bufferSpaceMargin, or a protected one whose psdu_length plus
-	 *  micSize exceeds PHY_MAX_PSDU_LENGTH, the partition standing at
-	 *  the time remaining in effect. */
+	 *  S] - rsdu_length under absolute addressing, the named region's configured size
+	 *  otherwise - the length read from the PacketBuffer's field as it
+	 *  stands, or from the partition in effect while a reception into it
+	 *  is active, a region's configured size being its size among the
+	 *  regions the declared partition fixes, so a region-relative range
+	 *  past its region is refused with it too; a range ending past the
+	 *  octets buffer_data holds from the rsdu reference on; a data
+	 *  commit's `until` past its Valid Range; or a
+	 *  partition refused by one of the numbered conditions of
+	 *  `RAL_Buffer_Configure_Regions_Command` - sizes the RSDU cannot
+	 *  hold, an rsdu_length past rsduMaxLength, a protected one past
+	 *  rsduMaxLength less micSize, or one past buffer_size less
+	 *  bufferSpaceMargin - the partition standing at the time remaining
+	 *  in effect. */
 	RSTX_RAL_ERROR_INVALID_BUFFER_RANGE,
 	/** RAL-specific (permitted by ral-buffer-manager-service.md): the
 	 *  PacketBuffer instance pool is exhausted. */
@@ -302,9 +303,9 @@ enum rstx_ral_status {
 	 *  AES-128 key; the installed key is kept as it is. */
 	RSTX_RAL_ERROR_UNSUPPORTED_KEY_LENGTH,
 	/** `ERROR_KEY_INSTALL_FAILED`: the network key could not be
-	 *  installed - the backend refused it, or the cipher failed the
-	 *  self-test the install runs under it - and any key installed
-	 *  before is withdrawn. */
+	 *  installed - the backend refused it, the cipher failed the
+	 *  self-test the install runs under it, or no key was given (a
+	 *  NULL `key`) - and any key installed before is withdrawn. */
 	RSTX_RAL_ERROR_KEY_INSTALL_FAILED,
 	/** `ERROR_CSPRNG_UNAVAILABLE`: no IV seed could be drawn, because
 	 *  the platform has no cryptographic random source or it failed.
@@ -317,16 +318,15 @@ enum rstx_ral_status {
 	 *  decrypted is left in `buffer_data`. */
 	RSTX_RAL_ERROR_DECRYPTION_FAILED,
 	/** `ERROR_ENCRYPTION_FAILED`: the cipher failed on a protected
-	 *  transmission - a PSDU its declared partition does not describe,
-	 *  or an engine that refused. Carried by
+	 *  transmission - an RSDU its declared partition does not describe,
+	 *  or an engine that refused. The RAL aborts the scheduled or
+	 *  ongoing transmission at once, and the status is carried by
 	 *  `RAL_Tx_Schedule_CommandEndEvent` once the event with which the
 	 *  command whose run of the cipher failed reports its outcome -
 	 *  `ACCEPTED`, a data commit's end event or the nonce commit's - has
-	 *  been delivered, with the radio disarmed. Where the failure
-	 *  precedes the radio's start no octet of the PSDU goes on air; the
-	 *  nRF52 ECB engine's spin bound can fail a run a commit issues
-	 *  while the frame airs, and the transmission is then aborted with
-	 *  the octets already sent left on air, never a plaintext one. */
+	 *  been delivered, whether or not the radio had started; a failure
+	 *  before the first RSDU octet is on air leaves no RSDU octet
+	 *  transmitted. */
 	RSTX_RAL_ERROR_ENCRYPTION_FAILED,
 	/** `ERROR_NONCE_REQUIRED`: a protected transmission or reception
 	 *  was scheduled with its `nonce` undefined, which this binding
@@ -348,6 +348,11 @@ enum rstx_ral_status {
 	 *  already committed, implicitly or by an earlier
 	 *  `RAL_Nonce_Commit_Command`. */
 	RSTX_RAL_ERROR_NONCE_ALREADY_COMMITTED,
+	/** `ERROR_WAKEUP_FAILED`: `RAL_State_Wakeup_Command` issued in
+	 *  `SLEEP` where the radio cannot be made operational - the bound
+	 *  port's wakeup op answered nonzero. Carried by
+	 *  `RAL_State_Wakeup_CommandEndEvent`, and the RAL stays in `SLEEP`. */
+	RSTX_RAL_ERROR_WAKEUP_FAILED,
 };
 
 /* ------------------------------------------------------------------ */
@@ -357,7 +362,8 @@ enum rstx_ral_status {
 /** @brief Octets of an AES-128 network key, the one key length this RAL
  *         supports: `RAL_Crypto_ConfigureKey_Command` refuses every other
  *         with ERROR_UNSUPPORTED_KEY_LENGTH, a 32-octet AES-256 key
- *         included (ral-security-service.md "The Cipher"). */
+ *         included (ral-security-service.md "The Cipher").
+ */
 #define RSTX_RAL_CRYPTO_KEY_LEN   16
 /** @brief Octets of the per-frame CCM nonce: the `nonceSize` a RAL that
  *         has a cipher reports (ral-config-service.md). */
@@ -394,15 +400,14 @@ enum rstx_ral_buffer_type {
  * @par Specification Binds the `addressing_mode` parameter of
  * `RAL_Buffer_Ensure_Available_Command` and
  * `RAL_Buffer_Mark_Touched_Command` (ral-buffer-manager-service.md,
- * "PSDU Partitioning and Region Addressing"). The three named
+ * "RSDU Partitioning and Region Addressing"). The three named
  * regions and the protection each carries are that section's table,
  * and the cipher that protects them is ral-security-service.md "The
  * Cipher".
  */
 enum rstx_ral_buffer_region {
-	/** `ABSOLUTE`: from and to are offsets into the PSDU, offset 0 its
-	 *  first octet, bounded by `psdu_length - F`, `F` being the FCS
-	 *  octets the PSDU carries (`fcsLength`), and unchecked against
+	/** `ABSOLUTE`: from and to are offsets into the RSDU, offset 0 its
+	 *  first octet, bounded by `rsdu_length`, and unchecked against
 	 *  region boundaries. */
 	RSTX_RAL_BUFFER_REGION_ABSOLUTE = 0,
 	/** `BUFFER_REGION_UNSECURED`: the first region, neither
@@ -428,7 +433,7 @@ enum rstx_ral_buffer_region {
 };
 
 /**
- * @brief Memory space for the PSDU of a single transmission unit.
+ * @brief Memory space for the RSDU of a single transmission unit.
  *
  * TCPBs are not supported by this implementation (GPPB only);
  * bufferCapacityTCPB reads as 0 and TCPB creation fails with
@@ -444,7 +449,7 @@ struct rstx_ral_packet_buffer {
 	 *  enum rstx_ral_buffer_type. */
 	uint8_t buffer_type;
 	/** `buffer_data` (ral-overview.md "PacketBuffer"): caller-provided
-	 *  octet region holding the PSDU plus RAL headroom/tailroom.
+	 *  octet region holding the RSDU plus RAL headroom/tailroom.
 	 *
 	 *  On a GeneralPurposePacketBuffer this region IS the radio's
 	 *  buffer on every path but the protected transmit one, where
@@ -453,8 +458,8 @@ struct rstx_ral_packet_buffer {
 	 *  the caller's plaintext as an input and writes none of it
 	 *  back, whatever its engine does or fails to do, and the octets
 	 *  a reader finds here are the caller's own at every instant of
-	 *  the lifecycle. Nor does `psdu_length` move: the integrity
-	 *  code the RAL airs after the PSDU is not counted in it.
+	 *  the lifecycle. Nor does `rsdu_length` move: the integrity
+	 *  code the RAL airs after the RSDU is not counted in it.
 	 *
 	 *  Deleting the buffer is the one other instant the RAL writes
 	 *  here, and it is image-dependent: where a cipher backend is
@@ -466,40 +471,44 @@ struct rstx_ral_packet_buffer {
 	/** `buffer_size` (ral-overview.md "PacketBuffer"): octets in
 	 *  buffer_data. */
 	uint16_t buffer_size;
-	/** `psdu` (ral-overview.md "PacketBuffer"): reference to the PSDU
+	/** `rsdu` (ral-overview.md "PacketBuffer"): reference to the RSDU
 	 *  within buffer_data, bound as a pointer to its first octet; its
-	 *  length is `psdu_length`. `Buffer_Create` sets it where the port
-	 *  places the PSDU and nothing changes it for the buffer's
+	 *  length is `rsdu_length`. `Buffer_Create` sets it where the port
+	 *  places the RSDU and nothing changes it for the buffer's
 	 *  lifetime. The binding carries no offset member beside it: where
-	 *  the PSDU begins inside buffer_data is `psdu - buffer_data`. */
-	uint8_t *psdu;
-	/** `psdu_length` (ral-overview.md "PSDULength"): length of the
-	 *  PSDU, <= PHY_MAX_PSDU_LENGTH.
+	 *  the RSDU begins inside buffer_data is `rsdu - buffer_data`. */
+	uint8_t *rsdu;
+	/** `rsdu_length`, the `rsdu_length` of ral-overview.md
+	 *  "PacketBuffer": length of the RSDU, as defined in "RSDU Length",
+	 *  at most `rsduMaxLength`.
 	 *
-	 *  On a transmission it is the final PSDU length, set by the client
+	 *  On a transmission it is the final RSDU length, set by the client
 	 *  before `RAL_Tx_Schedule_Command` is issued and not changed while
-	 *  the command is PENDING or RUNNING; the transmission writes no
+	 *  the RAL is ACTIVE; the transmission writes no
 	 *  value into it. The MIC a RAL with a cipher applies is in none of
 	 *  the three regions and is not counted here: it goes on air after
-	 *  the PSDU, and the port counts it in the PHY header it derives at
+	 *  the RSDU, and the port counts it in the PHY header it derives at
 	 *  the arm. The complete on-air PSDU - this length and the
 	 *  `micSize` of a protected frame's MIC together - may not exceed
 	 *  the PHY's maximum on any PHY, and the transmit intake rejects
 	 *  one that does.
 	 *
-	 *  Declaring a region partition sets this field to the `psdu_length`
+	 *  Declaring a region partition sets this field to the `rsdu_length`
 	 *  the partition was declared at, which is the Buffer Manager's own
 	 *  rule for it. On a reception the declared value is the longest
-	 *  PSDU the reception accepts, not counting the MIC, and it is the
-	 *  declared value rather than this field that the receive intake
-	 *  bounds by the PHY's maximum with the MIC, and that the frame is
-	 *  measured and stored against, whatever a client writes here after
-	 *  the declaration. A reception that concludes `SUCCESS` sets the
-	 *  field to `W - M`, the received PSDU less the MIC the RAL removed,
-	 *  before it emits the end event; any other conclusion leaves it as
+	 *  RSDU the reception accepts, not counting the MIC, and it is the
+	 *  declared value rather than this field that the frame is measured
+	 *  and stored against, whatever a client writes here after the
+	 *  declaration. The receive intake reads this field as the client
+	 *  set it before the command, capped at the RSDU the buffer holds
+	 *  (`buffer_size` less `bufferSpaceMargin`), and bounds it with the
+	 *  MIC by `rsduMaxLength`; the trigger indexes it lists are bounded
+	 *  by the field too. A reception that concludes `SUCCESS` sets the
+	 *  field to the length of the received RSDU, neither the MIC the RAL
+	 *  removed nor the FCS counted, before it emits the end event; any other conclusion leaves it as
 	 *  it was.
 	 */
-	uint16_t psdu_length;
+	uint16_t rsdu_length;
 	/** Pool-slot occupancy flag, not part of the spec surface.
 	 *  @note internal */
 	bool in_use;
@@ -509,10 +518,10 @@ struct rstx_ral_packet_buffer {
 	 *  until it has.
 	 *  @note internal */
 	bool region_configured;
-	/** `psdu_region_unsecured` (ral-buffer-manager-service.md
+	/** `rsdu_region_unsecured` (ral-buffer-manager-service.md
 	 *  `RAL_Buffer_Configure_Regions_Command`): the position of
 	 *  `BUFFER_REGION_UNSECURED` inside buffer_data, which is where the
-	 *  PSDU begins. The document defines it only where a non-zero size
+	 *  RSDU begins. The document defines it only where a non-zero size
 	 *  for the region has been declared, and so leaves it undefined
 	 *  until a partition is declared and for a zero-length region. Set
 	 *  by `rstx_ral_buffer_configure_regions` and by nothing else.
@@ -521,66 +530,68 @@ struct rstx_ral_packet_buffer {
 	 *  the validity of its contents: only a range a client asked for
 	 *  through `rstx_ral_buffer_ensure_available` is guaranteed
 	 *  coherent. */
-	uint8_t *psdu_region_unsecured;
-	/** `psdu_region_unsecured_size`: octets of
-	 *  `BUFFER_REGION_UNSECURED`. Equals `psdu_length` less the frame
+	uint8_t *rsdu_region_unsecured;
+	/** `rsdu_region_unsecured_size`: octets of
+	 *  `BUFFER_REGION_UNSECURED`. Equals `rsdu_length` less the frame
 	 *  check sequence a PHY counts inside its PSDU in every partition
 	 *  a RAL binding no cipher accepts; one binding a cipher also
 	 *  accepts a shorter one, which is what leaves room for the
 	 *  protected regions. Where it is the last non-empty region, a
-	 *  successful reception ends it at the received `psdu_length - F`. */
-	uint16_t psdu_region_unsecured_size;
-	/** `psdu_region_authenticated`: the position of
+	 *  successful reception reduces it by the difference between the
+	 *  declared and the received length. */
+	uint16_t rsdu_region_unsecured_size;
+	/** `rsdu_region_authenticated`: the position of
 	 *  `BUFFER_REGION_AUTHENTICATED`, where `BUFFER_REGION_UNSECURED`
 	 *  ends; defined only where a non-zero size for the region has been
 	 *  declared. */
-	uint8_t *psdu_region_authenticated;
-	/** `psdu_region_authenticated_size`: octets of
+	uint8_t *rsdu_region_authenticated;
+	/** `rsdu_region_authenticated_size`: octets of
 	 *  `BUFFER_REGION_AUTHENTICATED`: 0 in every partition a RAL with no
 	 *  cipher accepts, any width on a RAL with a cipher. */
-	uint16_t psdu_region_authenticated_size;
-	/** `psdu_region_encrypted`: the position of
+	uint16_t rsdu_region_authenticated_size;
+	/** `rsdu_region_encrypted`: the position of
 	 *  `BUFFER_REGION_ENCRYPTED`, where the two regions ahead of it
 	 *  end; defined only where a non-zero size for the region has been
 	 *  declared. */
-	uint8_t *psdu_region_encrypted;
-	/** `psdu_region_encrypted_size`: octets of
+	uint8_t *rsdu_region_encrypted;
+	/** `rsdu_region_encrypted_size`: octets of
 	 *  `BUFFER_REGION_ENCRYPTED`, which is what the declared partition
 	 *  leaves between the end of `BUFFER_REGION_AUTHENTICATED` and its
-	 *  own psdu_length, less the frame check sequence a PHY counts
-	 *  inside its PSDU, which lies in no region. Where it is the last
-	 *  non-empty region, a successful reception ends it at the received
-	 *  `psdu_length - F`.
+	 *  own rsdu_length. Where it is the last non-empty region, a
+	 *  successful reception reduces it by the difference between the
+	 *  declared and the received length.
 	 *
 	 *  The sizes are what the declaration, or a successful reception,
-	 *  wrote. The regions a range command or a data commit addresses
-	 *  cover the frame content `psdu_length` states when the command
-	 *  is processed - for a data commit, when its transmission was
-	 *  accepted, and for a range command over a buffer a reception is
-	 *  active in, the partition that reception was accepted with, as
-	 *  declared: a client that sets the field after declaring moves
-	 *  the end of the third region to `psdu_length - F`, a boundary
-	 *  the field then puts past that end standing at it, and these
-	 *  fields are not rewritten. A region-relative offset is bounded
-	 *  by the size its region has among those regions rather than by
-	 *  the size field. */
-	uint16_t psdu_region_encrypted_size;
-	/** The `psdu_length` the partition was declared at, whatever a
-	 *  client writes into the field afterwards: the longest PSDU a
-	 *  reception into this partition accepts, which its intake
-	 *  bounds by the PHY's maximum and a frame's `W - M` is
-	 *  measured against. Written by `Buffer_Configure_Regions`
-	 *  alone.
+	 *  wrote; the RAL addresses no region by them. The regions a range
+	 *  command or a data commit addresses are the partition
+	 *  `Buffer_Configure_Regions` declared, ending at the lower of the
+	 *  declared `rsdu_length` and the one the field holds when the
+	 *  command is processed - for a data commit, the field as
+	 *  its transmission was accepted, and for a range command over a
+	 *  buffer a reception is active in, the declared length alone - a
+	 *  boundary past that end standing at it. A client that lengthens
+	 *  the field past the declaration adds its extra octets to no
+	 *  region, and writing these size fields moves no boundary. A
+	 *  region-relative offset is bounded by the size its region has
+	 *  among those regions rather than by the size field. */
+	uint16_t rsdu_region_encrypted_size;
+	/** The `rsdu_length` the partition was declared at, whatever a
+	 *  client writes into the field afterwards: the longest RSDU a
+	 *  reception into this partition accepts, which a received RSDU is
+	 *  measured against, and the furthest the regions reach, whatever longer
+	 *  length the field holds. Written by
+	 *  `Buffer_Configure_Regions` alone.
 	 *  @note internal */
-	uint16_t partition_psdu_len;
+	uint16_t partition_rsdu_len;
 	/** The three region sizes as `Buffer_Configure_Regions` declared
 	 *  them, which the three public sizes above equal until a
 	 *  successful reception ends the last non-empty region at the
-	 *  frame it delivered. Whether the partition is protected, where
-	 *  the cipher's regions lie and which region is the last non-empty
-	 *  one are read from these, the declaration being what every rule
-	 *  keyed on the partition is stated over, and a reception is laid
-	 *  over them whatever the last one left.
+	 *  frame it delivered, or a client writes them. Whether the
+	 *  partition is protected, where the cipher's regions lie, which
+	 *  region is the last non-empty one and where a region-relative
+	 *  position lies are read from these, the declaration being what
+	 *  every rule keyed on the partition is stated over, and a
+	 *  reception is laid over them whatever the last one left.
 	 *  @note internal */
 	uint16_t partition_unsecured_size;
 	/** See partition_unsecured_size. @note internal */
@@ -611,18 +622,25 @@ enum rstx_ral_conf_attr {
 	 *  the attribute as a PHY-specific structure, and the PHY is bound
 	 *  by the platform port rather than by this attribute). */
 	RSTX_RAL_ATTR_PHY_CURRENT_CHANNEL_INFO,
-	/** `phyMaxPacketSize`: `PHY_MAX_PSDU_LENGTH` of the bound PHY,
-	 *  served from the port descriptor, a gloss the specification does
-	 *  not carry yet. The snapshot lists the attribute without the
-	 *  read-only mark, so a Set is validated rather than refused: the
-	 *  one value the bound PHY has ends with `SUCCESS` and changes
+	/** `phyMaxPacketSize`: the maximum PSDU size the standard defining
+	 *  the bound PHY gives it, which the port declares
+	 *  (`phy_max_packet_size`): as IEEE 802.15.4-2024 Table 12-2 gives
+	 *  it on that standard's PHYs and on a PHY no standard defines, 127
+	 *  on the 2450 MHz O-QPSK PHY and the simulator's, and 251 on a
+	 *  Bluetooth LE PHY, the largest Payload field of a Data Physical
+	 *  Channel PDU. The bound PHY's maximum RSDU length is
+	 *  `rsduMaxLength`'s. The snapshot lists the
+	 *  attribute without the read-only mark, so a Set is validated
+	 *  against its value: that value ends with `SUCCESS` and changes
 	 *  nothing, and any other value ends with `INVALID_VALUE`. */
 	RSTX_RAL_ATTR_PHY_MAX_PACKET_SIZE,
 	RSTX_RAL_ATTR_PHY_MAX_TX_POWER,		/**< `phyMaxTxPower` (read-only) */
 	/** `phyRxRmarkerOffset`: unsigned count of radio ticks, the
 	 *  propagation time from the receive antenna to the RAL's
 	 *  determination of the PTA, which the platform subtracts from
-	 *  that determination when it reports `t_rx`. */
+	 *  that determination when it reports `t_rx`. A reception waits
+	 *  it out past its detection interval and `phyDetectionInterval`
+	 *  counts it, so a value that attribute cannot carry is refused. */
 	RSTX_RAL_ATTR_PHY_RX_RMARKER_OFFSET,
 	/** `phyTxPower`: upper bound on the transmit power, in dBm,
 	 *  signed two's complement, and at most `phyMaxTxPower`. A Get
@@ -644,59 +662,51 @@ enum rstx_ral_conf_attr {
 	 *  PHY this tree binds and is refused on none: the imported clause
 	 *  supplies that value for every PHY but the HRP UWB and CSS PHYs,
 	 *  whether or not IEEE 802.15.4-2024 defines the bound PHY. The
-	 *  snapshot lists the attribute without the read-only mark, so a
-	 *  Set is validated against that value: 0 ends with `SUCCESS` and
-	 *  changes nothing, and any other value ends with `INVALID_VALUE`.
-	 *  A port binding an HRP UWB or CSS PHY has a real code to select
-	 *  and is the case this tree does not carry. */
+	 *  item under the attribute makes it read-only on those PHYs, so
+	 *  every Set fails validation and ends with `INVALID_VALUE`, a Set
+	 *  of 0 included. A port
+	 *  binding an HRP UWB or CSS PHY has a real code to select and is
+	 *  the case this tree does not carry. */
 	RSTX_RAL_ATTR_PHY_CURRENT_CODE,
 	/** `bufferCapacityTCPB` (read-only): total octets available for
 	 *  TCPB allocation; 0 here, GPPB only. */
 	RSTX_RAL_ATTR_BUFFER_CAPACITY_TCPB,
-	/** `bufferSpaceMargin` (read-only): octets to add to the PSDU when
+	/** `bufferSpaceMargin` (read-only): octets to add to the RSDU when
 	 *  sizing a PacketBuffer, so that a buffer of
-	 *  `psdu_length + bufferSpaceMargin` can carry a PSDU of that
+	 *  `rsdu_length + bufferSpaceMargin` can carry an RSDU of that
 	 *  length. Headroom and tailroom, plus whatever else the bound PHY
 	 *  needs the buffer to afford; wherever a cipher backend is bound it
 	 *  includes 16 octets for the MIC, the largest `micSize`, whether or
 	 *  not a key is installed and whatever width `micSize` reads, since
 	 *  whether a RAL has a cipher is the image's. The FCS is not among
-	 *  them: `psdu_length` counts it. */
+	 *  them: `rsdu_length` counts it. */
 	RSTX_RAL_ATTR_BUFFER_SPACE_MARGIN,
-	/** `radioTimeFrequency` (read-only, added by PR 82):
-	 *  RAL_TICK_FREQ_HZ in Hz, served from the port descriptor -
-	 *  one quantity under two names in the snapshot
-	 *  (`ral-config-service.md`, `ral-overview.md`), which this
-	 *  binding serves as one. */
+	/** `radioTimeFrequency` (read-only): the frequency, in hertz, at
+	 *  which the radio time tick counter increments, served from the
+	 *  port descriptor. */
 	RSTX_RAL_ATTR_RADIO_TIME_FREQUENCY,
 	/** `radioTimeCounterWidth` (read-only): width in bits of the radio
-	 *  time tick counter, `RAL_TICK_COUNTER_WIDTH`, served from the
-	 *  port descriptor. Not an attribute of the snapshot: the Radio
-	 *  Time section names the width and the Configuration Service
-	 *  defines nothing that carries it, so a client that has the
-	 *  frequency still cannot compute the wraparound period the layer
-	 *  above it must respect.
-	 *  The attribute is proposed upstream and this binding runs it. */
+	 *  time tick counter, served from the port descriptor. */
 	RSTX_RAL_ATTR_RADIO_TIME_COUNTER_WIDTH,
 	/** `phyDetectionInterval` (read-only): the interval, in radio
 	 *  ticks, after a receive window's late edge within which this RAL
 	 *  concludes a reception that never began - the port's worst-case
 	 *  deadline, not the instant the conclusion lands on - served from
-	 *  the port descriptor. Not an attribute of the snapshot: the
+	 *  the port descriptor, increased by the stored
+	 *  `phyRxRmarkerOffset`, which a reception waits out since a frame
+	 *  is detected at the PTA the RAL determines. Not an attribute of the snapshot: the
 	 *  quantity decides when every empty receive ends and when a
 	 *  whole-slot discovery window has to close, and no attribute of
 	 *  either service carries it, so a client cannot evaluate the
 	 *  window the receive procedure derives.
 	 *  The attribute is proposed upstream and this binding runs it. */
 	RSTX_RAL_ATTR_PHY_DETECTION_INTERVAL,
-	/** `radioWakeupTime` (read-only): the interval this RAL needs to
-	 *  leave `SLEEP`, in radio ticks, from being asked to the radio
-	 *  being able to start an operation. Not an attribute of the
-	 *  snapshot: `core-overview.md` says the RAL exposes the quantity
-	 *  as a read-only configuration attribute and
-	 *  `ral-config-service.md` defines none, which is proposed upstream
-	 *  and this binding runs. */
-	RSTX_RAL_ATTR_RADIO_WAKEUP_TIME,
+	/** `wakeupDuration` (read-only, ral-config-service.md): the
+	 *  maximum time from when the upper layer issues
+	 *  `RAL_State_Wakeup_Command` until the emission of
+	 *  `RAL_State_Wakeup_CommandEndEvent`, expressed in radio time
+	 *  ticks. Served from the bound port. */
+	RSTX_RAL_ATTR_WAKEUP_DURATION,
 	/** `phyBleAccessAddress` (read/write): the Bluetooth link layer's
 	 *  access address the bound PHY transmits and correlates against.
 	 *  No OpenSTX document defines this attribute; it is served ahead
@@ -735,17 +745,9 @@ enum rstx_ral_conf_attr {
 	 *  rather than assuming one. The bound the transmit intake
 	 *  enforces is this interval increased by the stored
 	 *  `phyTxRmarkerOffset`, so the value is the one in effect with
-	 *  no transmit calibration stored. A Set is refused on every
+	 *  no transmit calibration stored. A Set fails validation on every
 	 *  binding. */
 	RSTX_RAL_ATTR_RADIO_SCHEDULING_LEAD,
-	/** `fcsLength` (read-only): octets of the frame check sequence that
-	 *  ends the PSDU on the bound PHY, and 0 where the PSDU carries
-	 *  none - the `F` of every length expression the Buffer Manager and
-	 *  the Execution Service write (ral-overview.md "PSDULength").
-	 *  Served from the port descriptor's `psdu_fcs_octets`, the field
-	 *  every rule of this RAL that subtracts `F` reads: 2 on IEEE
-	 *  802.15.4, 0 on Bluetooth LE. */
-	RSTX_RAL_ATTR_FCS_LENGTH,
 	/** `micSize` (read/write): octets of the MIC the RAL's cipher
 	 *  computes - 4, 8 or 16 where a cipher backend is bound, reading 4
 	 *  until written, and 0 where none is. A write of any other value,
@@ -758,23 +760,6 @@ enum rstx_ral_conf_attr {
 	 *  where none is, so it is how a client learns whether the RAL has a
 	 *  cipher. */
 	RSTX_RAL_ATTR_NONCE_SIZE,
-	/** `phyOctetDuration` (read-only): the on-air duration, in radio
-	 *  time ticks, of one octet of the complete on-air PSDU on the bound
-	 *  PHY, served from the port descriptor's `octet_air_ticks`. Not an
-	 *  attribute of the snapshot: the receive procedure has the layer
-	 *  above set `frame_timeout` from the on-air duration of the largest
-	 *  complete on-air PSDU a buffer accepts, and no attribute of either
-	 *  service carries a frame's airtime. ReadySTX adds the attribute,
-	 *  with the two that follow, ahead of the specification, and this
-	 *  binding runs all three. */
-	RSTX_RAL_ATTR_PHY_OCTET_DURATION,
-	/** `phyTrailerDuration` (read-only): the on-air duration, in radio
-	 *  time ticks, of what the bound PHY transmits after the complete
-	 *  on-air PSDU - a check field the PSDU does not count, such as the
-	 *  Bluetooth LE CRC, and nothing on a PHY whose PSDU counts its
-	 *  own - served from the port descriptor as `air_trailer_octets`
-	 *  octets at `octet_air_ticks` each. */
-	RSTX_RAL_ATTR_PHY_TRAILER_DURATION,
 	/** `phyPrePtaDuration` (read-only): the on-air duration, in radio
 	 *  time ticks, of the part of a PPDU the bound PHY transmits ahead
 	 *  of the PTA - its synchronization header and PHY header - served
@@ -782,6 +767,26 @@ enum rstx_ral_conf_attr {
 	 *  transmits nothing ahead of the PTA, which is what the simulator
 	 *  models. */
 	RSTX_RAL_ATTR_PHY_PRE_PTA_DURATION,
+	/** `radioTxPlacementAccuracy` (read-only): the largest absolute
+	 *  difference, in radio time ticks, between the instant `tx_at`
+	 *  expresses and the instant the PTA of the transmitted PPDU is on
+	 *  air (ral-config-service.md), served from the port descriptor's
+	 *  `tx_placement_accuracy`. */
+	RSTX_RAL_ATTR_RADIO_TX_PLACEMENT_ACCURACY,
+	/** `radioRxMeasurementTolerance` (read-only): the largest absolute
+	 *  difference, in radio time ticks, between the instant the PTA of a
+	 *  received PPDU is on air and the `t_rx` the RAL reports for it
+	 *  (ral-config-service.md), served from the port descriptor's
+	 *  `rx_measurement_tolerance`. */
+	RSTX_RAL_ATTR_RADIO_RX_MEASUREMENT_TOLERANCE,
+	/** `rsduMaxLength` (read-only): the maximum RSDU length of an
+	 *  unprotected partition on the bound PHY, the bound
+	 *  `rsduMaxLength - micSize` being a protected partition's
+	 *  (ral-overview.md "RSDU Length"), served from the descriptor field
+	 *  the schedule intakes and the partition declaration compare
+	 *  against (`rsdu_max_length`): 125 on IEEE 802.15.4, whose
+	 *  127-octet PSDU ends with a 2-octet FCS, and 251 on Bluetooth LE. */
+	RSTX_RAL_ATTR_RSDU_MAX_LENGTH,
 	/** Number of attribute identifiers; not an attribute itself. */
 	RSTX_RAL_ATTR_COUNT,
 };
@@ -830,6 +835,7 @@ enum rstx_ral_event_id {
 	RSTX_RAL_EVT_STATE_GET_END,		/**< `RAL_State_Get_CommandEndEvent` (ral-execution-service.md) */
 	RSTX_RAL_EVT_TIME_INSTANT_NOW_END,	/**< `RAL_Time_Instant_Now_CommandEndEvent` (ral-time-service.md) */
 	RSTX_RAL_EVT_TIME_INSTANT_DIFF_END,	/**< `RAL_Time_Instant_Diff_CommandEndEvent` (ral-time-service.md) */
+	RSTX_RAL_EVT_TIME_AIRTIME_END,	/**< `RAL_Time_Airtime_CommandEndEvent` (ral-time-service.md) */
 	RSTX_RAL_EVT_CONF_SET_END,		/**< `RAL_Conf_Set_CmdEndEvt` (ral-config-service.md) */
 	RSTX_RAL_EVT_CONF_GET_END,		/**< `RAL_Conf_Get_CmdEndEvt` (ral-config-service.md) */
 	RSTX_RAL_EVT_BUFFER_CREATE_END,		/**< `RAL_Buffer_Create_CommandEndEvent` (ral-buffer-manager-service.md) */
@@ -874,9 +880,9 @@ struct rstx_ral_event {
 			enum rstx_ral_status command_status;	/**< Final execution status. */
 		} tx_schedule_end;
 		/** `RAL_Rx_Data_Available_CommandEvent` (ral-execution-service.md):
-		 *  a requested PSDU trigger octet has been delivered. */
+		 *  a requested RSDU trigger octet has been delivered. */
 		struct {
-			uint16_t psdu_index;	/**< Octet index whose reception is reported. */
+			uint16_t rsdu_index;	/**< Octet index whose reception is reported. */
 		} rx_data_available;
 		/** `RAL_Tx_Data_Commit_CommandEndEvent` (ral-execution-service.md):
 		 *  outcome of a data commit request. */
@@ -912,15 +918,22 @@ struct rstx_ral_event {
 		/** `RAL_Time_Instant_Now_CommandEndEvent`
 		 *  (ral-time-service.md): the current RalInstant. */
 		struct {
-			enum rstx_ral_status command_status;	/**< Outcome of the request: SUCCESS, or FAILURE where the instant cannot be obtained.
+			enum rstx_ral_status command_status;	/**< Outcome of the request: SUCCESS, or ERROR_NOT_ALLOWED in SLEEP and where the port reports radio time lost.
 			 */
-			rstx_ral_instant_t instant;	/**< Current RalInstant; valid iff SUCCESS. */
+			rstx_ral_instant_t instant;	/**< Current RalInstant; valid iff SUCCESS, 0 with ERROR_NOT_ALLOWED. */
 		} time_instant_now_end;
 		/** `RAL_Time_Instant_Diff_CommandEndEvent`
 		 *  (ral-time-service.md): the computed difference. */
 		struct {
 			rstx_ral_instant_diff_t diff;	/**< Wraparound-safe t2 - t1. */
 		} time_instant_diff_end;
+		/** `RAL_Time_Airtime_CommandEndEvent`
+		 *  (ral-time-service.md): the on-air duration of a frame. */
+		struct {
+			enum rstx_ral_status command_status;	/**< Outcome of the command: SUCCESS, or ERROR_INVALID_VALUE for an `rsdu_length` outside its valid range.
+			 */
+			uint64_t duration;	/**< On-air duration in radio time ticks, from the PTA to the end of the PPDU; present iff SUCCESS, 0 otherwise. */
+		} time_airtime_end;
 		/** `RAL_Conf_Set_CmdEndEvt` (ral-config-service.md):
 		 *  outcome of a configuration write. */
 		struct {
@@ -1040,16 +1053,16 @@ typedef void (*rstx_ral_event_cb_t)(struct rstx_ral *ral,
 /* ------------------------------------------------------------------ */
 
 /**
- * @brief Largest `PHY_MAX_PSDU_LENGTH` a port may declare to this RAL.
+ * @brief Largest `rsduMaxLength` a port may declare to this RAL.
  *
  * Implementation-level, not an OpenSTX primitive: the RAL keeps the octet
- * positions a reception lists in `psdu_trigger_indexes` as a map of this
- * many positions, so every subset of the positions a PSDU can have is
+ * positions a reception lists in `rsdu_trigger_indexes` as a map of this
+ * many positions, so every subset of the positions an RSDU can have is
  * carried whatever its size. Both PHYs this module binds are under it
- * (251 octets on Bluetooth LE, 127 on IEEE 802.15.4), and rstx_ral_init()
+ * (251 octets on Bluetooth LE, 125 on IEEE 802.15.4), and rstx_ral_init()
  * refuses a port that declares more.
  */
-#define RSTX_RAL_PSDU_POSITIONS 256
+#define RSTX_RAL_RSDU_POSITIONS 256
 
 /**
  * @brief Parameters of a receive schedule request.
@@ -1058,8 +1071,10 @@ typedef void (*rstx_ral_event_cb_t)(struct rstx_ral *ral,
  * `RAL_Rx_Schedule_Command` (ral-execution-service.md).
  */
 struct rstx_ral_rx_params {
-	/** `packet`: PacketBuffer into which the received PSDU is
-	 *  delivered. */
+	/** `packet`: PacketBuffer into which the received RSDU is
+	 *  delivered: a live instance this RAL's rstx_ral_buffer_create()
+	 *  returned. Any other pointer - another RAL's instance, a deleted
+	 *  one - is rejected at intake. */
 	struct rstx_ral_packet_buffer *packet;
 	/** `rx_min_at`: earliest point in radio time at which the PTA is
 	 *  expected on air. */
@@ -1087,9 +1102,9 @@ struct rstx_ral_rx_params {
 	 * Valid Range is RalInstant's, and every value of it is accepted
 	 * and read as an unsigned duration, whatever the window. It is
 	 * measured from the window's end (rx_max_at), with scan set or
-	 * not, and added to it unwrapped, a sum past what a port's clock
-	 * can name being held at the last instant it names, so a scanning
-	 * client that wants no deadline on the frame it hears passes 0.
+	 * not, and added to it unwrapped and exact, a sum past 2^64 ticks
+	 * included, so a scanning client that wants no deadline on the
+	 * frame it hears passes 0.
 	 * The spec never says when the RAL must act on it: ReadySTX
 	 * concludes the reception AT the deadline rather than reporting
 	 * after a late frame ends.
@@ -1104,20 +1119,20 @@ struct rstx_ral_rx_params {
 	 *  ERROR_PTA_TIMEOUT - and the frame deadline is measured from
 	 *  rx_max_at. */
 	bool scan;
-	/** `psdu_trigger_indexes`: the octet positions in the frame content
+	/** `rsdu_trigger_indexes`: the octet positions in the frame content
 	 *  whose delivery solicits `RAL_Rx_Data_Available_CommandEvent`, in
 	 *  any order. Any set the spec's Valid Range admits is carried -
-	 *  unique non-negative positions, each lower than
-	 *  `PHY_MAX_PSDU_LENGTH - F`, `F` being `fcsLength`, as many as
-	 *  there are - and a set listing a position twice or one at or past
-	 *  that bound is REJECTED at intake. At each event the range up to
+	 *  unique non-negative positions, each lower than the `packet`'s
+	 *  `rsdu_length` as the field stands when the command is issued, as
+	 *  many as there are - and a set listing a position twice or one at
+	 *  or past that bound is REJECTED at intake. At each event the range up to
 	 *  the position is plain, a protected frame's encrypted octets in
 	 *  it deciphered. The RAL reads the list during the call and keeps
 	 *  its own record of it, so the storage need live only as long as
-	 *  the call. May be NULL when psdu_trigger_count is 0. */
-	const uint16_t *psdu_trigger_indexes;
-	/** Number of entries in psdu_trigger_indexes; 0 lists none. */
-	uint16_t psdu_trigger_count;
+	 *  the call. May be NULL when rsdu_trigger_count is 0. */
+	const uint16_t *rsdu_trigger_indexes;
+	/** Number of entries in rsdu_trigger_indexes; 0 lists none. */
+	uint16_t rsdu_trigger_count;
 	/** `nonce`: the memory space holding the nonce value - `nonceSize`
 	 *  octets, `RSTX_RAL_CRYPTO_NONCE_LEN` on a RAL that has a cipher -
 	 *  used to authenticate and decrypt the packet's secured regions.
@@ -1140,7 +1155,10 @@ struct rstx_ral_rx_params {
  * `RAL_Tx_Schedule_Command` (ral-execution-service.md).
  */
 struct rstx_ral_tx_params {
-	/** `packet`: PacketBuffer containing the PSDU to transmit. */
+	/** `packet`: PacketBuffer containing the RSDU to transmit: a live
+	 *  instance this RAL's rstx_ral_buffer_create() returned. Any other
+	 *  pointer - another RAL's instance, a deleted one - is rejected at
+	 *  intake. */
 	struct rstx_ral_packet_buffer *packet;
 	/** `tx_at`: point in radio time at which the PTA of the
 	 *  transmitted PPDU MUST appear on air. */
@@ -1213,10 +1231,17 @@ struct rstx_ral_port; /* platform binding, see readystx/ral_port.h */
  *         than 64 is an invalid argument: the width is a bind-time
  *         contract, 0 is not a counter and 64 is the width of the
  *         RalInstant this binding carries.
- *         A port declaring a `psdu_offset` past its own
+ *         A port declaring a `rsdu_offset` past its own
  *         bufferSpaceMargin is one for the same reason: the margin is
- *         what a caller ADDS to a PSDU, so the relation is what makes
- *         this RAL's Buffer_Create floor mean one PSDU octet.
+ *         what a caller ADDS to an RSDU, so the relation is what makes
+ *         this RAL's Buffer_Create floor mean one RSDU octet. So is a
+ *         port binding a cipher backend whose own margin leaves no room
+ *         for the MIC's 16 octets in the margin's width, since the RAL
+ *         serves the two together. So, last, is a port whose initial
+ *         `phyRxRmarkerOffset`, added to its detection interval, is past
+ *         what `phyDetectionInterval` carries: that refusal is made after
+ *         the port's own init, which leaves the port bound to this
+ *         unusable instance where the port did not refuse first.
  */
 int rstx_ral_init(struct rstx_ral *ral, const struct rstx_ral_port *port,
 		  rstx_ral_event_cb_t event_cb, void *user_data);
@@ -1232,18 +1257,19 @@ int rstx_ral_init(struct rstx_ral *ral, const struct rstx_ral_port *port,
  * @par Specification Binds `RAL_Rx_Schedule_Command`
  * (ral-execution-service.md). Solicits `RAL_CommandStatusEvent` (synchronous
  * at intake) with ACCEPTED or REJECTED. On acceptance the RAL transitions
- * IDLE -> PENDING and, from the RAL execution context, emits zero or more
- * `RAL_Rx_Data_Available_CommandEvent` (one per requested PSDU trigger
- * index, while the PSDU is being received) and exactly one
+ * IDLE -> ACTIVE and, from the RAL execution context, emits zero or more
+ * `RAL_Rx_Data_Available_CommandEvent` (one per requested RSDU trigger
+ * index, while the RSDU is being received) and exactly one
  * `RAL_Rx_Schedule_CommandEndEvent` (terminal: SUCCESS with the PTA
  * timestamp, ERROR_DETECTION_TIMEOUT, ERROR_PTA_TIMEOUT,
  * ERROR_FRAME_TIMEOUT, ERROR_FRAME_REJECTED, ERROR_FRAME_CORRUPTED or
  * CANCELLED, and the nonce and cipher statuses below), closing the lifecycle
- * and returning the RAL to IDLE. A frame whose received length `W`, counting
- * its MIC, is shorter than the MIC and the FCS, or whose `W - M` is longer
- * than the declared `psdu_length`, ends ERROR_FRAME_REJECTED; a successful
- * one sets `psdu_length` to `W - M` and ends the last non-empty region at
- * `psdu_length - F`. The command is REJECTED while PENDING/RUNNING, when
+ * and returning the RAL to IDLE. A frame too short to hold the FCS and, on a
+ * protected partition, the MIC, or whose RSDU is longer than the declared
+ * `rsdu_length`, ends ERROR_FRAME_REJECTED; a successful one sets
+ * `rsdu_length` to the received RSDU's length and reduces the last
+ * non-empty region by the difference between the declared and the
+ * received length. The command is REJECTED while ACTIVE, when
  * rx_min_at is in the past or closer than the port's PHY-characteristic
  * scheduling lead - in the past as the signed difference over the tick
  * counter's width computes it, so half a period or more ahead of intake is
@@ -1266,7 +1292,7 @@ int rstx_ral_init(struct rstx_ral *ral, const struct rstx_ral_port *port,
  * is built from have arrived - and the RAL reads `nonce` at that commit and
  * uses no value before it. A protected frame that arrives complete before
  * its nonce is committed is held with the lifecycle open, the reception
- * RUNNING and no event emitted, until rstx_ral_nonce_commit() releases it -
+ * ACTIVE and no event emitted, until rstx_ral_nonce_commit() releases it -
  * its end event first, then the reception's - or rstx_ral_cancel() ends it;
  * a frame the length rules refuse concludes ERROR_FRAME_REJECTED without
  * waiting. The protected octets are checked and decrypted under the
@@ -1275,7 +1301,10 @@ int rstx_ral_init(struct rstx_ral *ral, const struct rstx_ral_port *port,
  * and no reception that does not end SUCCESS leaves an octet the RAL
  * decrypted in `buffer_data`. A data event whose range reaches the encrypted
  * region deciphers it through the reported octet before it is emitted, and
- * one whose nonce is not committed yet is deferred to the commit.
+ * one whose nonce is not committed yet is deferred to the commit; where the
+ * cipher fails there on a frame the length rules refuse, that event and
+ * every later one go unemitted and the reception ends ERROR_FRAME_REJECTED
+ * at its end report, wherever the port reported the position.
  *
  * @param ral    RAL instance.
  * @param params Receive parameters; copied internally, but
@@ -1296,11 +1325,11 @@ int rstx_ral_rx_schedule(struct rstx_ral *ral,
  * @par Specification Binds `RAL_Tx_Schedule_Command`
  * (ral-execution-service.md). Solicits `RAL_CommandStatusEvent`
  * (synchronous at intake) with ACCEPTED or REJECTED; on acceptance the
- * RAL transitions IDLE -> PENDING and later emits exactly one
+ * RAL transitions IDLE -> ACTIVE and later emits exactly one
  * `RAL_Tx_Schedule_CommandEndEvent` (terminal: SUCCESS,
  * ERROR_TX_DATA_LATE or CANCELLED, and the nonce and cipher statuses
  * below), closing the lifecycle and returning the RAL to IDLE. The
- * command is REJECTED while PENDING/RUNNING, or when tx_at is in the past
+ * command is REJECTED while ACTIVE, or when tx_at is in the past
  * or closer than the port's PHY-characteristic scheduling lead increased
  * by the stored `phyTxRmarkerOffset` - in the past as the signed
  * difference over the tick counter's width computes it, so a tx_at half a
@@ -1311,9 +1340,10 @@ int rstx_ral_rx_schedule(struct rstx_ral *ral,
  * unprotected one's; the frame check sequence a PHY counts inside its
  * PSDU needs no commit. A transmission naming a buffer with no declared
  * partition is REJECTED, on every RAL, and so is one whose partition is
- * protected while no key is installed; a transmission over the unsecured
- * partition needs no key, is sealed by nothing and airs its PSDU with no
- * MIC. A protected transmission whose `nonce` is NULL is ACCEPTED and
+ * protected while no key is installed, or protected with a
+ * `rsdu_length` past the length the partition was declared at; a
+ * transmission over the unsecured partition needs no key, is sealed by
+ * nothing and airs its RSDU with no MIC. A protected transmission whose `nonce` is NULL is ACCEPTED and
  * ends ERROR_NONCE_REQUIRED before the command returns, with nothing
  * armed. Its nonce is committed with the command where
  * nonce_implicit_commit is true and through rstx_ral_nonce_commit()
@@ -1383,8 +1413,8 @@ uint64_t rstx_ral_tx_schedule_lead(const struct rstx_ral *ral);
  * @par Specification Binds `RAL_Tx_Data_Commit_Command`
  * (ral-execution-service.md). The command refers to the PacketBuffer
  * of the active `RAL_Tx_Schedule_Command`, whose commit position `c`
- * is an offset into the PSDU: every frame-content octet before it is
- * committed, and it lies between 0 and `C = psdu_length - F`, the end
+ * is an offset into the RSDU: every frame-content octet before it is
+ * committed, and it lies between 0 and `C = rsdu_length`, the end
  * of the three regions. The target position `t` is `until` under
  * `ABSOLUTE`, and otherwise `until` plus the sizes of the regions
  * ahead of the named one. Solicits
@@ -1417,18 +1447,19 @@ uint64_t rstx_ral_tx_schedule_lead(const struct rstx_ral *ral);
  * @param ral             RAL instance.
  * @param addressing_mode `addressing_mode`: how `until` is read -
  *                        RSTX_RAL_BUFFER_REGION_ABSOLUTE addresses the
- *                        PSDU directly, a region value the named region
+ *                        RSDU directly, a region value the named region
  *                        of the partition the transmission was accepted
  *                        with. A value
  *                        outside the enumeration leaves `until` no valid
  *                        range.
  * @param until           `until`: end offset (exclusive) of the range to
- *                        be committed, in `[0, psdu_length - F]` under
+ *                        be committed, in `[0, rsdu_length]` under
  *                        `ABSOLUTE` and in `[0, S]` otherwise, `S` the
  *                        configured size of the named region - its size
- *                        among the regions the PacketBuffer's fields
- *                        fixed when the transmission was accepted, the
- *                        third ending at that `psdu_length - F`.
+ *                        among the regions the declared partition
+ *                        fixes, ending at the lower of the declared
+ *                        `rsdu_length` and the one the field held when
+ *                        the transmission was accepted.
  *
  * @return 0 if the synchronously emitted terminal status was SUCCESS,
  *         negative otherwise.
@@ -1444,9 +1475,10 @@ int rstx_ral_tx_data_commit(struct rstx_ral *ral,
  * @par Specification Binds `RAL_Preschedule_Command`
  * (ral-execution-service.md). Solicits
  * `RAL_Preschedule_CommandEndEvent` (synchronous terminal:
- * SUCCESS, or ERROR_INVALID_PARAMETER if op_at is not in the
- * future). Does not transition the RAL state. Beyond validation
- * the hint is unused by this implementation (a spec MAY).
+ * ERROR_NOT_ALLOWED in SLEEP; otherwise SUCCESS, or
+ * ERROR_INVALID_PARAMETER if op_at is not in the future). Does not
+ * transition the RAL state. Beyond validation the hint is unused by
+ * this implementation (a spec MAY).
  *
  * @param ral        RAL instance.
  * @param command_id Forthcoming command: RSTX_RAL_CMD_RX_SCHEDULE or
@@ -1487,11 +1519,10 @@ int rstx_ral_cancel(struct rstx_ral *ral);
  * @par Specification Binds `RAL_State_Wakeup_Command`
  * (ral-execution-service.md). Solicits
  * `RAL_State_Wakeup_CommandEndEvent` (synchronous terminal: SUCCESS,
- * or ERROR_NOT_ALLOWED). On success the radio is made operational and
- * ready for scheduling commands. ERROR_NOT_ALLOWED reports two
- * conditions the status cannot tell apart: the state was not SLEEP,
- * which is the caller's, and the bound port could not make the radio
- * operational, which leaves the RAL in SLEEP.
+ * ERROR_NOT_ALLOWED or ERROR_WAKEUP_FAILED). On success the radio is made
+ * operational and ready for scheduling commands. ERROR_NOT_ALLOWED
+ * reports a state other than SLEEP; ERROR_WAKEUP_FAILED a radio the bound
+ * port could not make operational, which leaves the RAL in SLEEP.
  *
  * @param ral RAL instance.
  *
@@ -1546,15 +1577,13 @@ int rstx_ral_state_get(struct rstx_ral *ral);
  * (ral-time-service.md). Solicits
  * `RAL_Time_Instant_Now_CommandEndEvent` (immediate, synchronous
  * terminal) carrying the current RalInstant with bits above
- * RAL_TICK_COUNTER_WIDTH - 1 forced to 0, in every state. In SLEEP
- * the counter is served but not guaranteed to run, so an instant
- * taken there may not be ordered against one taken outside it by
- * their difference.
+ * radioTimeCounterWidth - 1 forced to 0, or, in SLEEP and where the
+ * port reports radio time lost, ERROR_NOT_ALLOWED and the instant 0.
  *
  * @param ral RAL instance.
  *
  * @return 0 if the synchronously emitted terminal status was SUCCESS,
- *         negative on FAILURE.
+ *         negative on ERROR_NOT_ALLOWED.
  */
 int rstx_ral_time_instant_now(struct rstx_ral *ral);
 
@@ -1567,11 +1596,11 @@ int rstx_ral_time_instant_now(struct rstx_ral *ral);
  * `RAL_Time_Instant_Diff_CommandEndEvent` (immediate, synchronous
  * terminal) carrying diff = t2 - t1 as RalInstantDiff, computed by
  * the normative compute_diff procedure (see rstx_ral_compute_diff()).
- * Bits of t1 and t2 above RAL_TICK_COUNTER_WIDTH - 1 are discarded
- * first. The result is undefined unless the real time between
- * capturing t1 and t2 is less than half the wraparound period and the
- * tick counter kept incrementing throughout any interval the RAL
- * spent in SLEEP.
+ * Bits of t1 and t2 above radioTimeCounterWidth - 1 are discarded
+ * first. The result cannot be reliably interpreted as a duration
+ * unless the real time between capturing t1 and t2 is less than half
+ * the wraparound period and the RAL was not in SLEEP at any time
+ * between the two captures.
  *
  * @param ral RAL instance.
  * @param t1  First RAL instant.
@@ -1582,6 +1611,33 @@ int rstx_ral_time_instant_now(struct rstx_ral *ral);
  */
 int rstx_ral_time_instant_diff(struct rstx_ral *ral, rstx_ral_instant_t t1,
 			       rstx_ral_instant_t t2);
+
+/**
+ * @brief Request the on-air duration of a frame carrying an RSDU of a given
+ *        length.
+ *
+ * @par Specification Binds `RAL_Time_Airtime_Command`
+ * (ral-time-service.md). Solicits `RAL_Time_Airtime_CommandEndEvent`
+ * (immediate, synchronous terminal) carrying the duration, in radio time
+ * ticks, from the PTA to the end of a PPDU that carries an RSDU of
+ * `rsdu_length`: the RSDU, the MIC of `micSize` octets where
+ * `protected_frame` is set, the FCS and the octets the PHY airs after
+ * it, computed for the configuration attributes in effect when the
+ * command is issued and rounded up to a whole number of ticks. An
+ * `rsdu_length` past its valid range - `rsduMaxLength`, and
+ * `rsduMaxLength - micSize` for a protected frame - ends the command
+ * ERROR_INVALID_VALUE with no duration.
+ *
+ * @param ral             RAL instance.
+ * @param rsdu_length     Length of the RSDU.
+ * @param protected_frame TRUE where the frame is protected with the
+ *                        RAL's cipher (the parameter `protected`).
+ *
+ * @return 0 if the synchronously emitted terminal status was SUCCESS,
+ *         negative otherwise.
+ */
+int rstx_ral_time_airtime(struct rstx_ral *ral, uint16_t rsdu_length,
+			  bool protected_frame);
 
 /**
  * @brief Wraparound-safe difference between two radio timestamps.
@@ -1595,9 +1651,14 @@ int rstx_ral_time_instant_diff(struct rstx_ral *ral, rstx_ral_instant_t t1,
  * (ral-time-service.md), which the bound primitive
  * rstx_ral_time_instant_diff() defers to.
  *
+ * A `counter_width` of 0 is no counter, and the helper returns 0 for
+ * it; rstx_ral_init() refuses a port declaring that width, so the bound
+ * primitive never passes it. A width of 64 or more takes the whole
+ * 64-bit difference; rstx_ral_init() refuses a width above 64.
+ *
  * @param t1            First RAL instant.
  * @param t2            Second RAL instant.
- * @param counter_width RAL_TICK_COUNTER_WIDTH in bits.
+ * @param counter_width radioTimeCounterWidth in bits.
  *
  * @return Signed difference t2 - t1; positive means t1 happened
  *         before t2.
@@ -1616,11 +1677,10 @@ rstx_ral_instant_diff_t rstx_ral_compute_diff(rstx_ral_instant_t t1,
  * @par Specification Binds `RAL_Conf_Set_Cmd`
  * (ral-config-service.md). Solicits `RAL_Conf_Set_CmdEndEvt`
  * (synchronous terminal: SUCCESS; NOT_ALLOWED while the RAL is
- * PENDING or RUNNING, or for an unsupported or read-only attribute;
- * INVALID_VALUE when validation fails). The spec's wording quirks
- * (Core-layer state terminology) are resolved by this binding; the
- * single-active-command rule holds trivially in this synchronous
- * binding.
+ * ACTIVE, or for an unsupported attribute; INVALID_VALUE when
+ * validation fails, as it does for every write of a read-only
+ * attribute). The single-active-command
+ * rule holds trivially in this synchronous binding.
  *
  * @param ral       RAL instance.
  * @param attribute Attribute to update.
@@ -1638,10 +1698,7 @@ int rstx_ral_conf_set(struct rstx_ral *ral, enum rstx_ral_conf_attr attribute,
  * @par Specification Binds `RAL_Conf_Get_Cmd`
  * (ral-config-service.md). Solicits `RAL_Conf_Get_CmdEndEvt`
  * (synchronous terminal: SUCCESS with the value; NOT_ALLOWED while
- * the RAL is PENDING or RUNNING, or for an unsupported attribute).
- * The spec text nominally emits the Set end event on the busy path;
- * ReadySTX emits the Get end event, resolving the typo; the read
- * rejection while busy is unusual too.
+ * the RAL is ACTIVE, or for an unsupported attribute).
  *
  * @param ral       RAL instance.
  * @param attribute Attribute to read.
@@ -1676,7 +1733,7 @@ int rstx_ral_conf_get(struct rstx_ral *ral, enum rstx_ral_conf_attr attribute);
  * @param ral         RAL instance.
  * @param buffer_type Requested specialization (GPPB or TCPB).
  * @param buffer_data Caller-provided octet region; must cover the
- *                    PSDU plus the bufferSpaceMargin this RAL serves
+ *                    RSDU plus the bufferSpaceMargin this RAL serves
  *                    (the image's MIC included) and stay valid until
  *                    the buffer is deleted.
  * @param buffer_size Number of octets in buffer_data.
@@ -1729,10 +1786,12 @@ int rstx_ral_buffer_delete(struct rstx_ral *ral,
  * the first that applies deciding: ERROR_REGION_NOT_CONFIGURED while no
  * partition is declared, whatever the addressing mode;
  * ERROR_INVALID_BUFFER_RANGE if to < from or to exceeds the bound -
- * `psdu_length - F` under absolute addressing, `F` being `fcsLength`, the
- * named region's size otherwise, among the regions the PacketBuffer's
- * fields fix as they stand, or, while a reception into it is active, as
- * the partition that reception is measured against declared them;
+ * `rsdu_length` under absolute addressing, the
+ * named region's size otherwise, among the regions the declared
+ * partition fixes, ending at the lower of the declared `rsdu_length` and
+ * the field's - the declared one alone while a reception into the buffer
+ * is active - and a range ending past the octets `buffer_data`
+ * holds from the `rsdu` reference on;
  * ERROR_DATA_NOT_READY for a range an accepted operation owns, a prefix a
  * reception has reported early excepted. This RAL adds
  * ERROR_INVALID_PARAMETER for a region value that names no region, judged
@@ -1746,9 +1805,9 @@ int rstx_ral_buffer_delete(struct rstx_ral *ral,
  * data event released is plain at that event, and a reception that did
  * not succeed left no octet it decrypted in the buffer.
  *
- * An absolute offset is an offset into the PSDU, 0 being its first
+ * An absolute offset is an offset into the RSDU, 0 being its first
  * octet, and a region offset is measured from where the partition puts
- * the region, since the partition is of the PSDU.
+ * the region, since the partition is of the RSDU.
  *
  * @param ral           RAL instance.
  * @param packet_buffer Referenced PacketBuffer instance.
@@ -1776,11 +1835,13 @@ int rstx_ral_buffer_ensure_available(struct rstx_ral *ral,
  * the first that applies deciding: ERROR_REGION_NOT_CONFIGURED while no
  * partition is declared, whatever the addressing mode;
  * ERROR_INVALID_BUFFER_RANGE if to < from or from or to lies past the
- * bound - `psdu_length - F` under absolute addressing, `F` being
- * `fcsLength`, the named region's size otherwise, among the regions the
- * PacketBuffer's fields fix as they stand, or, while a reception into it
- * is active, as the partition that reception is measured against declared
- * them; ERROR_DATA_NOT_READY for a range any octet of which an accepted
+ * bound - `rsdu_length` under absolute addressing, the named
+ * region's size otherwise, among the regions the
+ * declared partition fixes, ending at the lower of the declared
+ * `rsdu_length` and the field's - the declared one alone while a
+ * reception into the buffer is active - and a range ending past
+ * the octets `buffer_data` holds from the `rsdu` reference on;
+ * ERROR_DATA_NOT_READY for a range any octet of which an accepted
  * operation owns, a prefix a reception has reported early included. This
  * RAL adds ERROR_INVALID_PARAMETER for a region value that names no
  * region, judged after the partition and before the range, and the
@@ -1792,7 +1853,7 @@ int rstx_ral_buffer_ensure_available(struct rstx_ral *ral,
  * Naming a region is how a client states what protection the octets
  * require. A range past the named region's size is refused rather than
  * truncated, which is what keeps an octet's protection the one the
- * client asked for. An absolute offset is an offset into the PSDU.
+ * client asked for. An absolute offset is an offset into the RSDU.
  *
  * @param ral           RAL instance.
  * @param packet_buffer Referenced PacketBuffer instance.
@@ -1810,7 +1871,7 @@ int rstx_ral_buffer_mark_touched(struct rstx_ral *ral,
 				 uint16_t from, uint16_t to);
 
 /**
- * @brief Declare the three-region partition of a PacketBuffer's PSDU.
+ * @brief Declare the three-region partition of a PacketBuffer's RSDU.
  *
  * @par Specification Binds `RAL_Buffer_Configure_Regions_Command`
  * (ral-buffer-manager-service.md). Solicits
@@ -1818,22 +1879,16 @@ int rstx_ral_buffer_mark_touched(struct rstx_ral *ral,
  * terminal). The refusals are taken in the order the command's
  * description states them, the first that applies deciding:
  * ERROR_BUFFER_NOT_READY while an accepted operation owns any octet of
- * the buffer; ERROR_INVALID_BUFFER_RANGE for a psdu_length past
- * buffer_size less bufferSpaceMargin; ERROR_UNSUPPORTED_PARTITION for a
- * partition this RAL does not support; ERROR_INVALID_BUFFER_RANGE for a
- * partition with a non-empty protected region whose psdu_length plus
- * micSize exceeds PHY_MAX_PSDU_LENGTH. This RAL adds the RAL-specific
- * ERROR_BUFFER_NOT_FOUND for a stale instance, answered first, and
- * ERROR_INVALID_PARAMETER for sizes that describe no partition at all,
- * judged after the fit and before the partitions it supports. Otherwise
- * SUCCESS. A partition with no protected region is not measured against
- * PHY_MAX_PSDU_LENGTH here: the schedule commands reject a PSDU past it
- * at their intake.
+ * the buffer; ERROR_INVALID_BUFFER_RANGE for a rsdu_length past
+ * buffer_size less bufferSpaceMargin, the four numbered conditions
+ * of the snapshot; then ERROR_UNSUPPORTED_PARTITION for a partition
+ * this RAL does not support. This RAL adds the RAL-specific
+ * ERROR_BUFFER_NOT_FOUND for a stale instance, answered first. Otherwise
+ * SUCCESS.
  *
  * `region_unsecured_size` and `region_authenticated_size` fix the first
- * two boundaries and `psdu_length - F` fixes the end of the third region,
- * `F` being the FCS octets the PSDU carries (`fcsLength`), so any region
- * may be zero-length. What this RAL supports depends on whether the image
+ * two boundaries and `rsdu_length` fixes the end of the third region,
+ * so any region may be zero-length. What this RAL supports depends on whether the image
  * binds a cipher.
  *
  * With no cipher compiled in, the only partitions supported are the
@@ -1857,8 +1912,8 @@ int rstx_ral_buffer_mark_touched(struct rstx_ral *ral,
  * has committed nothing yet, and so owns no octet of it, sets the
  * buffer's fields and applies to the operations scheduled after it: the
  * transmission is protected, translated and aired according to the
- * partition declared before it was issued. One at another `psdu_length`
- * changes the field while the transmission is PENDING, which the
+ * partition declared before it was issued. One at another `rsdu_length`
+ * changes the field while the transmission is ACTIVE, which the
  * specification leaves unspecified; the transmission commits and airs
  * the length it was accepted with all the same.
  *
@@ -1866,12 +1921,10 @@ int rstx_ral_buffer_mark_touched(struct rstx_ral *ral,
  * @param packet_buffer Referenced PacketBuffer instance.
  * @param region_unsecured_size   Octets of the first region, `BUFFER_REGION_UNSECURED`.
  * @param region_authenticated_size   Octets of the second region, `BUFFER_REGION_AUTHENTICATED`.
- * @param psdu_length      Total PSDU length the partition is declared
- *                      against, the FCS the PSDU carries included; the
- *                      third region runs from the end of
- *                      `BUFFER_REGION_AUTHENTICATED` to `psdu_length - F`,
- *                      `F` being `fcsLength`, and the FCS lies in no
- *                      region.
+ * @param rsdu_length      Total RSDU length (`rsdu_length`) the
+ *                      partition is declared against; the third region
+ *                      runs from the end of `BUFFER_REGION_AUTHENTICATED`
+ *                      to `rsdu_length`.
  *
  * @return 0 if the synchronously emitted terminal status was SUCCESS,
  *         negative otherwise.
@@ -1879,7 +1932,7 @@ int rstx_ral_buffer_mark_touched(struct rstx_ral *ral,
 int rstx_ral_buffer_configure_regions(struct rstx_ral *ral,
 				      struct rstx_ral_packet_buffer *packet_buffer,
 				      uint16_t region_unsecured_size, uint16_t region_authenticated_size,
-				      uint16_t psdu_length);
+				      uint16_t rsdu_length);
 
 /**
  * @brief Query the octet capacity currently allocatable to TCPBs.
@@ -1913,7 +1966,7 @@ int rstx_ral_buffer_get_tcpb_available_capacity(struct rstx_ral *ral);
  * paragraphs give:
  * - ERROR_UNSUPPORTED on a RAL that has no cipher, whatever its
  *   state;
- * - ERROR_NOT_ALLOWED while the RAL is PENDING or RUNNING, the installed
+ * - ERROR_NOT_ALLOWED while the RAL is ACTIVE, the installed
  *   key kept as it is;
  * - ERROR_UNSUPPORTED_KEY_LENGTH for a key of any length but
  *   RSTX_RAL_CRYPTO_KEY_LEN, the installed key kept as it is: this RAL
@@ -1936,7 +1989,10 @@ int rstx_ral_buffer_get_tcpb_available_capacity(struct rstx_ral *ral);
  * partition is accepted.
  *
  * @param ral     RAL instance.
- * @param key     The key octets; copied, not retained.
+ * @param key     The key octets; copied, not retained. A NULL `key` is a
+ *                key that cannot be installed: the command ends
+ *                ERROR_KEY_INSTALL_FAILED and withdraws any key
+ *                installed before.
  * @param key_len Octets of `key`: the binding of the `key` octet
  *                string's length.
  *
@@ -1953,7 +2009,7 @@ int rstx_ral_crypto_configure_key(struct rstx_ral *ral, const uint8_t *key,
  * (ral-security-service.md). Solicits
  * `RAL_Crypto_RemoveKey_CommandEndEvent` (immediate, synchronous
  * terminal): ERROR_UNSUPPORTED on a RAL that has no cipher, whatever its
- * state; ERROR_NOT_ALLOWED while the RAL is PENDING or RUNNING, the
+ * state; ERROR_NOT_ALLOWED while the RAL is ACTIVE, the
  * installed key kept as it is; and SUCCESS otherwise, with no key
  * installed afterwards whether or not one was. The two refusals are
  * decided by the cipher and the state and not by the key, so a removal
@@ -1978,10 +2034,11 @@ int rstx_ral_crypto_remove_key(struct rstx_ral *ral);
  * terminal): ERROR_UNSUPPORTED on a RAL that has no cipher, whatever its
  * state; ERROR_CSPRNG_UNAVAILABLE where the source is unavailable or
  * fails, no fixed or zero value returned instead; and SUCCESS otherwise,
- * with the drawn four octets in `iv`, never octets a random number
- * generator produced before it had gathered the entropy it requires: the
- * port's draw waits for that entropy or answers unavailable. The source
- * is the platform's cryptographically secure random number generator.
+ * with the drawn four octets in `iv`. A source that works is drawn from
+ * within the command, which waits for the octets its generator is still
+ * producing, at most the port's draw bound, past which the source fails,
+ * so the end event comes before the command returns. The source is the
+ * platform's cryptographically secure random number generator.
  *
  * The command itself has no parameters: `iv_out` and `iv_len` are where
  * this binding delivers the event's `iv`, so a refused draw, whose

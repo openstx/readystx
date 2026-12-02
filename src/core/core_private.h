@@ -123,9 +123,11 @@
  * the widest radio counter fills. */
 #define RSTX_CORE_INSTANT_BITS 64u
 
-/** The system ticks around a grid instant inside which Core decides in
- * radio time whether the instant has passed, so the radio counter's half
- * period must reach them. */
+/** The system ticks within which, at the nominal ratio, the difference
+ * of two grid instants' system-time expressions - or of one and now -
+ * lies of their radio difference: the period of the radio counter Core
+ * orders them in is named by it, so the counter's half period must
+ * reach them. */
 #define RSTX_CORE_GRID_BAND_SYS_TICKS 2u
 
 /** The devices whose clocks' deviation the drift bound covers, the
@@ -185,14 +187,41 @@ int rstx_core_time_pair(struct rstx_core *core,
  */
 int rstx_core_ral_awake(struct rstx_core *core);
 /**
- * @brief Re-anchor after a wake against the sleep Core saw begin.
- *
- * core_exec.c: re-anchor after a wake against the sleep Core saw
- * begin.
+ * @brief Whether the RAL is in SLEEP, asked without changing its state.
  *
  * @param core The Core instance.
+ * @return True where the RAL reports SLEEP; false where it reports another
+ *         state or the query fails.
  */
-void rstx_core_wake_observed(struct rstx_core *core);
+bool rstx_core_ral_asleep(struct rstx_core *core);
+/**
+ * @brief Record a pairing made at a correspondence pair.
+ *
+ * core_exec.c: TREF is paired with radio time at the pair (sys_now,
+ * radio_now), which the caller read while the RAL was not in SLEEP and
+ * from which it placed TREF.
+ *
+ * @param core The Core instance.
+ * @param sys_now The system instant of the pair.
+ * @param radio_now The radio instant of the pair.
+ */
+void rstx_core_pairing_record(struct rstx_core *core,
+			      rstx_system_instant_t sys_now,
+			      rstx_ral_instant_t radio_now);
+/**
+ * @brief Pair TREF with radio time where it is not paired.
+ *
+ * core_exec.c: where TREF is not paired since the RAL last left SLEEP,
+ * capture the radio time that corresponds to TREF from the system time
+ * elapsed since TREF, and move every radio instant Core derived from
+ * TREF to the new pairing.
+ *
+ * @param core The Core instance.
+ * @return 0 where TREF is paired on return, nonzero where Core could not
+ *         read a pair, as in SLEEP, where the RAL refuses the read and
+ *         nothing is paired.
+ */
+int rstx_core_tref_pair(struct rstx_core *core);
 /**
  * @brief Find the retained expired entry of a handle.
  *
@@ -223,9 +252,9 @@ uint32_t rstx_core_tx_offset_floor_tu(const struct rstx_core *core);
  * @brief Re-evaluate the sleep window the first action holds.
  *
  * Re-evaluate the sleep window the first action holds at the end of a
- * command: take it again where an intake woke the RAL only to read
- * radio time, and re-arm a window that has not begun for its start as
- * a moved grid leaves it.
+ * command: re-arm a window that has not begun for its start as a moved
+ * grid leaves it, and hold a slept one to its moved W or, where the move
+ * puts its start ahead again, wake it and sleep it from there.
  *
  * @param core The Core instance.
  */
@@ -280,6 +309,24 @@ void rstx_core_retarget_queued(struct rstx_core *core, uint64_t delta_radio,
  * @return True until it is fully allocated and its end has passed.
  */
 bool rstx_core_timeframe_active(struct rstx_core *core);
+
+/* Read the RAL's calibration-dependent quantities again; documented at
+ * its definition in core_exec.c. */
+void rstx_core_calibration_refresh(struct rstx_core *core);
+
+/**
+ * @brief Drop the radio time an intake read for its grid instants.
+ *
+ * The next question about a grid instant reads radio time again: called
+ * at the start of each intake that asks one, where the RAL enters SLEEP
+ * and where TREF is paired again.
+ *
+ * @param core The Core instance.
+ */
+static inline void rstx_core_grid_now_drop(struct rstx_core *core)
+{
+	core->grid_now_taken = false;
+}
 /**
  * @brief TREF, the start of the current timeframe, in both clocks.
  *
@@ -299,62 +346,60 @@ struct rstx_core_entry *rstx_core_tref_current(struct rstx_core *core,
  * @brief Declare the partition of a frame about to be transmitted.
  *
  * core_packet.c: declare the partition of the frame about to be
- * transmitted from this buffer, `psdu_length` being `H + data_len + F`
+ * transmitted from this buffer, `rsdu_length` being `H + data_len`
  * and `hdr` its header's `H`.
  *
  * @param core The Core instance.
  * @param pb The buffer transmitted from.
- * @param psdu_length `H + data_len + F`.
+ * @param rsdu_length `H + data_len`.
  * @param hdr `H`, the octets of the frame's header.
  * @param secured Set to whether the partition is protected.
  * @return True where the RAL accepted the declaration.
  */
 bool rstx_core_regions_declare_tx(struct rstx_core *core,
 				  struct rstx_ral_packet_buffer *pb,
-				  uint16_t psdu_length, uint16_t hdr,
+				  uint16_t rsdu_length, uint16_t hdr,
 				  bool *secured);
 
 /**
- * @brief The PSDU a CorePacket created with `max_data_len` holds.
+ * @brief The RSDU a CorePacket created with `max_data_len` holds.
  *
- * core_packet.c: the PSDU a CorePacket created with `max_data_len` holds
- * behind bufferSpaceMargin, `L + max_data_len + F` - its buffer_data
- * less the margin.
+ * core_packet.c: the RSDU a CorePacket created with `max_data_len` holds
+ * behind bufferSpaceMargin, `L + max_data_len` - its buffer_data less
+ * the margin.
  *
- * @param core The Core instance.
  * @param max_data_len The CorePacket's `max_data_len`.
- * @return `L + max_data_len + F`.
+ * @return `L + max_data_len`.
  */
-uint32_t rstx_core_packet_room(const struct rstx_core *core,
-			       uint16_t max_data_len);
+uint32_t rstx_core_packet_room(uint16_t max_data_len);
 
 /**
  * @brief What a PacketBuffer holds behind bufferSpaceMargin.
  *
  * core_packet.c: what a PacketBuffer holds behind bufferSpaceMargin, the
- * longest PSDU the Buffer Manager's fit admits for it.
+ * longest RSDU the Buffer Manager's fit admits for it.
  *
  * @param core The Core instance.
  * @param pb The PacketBuffer.
- * @return The longest PSDU the Buffer Manager's fit admits for it.
+ * @return The longest RSDU the Buffer Manager's fit admits for it.
  */
 uint32_t rstx_core_buffer_room(const struct rstx_core *core,
 			       const struct rstx_ral_packet_buffer *pb);
 
 /**
- * @brief The longest PSDU a PacketBuffer accepts on air.
+ * @brief The longest RSDU a PacketBuffer accepts on air.
  *
- * core_packet.c: the longest PSDU a PacketBuffer accepts on air, given
+ * core_packet.c: the longest RSDU a PacketBuffer accepts on air, given
  * the room it holds behind bufferSpaceMargin: that room, and where the
- * frame is protected no more than phyMaxPacketSize less the MIC the
- * frame carries behind the PSDU - what a reception's frame_timeout is
- * sized for.
+ * frame is protected no more than rsduMaxLength less the MIC the
+ * frame carries behind the RSDU - what the largest frame a CorePacket
+ * accepts is reckoned from.
  *
  * @param core The Core instance.
  * @param room The room the buffer holds behind bufferSpaceMargin.
- * @return The longest PSDU in octets.
+ * @return The longest RSDU in octets.
  */
-uint16_t rstx_core_rx_psdu_bound(const struct rstx_core *core, uint32_t room);
+uint16_t rstx_core_rx_rsdu_bound(const struct rstx_core *core, uint32_t room);
 
 /**
  * @brief Declare the partition of a reception into a CorePacket.
@@ -363,17 +408,19 @@ uint16_t rstx_core_rx_psdu_bound(const struct rstx_core *core, uint32_t room);
  * before its RAL_Rx_Schedule_Command: unsecured at the buffer behind
  * bufferSpaceMargin, or protected with the `hdr`-octet header its
  * frame_control describes authenticated and
- * `psdu_length = H + max_data_len + F`.
+ * `rsdu_length = H + max_data_len`.
  *
  * @param core The Core instance.
  * @param packet The CorePacket received into.
  * @param hdr `H`, the octets of the header its frame_control describes.
  * @param secured Set to whether the partition is protected.
+ * @param rsdu_length Set to the `rsdu_length` declared.
  * @return True where the RAL accepted the declaration.
  */
 bool rstx_core_regions_declare_rx(struct rstx_core *core,
 				  const struct rstx_core_packet *packet,
-				  uint16_t hdr, bool *secured);
+				  uint16_t hdr, bool *secured,
+				  uint16_t *rsdu_length);
 
 /**
  * @brief Build Core's thirteen-octet nonce.
@@ -471,36 +518,20 @@ static inline bool rstx_core_cap_take(struct rstx_core *core,
 }
 
 /**
- * @brief The entry at a logical position of the upcoming ring.
+ * @brief The entry at a logical position of the upcoming schedule.
  *
- * Entry at logical position idx (0 = head) of the upcoming ring.
+ * Entry at logical position idx (0 = head) of the upcoming schedule,
+ * the slot `up_order` names there. The one accessor of the schedule's
+ * order.
  *
  * @param core The Core instance.
- * @param idx The position, 0 being the head.
+ * @param idx The position, 0 being the head, below `up_count`.
  * @return The entry.
  */
 static inline struct rstx_core_entry *rstx_core_up_at(struct rstx_core *core,
 						      uint8_t idx)
 {
-	return &core->upcoming[(core->up_head + idx) % RSTX_CORE_UPCOMING_CAP];
-}
-
-/**
- * @brief `F`, the octets of frame check sequence the PSDU carries.
- *
- * `F`, the octets of frame check sequence the bound PHY's PSDU carries
- * as its last octets: the RAL computes them and no client supplies them,
- * so Core counts them in the `psdu_length` it declares for a
- * transmission and takes them out of the payload a reception delivers.
- * The RAL serves the width as `fcsLength`, which Core read through the
- * Configuration Service when it was initialised.
- *
- * @param core The Core instance.
- * @return The `fcsLength` Core read at initialisation.
- */
-static inline uint16_t rstx_core_psdu_fcs_len(const struct rstx_core *core)
-{
-	return core->fcs_len;
+	return &core->upcoming[core->up_order[idx]];
 }
 
 /**
@@ -609,42 +640,6 @@ static inline uint64_t rstx_core_sys_tick_ticks(const struct rstx_core *core)
 	       core->port->system_time_freq_hz;
 }
 
-/*
- * The difference, in radio ticks, at which the comparison that measures
- * a sleep moves what Core holds: one system tick, Core's own rounding of
- * the slept interval it converts, and the reading error the binding
- * declares (`sleep_reading_error_ticks`). Core converts to nearest
- * (rstx_core_sys_to_rad), so its rounding is half a radio tick where a
- * system tick is not a whole number of radio ticks and none where it
- * is - through an exact ratio, or through a frequency quotient the
- * system frequency divides - and the threshold is the least whole number
- * of radio ticks at or above the sum: an integer difference reaches that
- * exactly where it reaches the sum.
- */
-static inline int64_t
-/**
- * @brief The difference at which a measured sleep moves what Core holds.
- *
- * @param core The Core instance.
- * @return The threshold in radio ticks.
- */
-rstx_core_sleep_threshold_ticks(const struct rstx_core *core)
-{
-	uint64_t tick = core->rad_per_sys;
-
-	if (tick == 0u) {
-		uint64_t fs = core->port->system_time_freq_hz;
-		uint64_t r = core->radio_freq_hz;
-
-		if (r % fs == 0u) {
-			tick = r / fs;
-		} else {
-			tick = (2u * r + fs + 2u * fs - 1u) / (2u * fs); /* bare: round 2u */
-		}
-	}
-	return (int64_t)(tick + core->port->sleep_reading_error_ticks);
-}
-
 /**
  * @brief Convert a signed system-tick interval to radio ticks.
  *
@@ -703,7 +698,14 @@ static inline uint64_t rstx_core_age_radio(const struct rstx_core *core,
 /**
  * @brief Convert a signed radio-tick interval to system ticks.
  *
- * Signed radio-tick interval to system ticks, rounded to nearest.
+ * Signed radio-tick interval to system ticks, rounded to nearest, an
+ * exact half away from zero. That is the later tick for a TREF ahead of
+ * the pair it is expressed from, and rstx_core_tref_sys_at moves one
+ * behind it on, so every TREF ties to the later tick; the other users
+ * convert intervals to system-time hints - a target's period, a hold's
+ * release, a reception's instant - which name a tick within the
+ * conversion's two and report nothing, and keep the half away from
+ * zero.
  *
  * @param core The Core instance.
  * @param dradio The interval in radio ticks.
@@ -754,13 +756,59 @@ static inline rstx_ral_instant_t rstx_core_sys_tick_anchor(const struct rstx_cor
 }
 
 /**
+ * @brief The radio difference between two instants, in the period a
+ *        system-time distance names.
+ *
+ * The distance from @p from to @p to in radio ticks, taken in the
+ * wraparound period of the counter that lies nearest @p near_sys, a
+ * system-time distance Core holds for it within half a period: the
+ * distance converted at the nominal ratio, and the signed difference
+ * over the counter's width from @p from advanced by it to @p to. A
+ * signed difference alone places a distance of half a period or more
+ * in the wrong period. A counter of the full 64 bits has no other
+ * period an interval Core forms can reach, and a hint farther than a
+ * signed radio difference beside the half window can carry is one no
+ * instant Core holds lies at, so neither takes it.
+ *
+ * @param core The Core instance.
+ * @param from The radio instant the distance is taken from.
+ * @param to The radio instant the distance is taken to.
+ * @param near_sys The distance in system ticks, within half a
+ *        wraparound period of it.
+ * @return The distance in radio ticks.
+ */
+static inline int64_t rstx_core_radio_diff_near(const struct rstx_core *core,
+						rstx_ral_instant_t from,
+						rstx_ral_instant_t to,
+						int64_t near_sys)
+{
+	int64_t dnear = 0;
+
+	if (core->radio_tick_width < RSTX_CORE_INSTANT_BITS) {
+		int64_t reach = INT64_MAX - rstx_core_half_window(core);
+
+		/* Saturating: the exact ratio scaled as the quotient is. */
+		dnear = (core->rad_per_sys != 0) ?
+			rstx_core_scale_round(near_sys, core->rad_per_sys, 1u) :
+			rstx_core_sys_to_rad(core, near_sys);
+		if (dnear > reach || dnear < -reach) {
+			dnear = 0;
+		}
+	}
+	return dnear + rstx_ral_compute_diff(
+		rstx_core_mask_radio(core, from + (uint64_t)dnear),
+		to, core->radio_tick_width);
+}
+
+/**
  * @brief A radio instant expressed in system time from a correspondence pair.
  *
  * A radio instant expressed in system time from a correspondence pair
  * sampled at (sys_now, radio_now): the system time tick that contains
  * it where the binding declares an integer ratio, since that path has
  * a tick boundary to floor from, and the tick nearest the
- * extrapolation through the frequency quotient where it declares none.
+ * extrapolation through the frequency quotient where it declares none,
+ * the later of two where the extrapolation lies halfway between them.
  * Every TREF Core establishes from a radio instant is expressed this
  * way - by a synchronization, with the start of every timeframe
  * scheduled behind it, and at every timeframe transition - so the two
@@ -768,26 +816,63 @@ static inline rstx_ral_instant_t rstx_core_sys_tick_anchor(const struct rstx_cor
  * from the pair to it and never by an error carried from an earlier
  * timeframe.
  *
+ * A radio instant names one moment in every wraparound period of its
+ * counter, and the TREF it expresses is one of them: the previous
+ * timeframe's start advanced by its span, or the instant a reception
+ * gives. So the moment is taken in the period that lies nearest to
+ * @p near_sys, a system instant Core holds for that moment within half
+ * a period of it, and the pair corrects it inside that period; the pair
+ * alone would place an instant more than half a period from it in the
+ * wrong period. A counter of the full 64 bits has no other period an
+ * interval Core forms can reach, and a hint farther from the pair than
+ * a signed radio difference beside the half window can carry is one no
+ * TREF Core holds lies at, so neither takes it.
+ *
  * @param core The Core instance.
  * @param sys_now The system instant of the pair.
  * @param radio_now The radio instant of the pair.
  * @param tref_radio The radio instant expressed.
+ * @param near_sys A system instant within half a wraparound period of
+ *        the moment expressed.
  * @return The system instant.
  */
 static inline rstx_system_instant_t rstx_core_tref_sys_at(
 	const struct rstx_core *core, rstx_system_instant_t sys_now,
-	rstx_ral_instant_t radio_now, rstx_ral_instant_t tref_radio)
+	rstx_ral_instant_t radio_now, rstx_ral_instant_t tref_radio,
+	rstx_system_instant_t near_sys)
 {
-	int64_t dradio = rstx_ral_compute_diff(
-		rstx_core_sys_tick_anchor(core, sys_now, radio_now),
-		tref_radio, core->radio_tick_width);
+	rstx_ral_instant_t anchor = rstx_core_sys_tick_anchor(core, sys_now,
+							      radio_now);
+	int64_t dradio = rstx_core_radio_diff_near(core, anchor, tref_radio,
+				(int64_t)(near_sys - sys_now));
+
+	int64_t dsys;
 
 	if (core->rad_per_sys != 0) {
 		return sys_now + (rstx_system_instant_t)
 			rstx_core_floordiv(dradio, (int64_t)core->rad_per_sys);
 	}
-	return sys_now + (rstx_system_instant_t)rstx_core_rad_to_sys(core,
-								     dradio);
+	dsys = rstx_core_rad_to_sys(core, dradio);
+	/*
+	 * An instant exactly half a system time tick from the two nearest
+	 * ticks is expressed as the later one. The conversion rounds a half
+	 * away from the pair, which is the later tick for an instant after
+	 * the pair and the earlier one for an instant before it, so the
+	 * second is moved one tick on: the fraction is exactly a half where
+	 * the remainder of the distance, scaled to system ticks, is half the
+	 * radio frequency.
+	 */
+	if (dradio < 0) {
+		uint64_t mag = -(uint64_t)dradio;
+		uint64_t rem = ((mag % core->radio_freq_hz) *
+				core->port->system_time_freq_hz) %
+			       core->radio_freq_hz;
+
+		if (2u * rem == core->radio_freq_hz) { /* bare: round 2u */
+			dsys += 1;
+		}
+	}
+	return sys_now + (rstx_system_instant_t)dsys;
 }
 
 /**
@@ -818,6 +903,8 @@ static inline int rstx_core_status_ret(enum rstx_core_status status)
 	case RSTX_CORE_ERROR_ACTIVE_COMMAND_NOT_FOUND:
 	case RSTX_CORE_ERROR_PACKET_NOT_FOUND:
 		return -ENOENT;
+	case RSTX_CORE_ERROR_ACTIVE_COMMAND_CLOSED:
+		return -EALREADY;
 	case RSTX_CORE_ERROR_TREF_NOT_SET:
 	case RSTX_CORE_ERROR_NO_TIMEFRAME:
 	case RSTX_CORE_ERROR_NOT_ALLOWED:

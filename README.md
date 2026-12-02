@@ -16,7 +16,7 @@ revisions below. Their text is not redistributed here.
   overview, the primitives model and the glossary, from the Radio
   Abstraction Layer working group's repository
   (`openstx/wg-radio-abstraction-layer`), branch `develop` at
-  `c04290e` (2026-10-05).
+  `9141c76` (2026-11-26).
 - **Protocol.** The Common Protocol Behavior section of the Protocol
   layer draft - the ASC procedure and the termination rules every
   protocol is held to - from the Protocol working group's repository
