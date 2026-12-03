@@ -69,6 +69,27 @@ Per-record arithmetic, all of it modulo 2^32:
     rather than names; a nibble this decoder does not know is not a
     corrupt block and reads as its number.
 
+Consoles older than SCAN_STALE_CODE. A firmware that predates code 12
+wrote a scan window whose frame the node declined as RD (STALE_CODE),
+the code of a declined reception in a flood slot, which a reader placing
+records on the network's clock would take for a timeframe. `decode_block`
+reads such a console as the firmware that writes code 12 would have
+written it, by `reading()`, and the record says which it was: a scan
+window's record is one slot, the rest of the layout's width written
+idle, while a flood frame whose slot 0 declined a reception never ends
+there - the node has spent none of its transmission budget, so the flood
+requests slot 1 and the record carries what that slot did, or X where
+the request was refused, and a stop drops the frame unrecorded. So with
+two or more slots per record, RD followed by idle slots alone is a
+declined scan window and reads SD; RD followed by anything else is a
+flood frame and stays RD. With one slot per record the record is the
+code alone and nothing in it, its block or its console tells the two
+apart, since a console names no firmware: such a record is read as
+written and `undecidable()` says so, and the tools count it apart and
+place it nowhere - a flood frame a current firmware recorded at one
+slot per record included, which is what a console naming no firmware
+costs.
+
 Corruption. A block that does not parse - shorter than its own header,
 a wrong version, an impossible slot count, or an end reached inside a
 record - is dropped whole and counted, never half-decoded into records
@@ -78,7 +99,9 @@ The two golden vectors that pin all of this are in `selftest()`, which
 `slotview.py --selftest` runs: hand-built octets in the format above
 rather than a capture, so they check a decoder against the FORMAT and a
 reimplementation can check itself against them without a board. Only a
-console from a real image checks a decoder against the encoder.
+console from a real image checks a decoder against the encoder, and two
+blocks of real consoles, one older than SCAN_STALE_CODE and one that
+writes it, hold `reading()` to what the two firmwares put on a console.
 """
 
 import base64
@@ -140,6 +163,8 @@ SCAN_REFUSED_CODE = 11
 # protocol's: no timeframe counter, or a payload of another length. The
 # node did not join and stays scanning, and the record carries the
 # counter it already held. Like SCAN_IDLE_CODE it is a scan cycle rather
+# than a network timeframe. A console older than this code wrote it as
+# STALE_CODE, and `reading()` restores it.
 SCAN_STALE_CODE = 12
 # The discovery window that heard nothing. It, SCAN_REFUSED_CODE and
 # SCAN_STALE_CODE are the record kinds that are not a network timeframe: a scanning node's
@@ -150,6 +175,40 @@ SCAN_STALE_CODE = 12
 SCAN_IDLE_CODE = 8
 
 RE_TRC = re.compile(r"\btrc ([A-Za-z0-9+/=]+)")
+
+
+def reading(slots):
+    """A record as a firmware that writes SCAN_STALE_CODE would have
+    written it.
+
+    A firmware older than code 12 wrote a declined scan window as
+    STALE_CODE in slot 0. With two or more slots per record that record
+    is recognised by the rest of it being idle, which no flood frame's
+    is where slot 0 declined a reception: the node transmitted nothing
+    in slot 0, so none of its budget of at least one transmission is
+    spent, the flood requests slot 1 and the record carries its outcome
+    or the refusal of its request, and a stop drops an incomplete frame
+    rather than recording it. Every other record is returned as it was
+    written, a one-slot record included (`undecidable`).
+    """
+    if len(slots) >= 2 and slots[0] == STALE_CODE and not any(slots[1:]):
+        return bytes([SCAN_STALE_CODE]) + slots[1:]
+    return slots
+
+
+def undecidable(slots):
+    """Whether a record may be a declined scan window or a flood frame
+    whose one reception was declined, and nothing says which.
+
+    Only at one slot per record: there a firmware older than
+    SCAN_STALE_CODE wrote both as STALE_CODE alone, and a console does not
+    say which firmware wrote it. Such a record is not placed on the
+    network's clock, as a scan window is not, and is not counted as a
+    scan window either: a reader counts it apart. A current firmware's
+    one-slot record of a declined flood reception is among them, since
+    nothing in a console says which firmware wrote it.
+    """
+    return len(slots) == 1 and slots[0] == STALE_CODE
 
 
 def first_rx_slot(slots):
@@ -179,6 +238,9 @@ def received(slots):
 
 def decode_block(blob):
     """One base64-decoded block -> [(index, counter, [outcome per slot])].
+
+    Each record's outcomes are returned through `reading()`, so a console
+    older than SCAN_STALE_CODE reads as a current one.
 
     Raises ValueError on anything it cannot read: a truncated or
     corrupted block is dropped with a count rather than half-decoded
@@ -225,7 +287,7 @@ def decode_block(blob):
         # bytes, not a list of ints: a 48-node half-hour run decodes to
         # some 2.8 million records, where the difference is hundreds of
         # megabytes.
-        out.append((index, counter, bytes(slots[:nslots])))
+        out.append((index, counter, reading(bytes(slots[:nslots]))))
         index = (index + 1) & 0xFFFFFFFF
     return out
 
@@ -311,6 +373,40 @@ def selftest():
     # Every code the firmware writes has a label; 12 is the last.
     assert [c for c, *_ in OUTCOMES] == list(range(13))
     assert not received(bytes([4, 1, 4, 1]))
+
+    # A console written before SCAN_STALE_CODE existed. Two boards, a
+    # follower of that firmware and a timesync node whose payload was one
+    # octet short, so the follower declined every frame it caught: the
+    # block below is that follower's first, 25 records of 12 slots, every
+    # window that caught a frame written RD in slot 0 and idle after it,
+    # one that caught nothing written S. The same pair with a follower
+    # that writes SCAN_STALE_CODE wrote the second block. The old one
+    # reads like the new one: each declined window is a scan window, and
+    # none is a flood frame whose first reception was declined.
+    old = decode_block(base64.b64decode(
+        "AQwZAAAAAAAAAAAAAAoAAAAAAAAKAAAAAAAACgAAAAAAAAoAAAAAAAAKAAAAAAAACgAA"
+        "AAAAAAoAAAAAAAAKAAAAAAAACgAAAAAAAAoAAAAAAAAKAAAAAAAACgAAAAAAAAoAAAAA"
+        "AAAKAAAAAAAACgAAAAAAAAgAAAAAAAAKAAAAAAAACgAAAAAAAAoAAAAAAAAKAAAAAAAA"
+        "CgAAAAAAAAoAAAAAAAAKAAAAAAAACgAAAAAAAAoAAAAAAA=="))
+    new = decode_block(base64.b64decode(
+        "AQwZAAAAAAAAAAAAAAwAAAAAAAAMAAAAAAAADAAAAAAAAAwAAAAAAAAMAAAAAAAACAAA"
+        "AAAAAAwAAAAAAAAMAAAAAAAADAAAAAAAAAwAAAAAAAAMAAAAAAAADAAAAAAAAAwAAAAA"
+        "AAAMAAAAAAAADAAAAAAAAAwAAAAAAAAMAAAAAAAADAAAAAAAAAwAAAAAAAAMAAAAAAAA"
+        "DAAAAAAAAAwAAAAAAAAMAAAAAAAADAAAAAAAAAwAAAAAAA=="))
+    assert [s[0] for _i, _c, s in old] == \
+        [SCAN_STALE_CODE] * 15 + [SCAN_IDLE_CODE] + [SCAN_STALE_CODE] * 9, old
+    assert {s for _i, _c, s in old} == {s for _i, _c, s in new}, (old, new)
+    # A flood frame never ends idle after its first slot: in it, as in
+    # every real record, a declined reception in slot 0 is followed by
+    # what slot 1 did, and it stays RD.
+    assert reading(bytes([10, 4, 4, 1])) == bytes([10, 4, 4, 1])
+    assert reading(bytes([10, 7, 0, 0])) == bytes([10, 7, 0, 0])
+    assert reading(bytes([10, 0, 0, 0])) == bytes([12, 0, 0, 0])
+    # At one slot per record nothing tells the two apart: the record is
+    # read as it was written and said to be undecidable.
+    assert reading(bytes([10])) == bytes([10]) and undecidable(bytes([10]))
+    assert not undecidable(bytes([12])) and \
+        not undecidable(bytes([10, 4])) and not undecidable(bytes([4]))
 
 
 if __name__ == "__main__":

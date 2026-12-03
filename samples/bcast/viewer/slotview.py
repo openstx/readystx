@@ -37,7 +37,7 @@ import zipfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from rstx_trace import (OUTCOMES, RX_CODES, SCAN_IDLE_CODE,  # noqa: E402
                         SCAN_REFUSED_CODE, SCAN_STALE_CODE, selftest,
-                        trace_blocks)
+                        trace_blocks, undecidable)
 
 
 def scan_idle(slots):
@@ -142,7 +142,10 @@ class Node:
         so is every flood frame, which is one timeframe whether or not
         anything arrived in it. What the dropped ones say is how many
         windows a node opened before it joined, which the caller
-        reports as a count.
+        reports as a count. A record that may be either - a declined
+        reception at one slot per record, from a firmware older than
+        SCAN_STALE_CODE (rstx_trace.undecidable) - is dropped too and
+        counted apart.
         """
         anchor = None
         prev = None
@@ -156,7 +159,7 @@ class Node:
         i0, e0 = anchor
         return {e0 + (index - i0): slots
                 for index, _counter, slots in self.by_index
-                if not scan_idle(slots)}
+                if not scan_idle(slots) and not undecidable(slots)}
 
     def scan_idle_records(self):
         """Discovery windows this node opened and did not join in.
@@ -164,6 +167,12 @@ class Node:
         The records epochs() drops, counted so the page can say so.
         """
         return sum(1 for _i, _c, slots in self.by_index if scan_idle(slots))
+
+    def undecidable_records(self):
+        """Records that may be a scan window or a flood frame, which
+        epochs() drops and the page reports as a count."""
+        return sum(1 for _i, _c, slots in self.by_index
+                   if undecidable(slots))
 
     def feed(self, text):
         for line in text.splitlines():
@@ -298,6 +307,33 @@ def epochs_selftest():
     # A node that never received has no anchor and reports none.
     assert node([(0, [8, 0, 0]), (0, [8, 0, 0])]).epochs() == {}
 
+    # A follower of a firmware that wrote a declined scan window as RD,
+    # from two blocks of one real console: its first, 25 windows that
+    # declined a timesync node's frames of another length or caught
+    # nothing, and the block it joined in once its own network's
+    # timesync node was on air (index 941, counter 0). Only the join and
+    # the flood frames after it are placed; the declined windows are scan
+    # cycles, counted with the rest.
+    rn = Node("t")
+    rn.feed("trc AQwZAAAAAAAAAAAAAAoAAAAAAAAKAAAAAAAACgAAAAAAAAoAAAAAAAAKAAAAAA"
+            "AACgAAAAAAAAoAAAAAAAAKAAAAAAAACgAAAAAAAAoAAAAAAAAKAAAAAAAACgAAAAAA"
+            "AAoAAAAAAAAKAAAAAAAACgAAAAAAAAgAAAAAAAAKAAAAAAAACgAAAAAAAAoAAAAAAA"
+            "AKAAAAAAAACgAAAAAAAAoAAAAAAAAKAAAAAAAACgAAAAAAAAoAAAAAAA==\n"
+            "trc AQwZAJ0DAAAAAAAAAAgAAAAAAAAIAAAAAAAACAAAAAAAAAgAAAAAAAAIAAAAAA"
+            "AACAAAAAAAAAgAAAAAAAAIAAAAAAAACAAAAAAAAAgAAAAAAAAIAAAAAAAACAAAAAAA"
+            "AAgAAAAAAAAIAAAAAAAACAAAAAAAAAgAAAAAAAAJAAAAAAABExISEhISARMSEhISEg"
+            "ETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEg==\n")
+    assert sorted(rn.epochs()) == list(range(9)), sorted(rn.epochs())
+    assert rn.scan_idle_records() == 41, rn.scan_idle_records()
+
+    # At one slot per record a declined reception may be either, so it
+    # is neither placed nor counted as a scan window: it is counted
+    # apart, as undecidable.
+    one = node([(0, [8]), (0, [10]), (14, [9]), (15, [3]), (15, [10]),
+                (17, [2])])
+    assert sorted(one.epochs()) == [14, 15, 17], sorted(one.epochs())
+    assert one.scan_idle_records() == 1 and one.undecidable_records() == 2
+
     # A directory of recorded consoles, as `slotlive.py --record` writes
     # them, is read as a testbed's directory is.
     here = os.path.dirname(os.path.abspath(__file__))
@@ -355,6 +391,13 @@ def build_payload(nodes, count, start):
               "counted, not drawn: a scan cycle is a timeframe plus the scan step, "
               "so those records are not network timeframes"
               % scanning)
+    unsure = sum(n.undecidable_records() for n in traced)
+    if unsure:
+        print("  %d record(s) of one slot declined a reception and are "
+              "counted, not drawn: a firmware older than code 12 (SD) "
+              "wrote a declined scan window and a declined flood reception "
+              "alike, and at one slot per record nothing tells them apart"
+              % unsure)
     allepochs = sorted({e for r in rows.values() for e in r})
     if not allepochs:
         die("trace records decoded, but no node ever received: without "

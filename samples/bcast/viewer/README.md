@@ -88,6 +88,14 @@ sends. A node that has heard nothing yet has no row, and scan windows
 in which the node did not join (`S`, `SR`, `SD`) are counted rather than
 drawn, since a scan cycle is longer than a timeframe.
 
+A console from a firmware older than `SD` wrote a declined scan window
+as `RD` in its first slot, and is read as a current one: a scan window
+records one slot and leaves the rest of the timeframe's slots blank,
+while a flood timeframe that declined a reception in its first slot
+always records what its second slot did, so `RD` with nothing after it
+reads as `SD`. With one slot per timeframe nothing tells the two apart,
+and such a record is counted as undecidable rather than drawn.
+
 The header line describes the run:
 
     3 nodes, 600 epochs, flood 12/6, channel 36,
