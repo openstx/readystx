@@ -62,6 +62,10 @@ RE_LOGNAME = re.compile(r"(?:log_?|[-_])(\d+)\.(?:txt|log)$")
 # Case-insensitive: the banner is "ReadySTX bcast", and a console from an
 # older image spells it in lower case.
 RE_ROLE = re.compile(r"readystx bcast, role: (\w+)", re.I)
+# What an image built without the protocol's diagnostics
+# (CONFIG_READYSTX_BCAST_DIAG) prints where a bench image prints its
+# counters; such an image has no trace to give.
+NO_DIAG = "diagnostics not built"
 RE_CHANNEL = re.compile(r"channel (\d+)")
 # The phyTxPower a node wrote, which is an upper bound and not the power
 # itself: the radio transmits at the part's highest TXPOWER level not
@@ -71,7 +75,14 @@ RE_CHANNEL = re.compile(r"channel (\d+)")
 RE_POWER = re.compile(r"tx power (-?\d+) dBm")
 RE_FLOOD = re.compile(r"flood: (\d+) slots, (\d+) tx per node")
 RE_TRACECFG = re.compile(r"trace v(\d+): (\d+) slots per record")
-RE_STALL = re.compile(r"STALLED after (\d+) rearms")
+# A run that terminated early on a command Core refused: the sample's
+# "terminated early (command refused); starting again", an older image's
+# line naming no cause, and the "STALLED after N rearms" an older image
+# printed for a node that stopped scheduling, which the committed consoles
+# carry. "terminated early (budget spent)" is the end of an interval whose
+# last flood spent its budget with actions left, and is not flagged.
+RE_EARLY = re.compile(r"terminated early(?: \(command refused\))?; starting again|"
+                      r"STALLED after \d+ rearms")
 
 
 def die(msg):
@@ -91,7 +102,10 @@ class Node:
         self.by_index = []      # (index, counter, slots) in log order
         self.blocks = 0
         self.bad_blocks = 0
-        self.stalled = False
+        self.ended_early = False
+        # An image built without the protocol's diagnostics, which has
+        # no trace to give.
+        self.nodiag = False
 
     def hop(self):
         """The slot this node usually receives in, which is its distance.
@@ -114,7 +128,7 @@ class Node:
             return None
         return max(seen, key=lambda k: seen[k])
 
-    def epochs(self):
+    def timeframes(self):
         """Records keyed by the network's timeframe, not by the node's.
 
         The beacon counter is the only network-wide clock, and a node
@@ -128,7 +142,7 @@ class Node:
         The anchor is the first record whose counter is FRESH - the
         first that changed, which is a reception - and every record kept
         is placed at its own distance from it. A node that never
-        received has no anchor and no epoch, and reports none rather
+        received has no anchor and no timeframe, and reports none rather
         than a made-up one.
 
         One record kind is dropped rather than placed: a discovery
@@ -164,18 +178,20 @@ class Node:
     def scan_idle_records(self):
         """Discovery windows this node opened and did not join in.
 
-        The records epochs() drops, counted so the page can say so.
+        The records timeframes() drops, counted so the page can say so.
         """
         return sum(1 for _i, _c, slots in self.by_index if scan_idle(slots))
 
     def undecidable_records(self):
         """Records that may be a scan window or a flood frame, which
-        epochs() drops and the page reports as a count."""
+        timeframes() drops and the page reports as a count."""
         return sum(1 for _i, _c, slots in self.by_index
                    if undecidable(slots))
 
     def feed(self, text):
         for line in text.splitlines():
+            if NO_DIAG in line:
+                self.nodiag = True
             m = RE_ROLE.search(line)
             if m:
                 self.role = m.group(1)
@@ -192,8 +208,8 @@ class Node:
                 m = RE_POWER.search(line)
                 if m:
                     self.power = int(m.group(1))
-            if RE_STALL.search(line):
-                self.stalled = True
+            if RE_EARLY.search(line):
+                self.ended_early = True
 
         for records in trace_blocks(text):
             self.blocks += 1
@@ -254,7 +270,7 @@ def node_key(n):
     return (int(n.node) if n.node.isdigit() else 1 << 30, n.name)
 
 
-def epochs_selftest():
+def timeframes_selftest():
     """Check the placement rule, which the decoder's selftest cannot.
 
     rstx_trace.selftest() checks the block FORMAT. What places a record
@@ -273,39 +289,39 @@ def epochs_selftest():
     # all, because they are not timeframes.
     fl = node([(0, [8, 0, 0]), (0, [8, 0, 0]), (14, [9, 0, 0]),
                (15, [3, 1, 4]), (16, [4, 4, 4])])
-    assert sorted(fl.epochs()) == [14, 15, 16], sorted(fl.epochs())
+    assert sorted(fl.timeframes()) == [14, 15, 16], sorted(fl.timeframes())
     assert fl.scan_idle_records() == 2
 
     # A window whose sync was refused is a scan cycle too, carrying the
     # counter the node already held: counted, not placed.
     sr = node([(0, [8, 0, 0]), (0, [11, 0, 0]), (14, [9, 0, 0]),
                (15, [3, 1, 4])])
-    assert sorted(sr.epochs()) == [14, 15], sorted(sr.epochs())
+    assert sorted(sr.timeframes()) == [14, 15], sorted(sr.timeframes())
     assert sr.scan_idle_records() == 2
 
-    # So is a window whose frame the node declined (no counter, or a
-    # payload of another length).
+    # So is a window whose frame the node declined (a payload of
+    # another length).
     sd = node([(0, [12, 0, 0]), (0, [8, 0, 0]), (14, [9, 0, 0]),
                (15, [3, 1, 4])])
-    assert sorted(sd.epochs()) == [14, 15], sorted(sd.epochs())
+    assert sorted(sd.timeframes()) == [14, 15], sorted(sd.timeframes())
     assert sd.scan_idle_records() == 2
 
     # A node that joined in its FIRST window keeps that window: its
     # counter is the beacon it heard, so the record before the anchor is
     # placed exactly rather than dropped.
     j = node([(14, [9, 0, 0]), (15, [3, 1, 4])])
-    assert sorted(j.epochs()) == [14, 15], sorted(j.epochs())
+    assert sorted(j.timeframes()) == [14, 15], sorted(j.timeframes())
     assert j.scan_idle_records() == 0
 
     # A timesync node never scans, so every record it makes is a
     # timeframe - including the ones it spent beaconing into an empty
     # room before anything answered.
     ts = node([(7, [1, 4, 4]), (8, [1, 4, 4]), (9, [1, 2, 1])])
-    assert sorted(ts.epochs()) == [7, 8, 9], sorted(ts.epochs())
+    assert sorted(ts.timeframes()) == [7, 8, 9], sorted(ts.timeframes())
     assert ts.scan_idle_records() == 0
 
     # A node that never received has no anchor and reports none.
-    assert node([(0, [8, 0, 0]), (0, [8, 0, 0])]).epochs() == {}
+    assert node([(0, [8, 0, 0]), (0, [8, 0, 0])]).timeframes() == {}
 
     # A follower of a firmware that wrote a declined scan window as RD,
     # from two blocks of one real console: its first, 25 windows that
@@ -323,7 +339,7 @@ def epochs_selftest():
             "AACAAAAAAAAAgAAAAAAAAIAAAAAAAACAAAAAAAAAgAAAAAAAAIAAAAAAAACAAAAAAA"
             "AAgAAAAAAAAIAAAAAAAACAAAAAAAAAgAAAAAAAAJAAAAAAABExISEhISARMSEhISEg"
             "ETEhISEhIBExISEhISARMSEhISEgETEhISEhIBExISEhISARMSEhISEg==\n")
-    assert sorted(rn.epochs()) == list(range(9)), sorted(rn.epochs())
+    assert sorted(rn.timeframes()) == list(range(9)), sorted(rn.timeframes())
     assert rn.scan_idle_records() == 41, rn.scan_idle_records()
 
     # At one slot per record a declined reception may be either, so it
@@ -331,7 +347,7 @@ def epochs_selftest():
     # apart, as undecidable.
     one = node([(0, [8]), (0, [10]), (14, [9]), (15, [3]), (15, [10]),
                 (17, [2])])
-    assert sorted(one.epochs()) == [14, 15, 17], sorted(one.epochs())
+    assert sorted(one.timeframes()) == [14, 15, 17], sorted(one.timeframes())
     assert one.scan_idle_records() == 1 and one.undecidable_records() == 2
 
     # A directory of recorded consoles, as `slotlive.py --record` writes
@@ -353,7 +369,10 @@ def build_payload(nodes, count, start):
     if not traced:
         die("no trace records in any log. An image built without "
             "samples/bcast/trace.conf logs no `trc` lines, and this tool "
-            "has nothing to draw from the report lines alone.")
+            "has nothing to draw from the report lines alone%s."
+            % ("; one is an image built without CONFIG_READYSTX_BCAST_DIAG, "
+               "which has no trace to give" if any(n.nodiag for n in nodes)
+               else ""))
     # Keyed by the node id, which is scraped from the file NAME. Two
     # inputs that use the same numbering - two job archives, two
     # directories of desk logs - would collapse here while the node
@@ -370,9 +389,9 @@ def build_payload(nodes, count, start):
             "cannot tell them apart. Draw one run at a time."
             % "; ".join("%s (%s)" % (k, ", ".join(sorted(v)))
                         for k, v in sorted(dup.items())))
-    rows = {n.node: n.epochs() for n in traced}
+    rows = {n.node: n.timeframes() for n in traced}
     # A node needs one reception to be placed on the network's clock
-    # (epochs()), so a node that listened all run and heard nothing has
+    # (timeframes()), so a node that listened all run and heard nothing has
     # records and no row. That is the honest answer rather than a
     # made-up anchor, but it must be SAID: an empty row on the page and
     # a node absent from it look the same to a reader.
@@ -398,8 +417,8 @@ def build_payload(nodes, count, start):
               "wrote a declined scan window and a declined flood reception "
               "alike, and at one slot per record nothing tells them apart"
               % unsure)
-    allepochs = sorted({e for r in rows.values() for e in r})
-    if not allepochs:
+    alltimeframes = sorted({e for r in rows.values() for e in r})
+    if not alltimeframes:
         die("trace records decoded, but no node ever received: without "
             "one reception there is no beacon counter to place a "
             "timeframe on the network's clock.")
@@ -408,29 +427,29 @@ def build_payload(nodes, count, start):
     # window starts a little before the first node joins unless asked
     # for another instant.
     if start is None:
-        joined = [e for e in allepochs
+        joined = [e for e in alltimeframes
                   if any(3 in rows[n][e] or 9 in rows[n][e]
                          for n in rows if e in rows[n])]
-        start = joined[0] - 2 if joined else allepochs[0]
-    begin = next((i for i, e in enumerate(allepochs) if e >= start), 0)
-    epochs = allepochs[begin:begin + count]
+        start = joined[0] - 2 if joined else alltimeframes[0]
+    begin = next((i for i, e in enumerate(alltimeframes) if e >= start), 0)
+    timeframes = alltimeframes[begin:begin + count]
     slots = max(len(s) for n in traced for _, _, s in n.by_index)
-    return page_payload(traced, rows, epochs, len(allepochs), slots)
+    return page_payload(traced, rows, timeframes, len(alltimeframes), slots)
 
 
-def page_payload(traced, rows, epochs, total, slots):
-    """The dict the page reads, for the timeframes `epochs` of `total`.
+def page_payload(traced, rows, timeframes, total, slots):
+    """The dict the page reads, for the timeframes `timeframes` of `total`.
 
     `rows` maps each node id to its records keyed by timeframe
-    (Node.epochs()); only the timeframes in `epochs` are carried.
+    (Node.timeframes()); only the timeframes in `timeframes` are carried.
     slotlive.py builds the same dict from consoles it is still
     reading, so the two pages draw from one shape.
     """
-    rows = {node: {e: r[e] for e in epochs if e in r} for node, r in rows.items()}
+    rows = {node: {e: r[e] for e in timeframes if e in r} for node, r in rows.items()}
     return {
-        "epochs": epochs,
-        "total_epochs": total,
-        "dropped": total - len(epochs),
+        "timeframes": timeframes,
+        "total_timeframes": total,
+        "dropped": total - len(timeframes),
         "slots": slots,
         "outcomes": [{"code": c, "label": l, "name": t, "colour": col}
                      for c, l, t, col in OUTCOMES],
@@ -442,7 +461,7 @@ def page_payload(traced, rows, epochs, total, slots):
             "power": n.power,
             "blocks": n.blocks,
             "bad": n.bad_blocks,
-            "stalled": n.stalled,
+            "ended_early": n.ended_early,
             "hop": n.hop(),
             "frames": len(n.by_index),
             "rows": {str(e): list(s) for e, s in rows[n.node].items()},
@@ -494,15 +513,15 @@ PAGE = """<!doctype html>
 </header>
 <main>
  <aside>
-  <div><b>Epoch</b> <span id="epochlabel"></span></div>
-  <input type="range" id="epoch" min="0" value="0">
+  <div><b>Timeframe</b> <span id="timeframelabel"></span></div>
+  <input type="range" id="timeframe" min="0" value="0">
   <div style="margin:4px 0">Timeframes shown
     <select id="span">
       <option>1</option><option selected>6</option>
       <option>12</option><option>24</option></select></div>
   <div style="margin:4px 0 12px">
     <button id="prev">&larr;</button> <button id="next">&rarr;</button>
-    <button id="firstjoin" title="first epoch in which any node joins">
+    <button id="firstjoin" title="first timeframe in which any node joins">
       first join</button>
     <button id="order" title="order rows by measured hop count, or by node id">
       order: hop</button>
@@ -520,13 +539,13 @@ const DATA = __DATA__;
 const OUT = {};
 DATA.outcomes.forEach(o => OUT[o.code] = o);
 const off = new Set();
-let epochIdx = 0;
+let timeframeIdx = 0;
 let byHop = true;
 
 function fmtCfg() {
   const n = DATA.nodes.find(x => x.flood) || DATA.nodes[0];
   const bad = DATA.nodes.reduce((a, x) => a + x.bad, 0);
-  let s = DATA.nodes.length + " nodes, " + DATA.epochs.length + " epochs";
+  let s = DATA.nodes.length + " nodes, " + DATA.timeframes.length + " timeframes";
   if (n && n.flood) s += ", flood " + n.flood[0] + "/" + n.flood[1];
   if (n && n.channel !== null) s += ", channel " + n.channel;
   /* Power is a per-node setting (a desk runs its followers apart), so
@@ -568,7 +587,7 @@ function drawFilter() {
     (off.has(n.id) ? "" : " checked") + "> " + n.id +
     (n.role === "timesync" ? " (TS)" : n.hop === null ? "" :
      ' <span style="color:#888">hop ' + n.hop + "</span>") +
-    (n.stalled ? ' <span class="warn">stalled</span>' : "") +
+    (n.ended_early ? ' <span class="warn">ended early</span>' : "") +
     "</label>").join("");
   document.querySelectorAll("#filter input").forEach(cb =>
     cb.onchange = () => {
@@ -596,11 +615,11 @@ function draw() {
   const shown = DATA.nodes.filter(n => !off.has(n.id));
   shown.sort(byHop ? (a, b) => hopKey(a) - hopKey(b) || cmpId(a, b)
                    : cmpId);
-  const first = DATA.epochs[epochIdx];
-  const window = DATA.epochs.slice(epochIdx, epochIdx + span);
-  document.getElementById("epochlabel").textContent =
+  const first = DATA.timeframes[timeframeIdx];
+  const window = DATA.timeframes.slice(timeframeIdx, timeframeIdx + span);
+  document.getElementById("timeframelabel").textContent =
     first + (span > 1 ? " .. " + window[window.length - 1] : "") +
-    "  (of " + DATA.epochs.length + ")";
+    "  (of " + DATA.timeframes.length + ")";
   document.getElementById("shown").textContent =
     shown.length + "/" + DATA.nodes.length;
   /* One timeframe is a group of slot columns, and consecutive
@@ -641,26 +660,26 @@ function draw() {
   document.getElementById("grid").innerHTML = h + "</tbody></table>";
 }
 
-function setEpoch(i) {
-  epochIdx = Math.max(0, Math.min(DATA.epochs.length - 1, i));
-  document.getElementById("epoch").value = epochIdx;
+function setTimeframe(i) {
+  timeframeIdx = Math.max(0, Math.min(DATA.timeframes.length - 1, i));
+  document.getElementById("timeframe").value = timeframeIdx;
   draw();
 }
 
 document.getElementById("cfg").innerHTML = fmtCfg();
 drawLegend();
 drawFilter();
-const slider = document.getElementById("epoch");
-slider.max = DATA.epochs.length - 1;
-slider.oninput = () => setEpoch(+slider.value);
+const slider = document.getElementById("timeframe");
+slider.max = DATA.timeframes.length - 1;
+slider.oninput = () => setTimeframe(+slider.value);
 document.getElementById("span").onchange = draw;
 document.getElementById("order").onclick = (e) => {
   byHop = !byHop;
   e.target.textContent = "order: " + (byHop ? "hop" : "node");
   draw();
 };
-document.getElementById("prev").onclick = () => setEpoch(epochIdx - 1);
-document.getElementById("next").onclick = () => setEpoch(epochIdx + 1);
+document.getElementById("prev").onclick = () => setTimeframe(timeframeIdx - 1);
+document.getElementById("next").onclick = () => setTimeframe(timeframeIdx + 1);
 document.getElementById("all").onclick =
   () => { off.clear(); drawFilter(); draw(); };
 document.getElementById("none").onclick =
@@ -670,15 +689,15 @@ document.getElementById("invert").onclick = () => {
   drawFilter(); draw();
 };
 /* The formation of the network is the first thing worth looking at, so
-   land on the first epoch in which anyone joins rather than on epoch 0. */
+   land on the first timeframe in which anyone joins rather than on timeframe 0. */
 document.getElementById("firstjoin").onclick = () => {
-  for (let i = 0; i < DATA.epochs.length; i++) {
-    const e = DATA.epochs[i];
+  for (let i = 0; i < DATA.timeframes.length; i++) {
+    const e = DATA.timeframes[i];
     if (DATA.nodes.some(n => (n.rows[e] || []).some(c => c === 3 || c === 9)))
-      { setEpoch(i); return; }
+      { setTimeframe(i); return; }
   }
 };
-setEpoch(0);
+setTimeframe(0);
 document.getElementById("firstjoin").click();
 </script></body></html>
 """
@@ -696,7 +715,7 @@ def main():
                         "opens it; what is left out is reported, never "
                         "silently dropped")
     p.add_argument("--from", dest="start", type=int, default=None,
-                   metavar="EPOCH",
+                   metavar="TIMEFRAME",
                    help="timeframe to start at (default: just before the "
                         "first node joins)")
     p.add_argument("--selftest", action="store_true",
@@ -705,7 +724,7 @@ def main():
 
     if args.selftest:
         selftest()
-        epochs_selftest()
+        timeframes_selftest()
         print("selftest ok")
         return
     if not args.inputs:
@@ -724,8 +743,8 @@ def main():
     print("%s: %d nodes, %d slots per timeframe" % (args.out, len(traced),
                                                     payload["slots"]))
     print("  timeframes %d-%d of %d decoded%s"
-          % (payload["epochs"][0], payload["epochs"][-1],
-             payload["total_epochs"],
+          % (payload["timeframes"][0], payload["timeframes"][-1],
+             payload["total_timeframes"],
              "; %d NOT rendered, use --from/--count to reach them"
              % payload["dropped"] if payload["dropped"] else ""))
     print("  frames decoded %d, blocks %d%s"

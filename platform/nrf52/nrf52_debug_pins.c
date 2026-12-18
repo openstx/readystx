@@ -44,17 +44,18 @@
  *           correction is the bound PHY's own.
  *   txen    toggle when COMPARE[SCHEDULE] fires TASKS_TXEN.
  *   rxen    toggle when COMPARE[SCHEDULE] fires TASKS_RXEN.
- *   bcmatch toggle on EVENTS_BCMATCH, the RSDU trigger edge.
- *           Optional: without a pin of its own it shares txen, which
- *           is safe because the two cannot occur in one operation -
- *           the schedule compare drives TASKS_TXEN only on a transmit,
- *           the bit counter matches only during a receive that
- *           requested trigger indexes - and rxen tells a capture which
- *           kind of operation it is looking at. The second half of that
- *           is the port's doing rather than the hardware's: the bit
- *           counter runs on every operation, and what keeps it from
- *           matching is a compare parked out of reach whenever no index
- *           is armed, in the static configuration as well as at
+ *   bcmatch toggle on EVENTS_BCMATCH, the RSDU trigger edge of a
+ *           receive and the missed commit deadline of a transmit.
+ *           Optional: without a pin of its own it shares txen. A
+ *           receive never fires TASKS_TXEN, and a transmit matches the
+ *           bit counter only where it reaches an octet not committed
+ *           in time, which stops the radio: such a transmit toggles
+ *           the pin twice, at its arm and at the missed deadline. rxen
+ *           tells a capture which kind of operation it is looking at.
+ *           The bit counter runs on every operation, and what keeps it
+ *           from matching otherwise is the port parking its compare out
+ *           of reach whenever no index is armed and no transmit deadline
+ *           is watched, in the static configuration as well as at
  *           teardown.
  *
  *           Against the addr edge of the same board it measures what
@@ -69,9 +70,11 @@
  *           no END edge, so this is the hardware cutoff witness.
  *
  * PPI channel / fork map after init. Verified against nrf52_hw_init
- * (nrf52_port.c): each of the port's six channels carries exactly
- * one event and one primary task endpoint, so every FORK slot is
- * free for a pin task; events with no port channel get their own route:
+ * (nrf52_port.c): each of the port's eight channels carries exactly
+ * one event and one primary task endpoint, and every FORK slot but
+ * ch_tx_late's, which carries the port's own capture of a commit stop,
+ * is free for a pin task; events with no port channel get their own
+ * route:
  *
  *   channel          EEP                      TEP (primary)         FORK (added here)
  *   ch_txen          TIMER COMPARE[SCHEDULE]  RADIO TASKS_TXEN      GPIOTE OUT -> txen
@@ -79,7 +82,9 @@
  *   ch_addr_capture  RADIO EVENTS_ADDRESS     TIMER CAPTURE[2]      GPIOTE OUT -> addr
  *   ch_end_capture   RADIO EVENTS_END         TIMER CAPTURE[3]      GPIOTE CLR -> txrx
  *   ch_bridge        RTC COMPARE (user chan)  TIMER CAPTURE[4]      - (free)
- *   ch_tx_late       RADIO EVENTS_BCMATCH     RADIO TASKS_DISABLE   - (free)
+ *   ch_tx_late       RADIO EVENTS_BCMATCH     RADIO TASKS_DISABLE   TIMER CAPTURE[3] (the port's)
+ *   ch_detect_stop   TIMER COMPARE[DEADLINE]  RADIO TASKS_DISABLE   - (free)
+ *   ch_detect_disarm RADIO EVENTS_ADDRESS     PPI TASKS_CHG[n].DIS  - (free)
  *   ch_ready (new)   RADIO EVENTS_READY       GPIOTE SET -> txrx    -
  *   ch_bcmatch (new) RADIO EVENTS_BCMATCH     GPIOTE OUT -> bcmatch -
  *   ch_disabled(new) RADIO EVENTS_DISABLED   GPIOTE OUT -> disabled -
@@ -91,7 +96,7 @@
  * the txrx falling edge means the same thing whichever PHY the
  * image binds. Should a future change occupy a fork this
  * file needs, allocate an extra PPI channel instead (nRF52 has 20;
- * with ch_ready and ch_bcmatch the port uses 8, or 9 when DISABLED is
+ * with ch_ready and ch_bcmatch the port uses 10, or 11 when DISABLED is
  * also exposed). The txen/rxen forks
  * ride the per-arm enable/disable of their channels, so they pulse
  * exactly when the schedule compare actually starts a ramp-up.
@@ -162,10 +167,12 @@ BUILD_ASSERT(DT_HAS_COMPAT_STATUS_OKAY(readystx_debug_pins),
 /** Whether the board names a RXEN pin. */
 #define RSTX_DBG_HAS_RXEN DT_NODE_HAS_PROP(RSTX_DBG_NODE, rxen_gpios)
 /** BCMATCH shares the txen pin unless the board gives it one of its
- * own: the two events cannot occur in the same operation (see the map
- * above), so a four-channel analyzer loses nothing by sharing. That rule
- * rests on the port parking the bit-counter compare out of reach
- * whenever no trigger index is armed - including in the configuration
+ * own: a receive never arms TXEN, and a transmit matches the bit
+ * counter only where it misses an octet's commit deadline, the second
+ * toggle of that operation (see the map above), so a four-channel
+ * analyzer loses nothing by sharing. That rests on the port parking the
+ * bit-counter compare out of reach whenever no trigger index is armed
+ * and no transmit deadline is watched - including in the configuration
  * replayed after a power cycle, since BCC resets to zero with the
  * block and a zero compare fires at ADDRESS. */
 #define RSTX_DBG_HAS_BCM  DT_NODE_HAS_PROP(RSTX_DBG_NODE, bcmatch_gpios)
@@ -622,12 +629,13 @@ int rstx_nrf52_debug_pins_init(uint8_t ch_txen, uint8_t ch_rxen,
 #endif
 
 	/* EVENTS_BCMATCH takes a channel of its own as well: the port's
-	 * channel on it, ch_tx_late, is enabled only while a transmission
-	 * holds an uncommitted octet the bit counter watches, so a fork on
-	 * it would pulse only then. Where the
+	 * channel on it, ch_tx_late, stops the radio only at a watched
+	 * transmission's commit deadline, the compare being parked beyond
+	 * every frame otherwise, so a fork on it would pulse only then, and
+	 * its fork is the port's own capture of the stop. Where the
 	 * board named no pin for it, te_bcm IS the txen task - two PPI
-	 * channels may point at the same task endpoint, and that pin is
-	 * idle whenever the counter can match (see the map above). With
+	 * channels may point at the same task endpoint, and what that pin
+	 * carries of each is the map above's to say. With
 	 * neither pin named there is nothing to drive and the channel is
 	 * not allocated at all. */
 #if RSTX_DBG_HAS_BCM || RSTX_DBG_HAS_TXEN

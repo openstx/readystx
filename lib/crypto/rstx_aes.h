@@ -27,9 +27,7 @@
  * software one rather than merely intending to: a provider supplies a
  * block and cannot change what a frame looks like, because every octet
  * of difference a cipher can produce comes from the construction above
- * it. The known-answer test that `RAL_Crypto_ConfigureKey_Command`
- * runs under every key it installs therefore grades whichever provider
- * the image carries.
+ * it.
  *
  * No function here may block, allocate or touch the OS: they run from
  * the contexts a radio outcome is replayed in.

@@ -27,7 +27,8 @@ extern "C" {
 /*
  * Radio clock: the dedicated TIMER at RSTX_TIMER_BASE_ADDR (devicetree
  * chosen node "readystx,timer"), 32-bit timer mode, prescaler 0 (16
- * MHz), extended in software to the 64-bit counter the port declares
+ * MHz), whose 32 bits plus the bridge's offset are the counter the port
+ * declares and whose count extended by its wraps is the port's own
  * (nrf52_bridge.h), started at port init and STOPPED across `SLEEP`, the
  * one interval the port releases the HF crystal for. The instance
  * carries six CC channels on both supported parts (timer3 or timer4). CC
@@ -36,9 +37,10 @@ extern "C" {
  *
  *   CC0 SCHEDULE - compare, consumed by PPI (COMPARE[0] -> TXEN/RXEN)
  *   CC1 NOW      - software capture backing time_now
- *   CC2 ADDRESS  - PPI capture of RADIO EVENTS_ADDRESS (the PTA
- *                  anchor: end of the access address, one PHY-header
- *                  octet of airtime before the spec PTA - the port
+ *   CC2 ADDRESS  - PPI capture of RADIO EVENTS_ADDRESS (the
+ *                  ADDRESS anchor: end of the access address on
+ *                  Bluetooth LE, of the SFD on IEEE 802.15.4, one PHY
+ *                  header of airtime before the spec PTA - the port
  *                  adds that structural constant when reporting
  *                  t_rx, see nrf52_port.c)
  *   CC3 END      - PPI capture of RADIO EVENTS_END
@@ -56,13 +58,15 @@ extern "C" {
  * started the radio's ramp-up (rstx_nrf52_timer_schedule_irq) - and
  * COMPARE[DEADLINE] while a receive deadline is armed. Completion is
  * observed through the RADIO ISR, and the periodic reading that keeps
- * the software extension within one TIMER period and arms a target
- * deferred past the compare's range runs on a kernel k_timer
+ * the software extension within one TIMER period and writes a receive
+ * deadline deferred past the compare's range runs on a kernel k_timer
  * (nrf52_timer.c).
  *
  * Radio time is the counter PLUS an offset, and the offset is what the
- * bridge maintains. Everything below speaks radio time; the raw
- * register value never leaves nrf52_timer.c.
+ * bridge maintains. Everything below speaks radio time but the raw
+ * count rstx_nrf52_timer_raw() and rstx_nrf52_timer_raw_of() give, which
+ * order instants and bound waits and are never radio time; no other raw
+ * register value leaves nrf52_timer.c.
  */
 /** CC channel of the schedule compare, which PPI routes to TXEN or RXEN. */
 #define RSTX_NRF52_CC_SCHEDULE 0U
@@ -70,7 +74,9 @@ extern "C" {
 #define RSTX_NRF52_CC_NOW      1U
 /** CC channel of the PPI capture of RADIO EVENTS_ADDRESS. */
 #define RSTX_NRF52_CC_ADDRESS  2U
-/** CC channel of the PPI capture of RADIO EVENTS_END. */
+/** CC channel of the PPI capture of RADIO EVENTS_END, and of a transmission's
+ * EVENTS_BCMATCH while its commit-stop route is enabled: a transmission
+ * stopped at a commit deadline raises no END. */
 #define RSTX_NRF52_CC_END      3U
 /** CC channel of the PPI capture from a compare on the always-on counter. */
 #define RSTX_NRF52_CC_BRIDGE   4U
@@ -92,42 +98,13 @@ void rstx_nrf52_timer_start(void);
 /**
  * @brief Current radio time.
  *
- * Current radio time: the CC[NOW] capture-then-read, extended to 64
- * bits, plus the bridge's offset.
+ * The port's count now: the CC[NOW] capture-then-read, extended by the
+ * TIMER's wraps, plus the bridge's offset. Its low 32 bits are the radio
+ * time the port serves (rstx_nrf52_radio_serve).
  *
  * @return The radio time now, in radio ticks.
  */
 uint64_t rstx_nrf52_timer_now(void);
-
-/**
- * @brief Whether radio time is lost.
- *
- * Checks radio time against the always-on counter
- * (rstx_nrf52_timer_wrap_missed) and returns whether it has lost a TIMER
- * wrap since boot.
- *
- * @return True where radio time is lost.
- */
-bool rstx_nrf52_timer_lost(void);
-
-/**
- * @brief Take the next check's base as the RAL leaves SLEEP.
- *
- * Takes the base from the clocks now, the bridge having moved the
- * offset; a loss already declared stands.
- */
-void rstx_nrf52_timer_check_base(void);
-
-/**
- * @brief Hand a loss of radio time just declared to the RAL.
- *
- * Records it for the port's work item, which replays what the radio
- * recorded and then ends an operation not yet started through the RAL
- * (rstx_ral_port_on_time_lost), outside any RAL call, or a listening
- * scan with no frame locked; no frame is locked from then on. Callable
- * with interrupts locked.
- */
-void rstx_nrf52_port_time_lost(void);
 
 /**
  * @brief The always-on counter's tick.
@@ -141,7 +118,7 @@ void rstx_nrf52_port_time_lost(void);
  */
 uint64_t rstx_nrf52_lf_now(void);
 
-/** rstx_nrf52_timer_arm_schedule's return for a target it deferred. */
+/** rstx_nrf52_timer_arm_deadline's return for a deadline it deferred. */
 #define RSTX_NRF52_TIMER_DEFERRED 1
 
 /**
@@ -151,56 +128,21 @@ uint64_t rstx_nrf52_lf_now(void);
  * park / clear / guard / write / __DMB / re-check procedure, the
  * re-check reading the counter after the write as well as the event,
  * since a target the counter reached before the write landed never
- * fires. A target half the TIMER's period or more ahead is deferred
- * instead - the compare stays parked and the periodic reading writes it
- * once it is in range, or concludes the operation unstarted where it
- * finds the target due - and the caller then leaves the start route and
- * the compare's interrupt off, which the reading enables behind its
- * write (rstx_nrf52_port_route_on). Returns 0 when the compare is armed,
- * RSTX_NRF52_TIMER_DEFERRED when the target is deferred, -1 when the
- * target was missed.
+ * fires. A target half the TIMER's period or more from the counter, on
+ * either side, is refused before the write. Returns 0 when the compare
+ * is armed, -1 when the target was missed.
  *
  * @param target The radio time the compare is to fire at.
- * @return 0 when armed, RSTX_NRF52_TIMER_DEFERRED when deferred, -1 when
- *         missed.
+ * @return 0 when armed, -1 when missed.
  */
 int rstx_nrf52_timer_arm_schedule(uint64_t target);
 
 /**
- * @brief Park CC[SCHEDULE] and drop a deferred target.
+ * @brief Park CC[SCHEDULE].
  *
- * Move CC[SCHEDULE] out of reach so a cancelled compare cannot fire,
- * and drop a deferred target with it.
+ * Move CC[SCHEDULE] out of reach so a cancelled compare cannot fire.
  */
 void rstx_nrf52_timer_park_schedule(void);
-
-/**
- * @brief Record that the armed operation's deferred target was found due.
- *
- * From the periodic reading (nrf52_timer.c): the armed operation's
- * deferred target was found due, so no compare will start it. Records
- * the outcome for the work item, which concludes the operation
- * unstarted.
- */
-void rstx_nrf52_port_unstarted(void);
-
-/**
- * @brief Enable the start route and the compare's interrupt behind a deferred
- *        target's write.
- *
- * From the periodic reading (nrf52_timer.c), interrupts locked: the
- * armed operation's deferred target has been written into the compare,
- * so the start route and the compare's interrupt the arm left off are
- * enabled now, behind the write. Returns true where the compare is
- * found fired behind the enable with the radio still DISABLED: the edge
- * passed with nothing routed, both are off again and the event taken,
- * and the reading parks the compare and concludes the operation
- * unstarted.
- *
- * @return True where the compare fired behind the enable with the radio still
- *         DISABLED.
- */
-bool rstx_nrf52_port_route_on(void);
 
 /**
  * @brief Whether COMPARE[SCHEDULE] has fired since the last arm.
@@ -258,9 +200,7 @@ bool rstx_nrf52_timer_schedule_take(void);
  * range; and RSTX_NRF52_TIMER_REACHED where the counter reached the
  * deadline before the write held, returned only once the counter has
  * reached it (rstx_nrf52_timer_reached), so the caller reports the
- * deadline expired then and never before it falls, or where a deadline
- * that far ahead meets radio time lost, which can no longer place it.
- * Called only with an
+ * deadline expired then and never before it falls. Called only with an
  * operation armed, which no arm accepts while the bridge is open
  * (rstx_nrf52_timer_arm_schedule).
  *
@@ -294,11 +234,9 @@ bool rstx_nrf52_timer_deadline_take(void);
  * @brief Record a receive deadline the timer reports expired off its
  *        compare.
  *
- * From nrf52_timer.c, at two sites: the periodic reading wrote a deferred
- * deadline and found it reached before the write held, or the check that
- * declared radio time lost found one deferred, which can no longer be
- * placed. Records the expiry for the work item, as the deadline
- * compare's interrupt does.
+ * From nrf52_timer.c: the periodic reading wrote a deferred deadline and
+ * found it reached before the write held. Records the expiry for the work
+ * item, as the deadline compare's interrupt does.
  */
 void rstx_nrf52_port_deadline(void);
 
@@ -320,6 +258,40 @@ void rstx_nrf52_port_deadline(void);
 uint64_t rstx_nrf52_timer_cc_get(uint8_t cc);
 
 /**
+ * @brief The raw count a CC register holds.
+ *
+ * The TIMER's raw count a CC register holds, unextended, in the same
+ * terms as rstx_nrf52_timer_raw(): the instant a PPI capture recorded
+ * (RSTX_NRF52_CC_ADDRESS, RSTX_NRF52_CC_END), or the one the schedule
+ * compare starts the radio at (RSTX_NRF52_CC_SCHEDULE).
+ *
+ * @param cc The CC channel.
+ * @return The raw count.
+ */
+uint32_t rstx_nrf52_timer_raw_of(uint8_t cc);
+
+/**
+ * @brief Whether raw count `a` is at or before raw count `b`.
+ *
+ * Both are ordered as unsigned offsets from `origin`, a raw count taken
+ * no later than either, which is exact while both lie within one TIMER
+ * period of it, 2^32 ticks or 268 s. The transmit watch takes `origin`
+ * at the arm, and a transmission's instants lie less than half a period
+ * past it, where the arm refuses a schedule compare, plus the frame's
+ * ramp-up and air.
+ *
+ * @param a A raw count.
+ * @param b A raw count.
+ * @param origin A raw count at or before both.
+ * @return True where `a` is at or before `b`.
+ */
+static inline bool rstx_nrf52_raw_at_or_before(uint32_t a, uint32_t b,
+					       uint32_t origin)
+{
+	return (uint32_t)(a - origin) <= (uint32_t)(b - origin);
+}
+
+/**
  * @brief Address of the radio-clock TIMER's COMPARE[SCHEDULE] event register, a
  *        PPI event endpoint.
  *
@@ -328,6 +300,13 @@ uint64_t rstx_nrf52_timer_cc_get(uint8_t cc);
  * @return The event register's address.
  */
 uint32_t rstx_nrf52_timer_schedule_event_addr(void);
+/**
+ * @brief Address of the radio-clock TIMER's COMPARE[DEADLINE] event
+ *        register, a PPI event endpoint.
+ *
+ * @return The event register's address.
+ */
+uint32_t rstx_nrf52_timer_deadline_event_addr(void);
 /**
  * @brief Address of a radio-clock TIMER capture task register, a PPI task
  *        endpoint.
@@ -373,7 +352,10 @@ void rstx_nrf52_timer_bridge_resume(void);
  * A wall clock for a wait the port bounds while the radio clock is
  * bridged: the counter runs from rstx_nrf52_timer_bridge_resume() on,
  * and a difference of two readings is the radio ticks between them
- * modulo 2^32.
+ * modulo 2^32. The transmit watch stamps its records with it too, an
+ * instant ordered against the raw counts of the stopping events
+ * (rstx_nrf52_timer_raw_of), at the cost of one capture task and one
+ * register read on a path the scheduling lead covers.
  *
  * @return The counter, captured through CC[NOW].
  */

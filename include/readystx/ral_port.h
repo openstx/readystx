@@ -68,6 +68,16 @@ struct rstx_ral_port;
 #define RSTX_RAL_PORT_CIPHER_BLOCK_LEN 16
 
 /**
+ * @brief The length a port reports with ERROR_FRAME_TIMEOUT where the
+ *        frame's PHY header had not been received by the deadline.
+ *
+ * Implementation-level, not an OpenSTX primitive: part of the platform
+ * port contract (rstx_ral_port_on_rx_done()). No PHY header states a
+ * length this wide, so it names no `W`.
+ */
+#define RSTX_RAL_PORT_RX_LEN_NONE 0xFFFFU
+
+/**
  * @brief RSDU positions per octet of a trigger map, one bit each.
  *
  * Implementation-level, not an OpenSTX primitive: the layout of the
@@ -90,13 +100,6 @@ struct rstx_ral_port_ops {
 	 *  reports to the counter width. */
 	rstx_ral_instant_t (*time_now)(const struct rstx_ral_port *port);
 
-	/** Whether the port has lost count of the tick counter's
-	 *  increments outside SLEEP, which ends
-	 *  `RAL_Time_Instant_Now_Command` `ERROR_NOT_ALLOWED` and rejects
-	 *  every schedule command. A port that extends its counter in
-	 *  software implements it; NULL: never lost. */
-	bool (*time_lost)(const struct rstx_ral_port *port);
-
 	/**
 	 * Arm a TX whose PTA must appear on air at tx_at (absolute radio
 	 * time). Only called with a validated future tx_at, ahead of the
@@ -107,8 +110,7 @@ struct rstx_ral_port_ops {
 	 * rstx_ral_port_on_op_started() at ramp-up and
 	 * rstx_ral_port_on_tx_done() at completion -
 	 * rstx_ral_port_on_tx_late() for a transmission it stopped at an
-	 * octet's deadline, rstx_ral_port_on_tx_unstarted() for one it
-	 * found it could not start at tx_at - and never from inside this
+	 * octet's deadline - and never from inside this
 	 * call or rx_arm: an arm only arms, so the RAL's ACCEPTED precedes
 	 * every report of the operation it accepts, and a layer above that
 	 * commits its next action from an end event relies on no outcome
@@ -177,13 +179,9 @@ struct rstx_ral_port_ops {
 	 * `RAL_Rx_Schedule_Command`). The port reports completion through
 	 * rstx_ral_port_on_rx_done() with the PTA timestamp on success,
 	 * and rstx_ral_port_on_rx_data() for trigger indexes it supports.
-	 * A reception the port finds it cannot start listening for ahead
-	 * of rx_min_at, once armed, is reported through
-	 * rstx_ral_port_on_rx_done() with ERROR_DETECTION_TIMEOUT: the
-	 * radio never listened, and it does not listen late (the nRF52
-	 * port's deferral). Returns 0 once armed, and nonzero only where
-	 * rx_min_at has become too close for the radio to start listening
-	 * at it, rejected at intake as tx_arm's refusal is.
+	 * Returns 0 once armed, and nonzero only where rx_min_at has
+	 * become too close for the radio to start listening at it,
+	 * rejected at intake as tx_arm's refusal is.
 	 *
 	 * A protected frame carries its MIC after the RSDU, and the length
 	 * the port reports counts it; the RAL takes it off. The length
@@ -193,9 +191,12 @@ struct rstx_ral_port_ops {
 	 * (`psdu_fcs_octets`): the RAL refuses a frame too short to hold
 	 * the FCS and, on a protected partition, the MIC, or whose RSDU is
 	 * longer than the declaration, which a port storing no more than
-	 * rstx_ral_port_rx_bound() cannot tell from what it stored. The port
+	 * its buffer's room cannot tell from what it stored. The port
 	 * checks the received FCS and delivers the RSDU and a protected
-	 * frame's MIC behind it; it places no FCS octet in `buffer_data`.
+	 * frame's MIC behind it; what else it writes into `buffer_data` -
+	 * on the nRF52's 802.15.4 binding the link-quality octet where the
+	 * FCS begins, or a truncated frame's check field - lies in the
+	 * tailroom behind them, inside the buffer.
 	 *
 	 * Stop receive-buffer writes before reporting an early terminal
 	 * outcome, and preserve public trigger/cancellation ordering.
@@ -246,6 +247,14 @@ struct rstx_ral_port_ops {
 	 * is invalid. Only called while no operation is active. NULL for a
 	 * port that supports none of the PHY attributes it owns: a Set of
 	 * one then ends NOT_ALLOWED, as an unsupported attribute's does.
+	 * A port declaring `RSTX_RAL_PHY_STANDARD_BLUETOOTH` is not such a
+	 * port: a RAL bound to Bluetooth LE supports `phyCurrentChannelInfo`,
+	 * which the service serves through this setter and the reader
+	 * below alone, so that port has both and accepts a valid write.
+	 * A port whose conf_read serves `phyRxRmarkerOffset`, whose
+	 * support the service resolves from that reader, has this setter
+	 * and answers no write of it -1: the write is applied or refused
+	 * for its value.
 	 */
 	int (*conf_apply)(const struct rstx_ral_port *port,
 			  enum rstx_ral_conf_attr attribute,
@@ -256,12 +265,16 @@ struct rstx_ral_port_ops {
 	 * validate, so -2 says nothing a reader can mean and the service
 	 * reports every nonzero answer as NOT_ALLOWED, which is the only
 	 * refusal a Get end event's status range carries. Only called
-	 * while no operation is active, rstx_ral_tx_schedule_lead()
-	 * included. A Get end event carries a value only for SUCCESS,
+	 * while no operation is active. A Get end event carries a value only for SUCCESS,
 	 * and the service carries none for any other answer. NULL for a
 	 * port that supports none of the PHY attributes it owns: a Get
 	 * of one then ends NOT_ALLOWED, as an unsupported attribute's
-	 * does.
+	 * does; a port declaring `RSTX_RAL_PHY_STANDARD_BLUETOOTH` serves
+	 * `phyCurrentChannelInfo` on it. A port
+	 * serves on this reader every attribute it supports:
+	 * the service resolves support of `phyMaxTxPower` and
+	 * `phyRxRmarkerOffset` from it before it validates a write of
+	 * either.
 	 */
 	int (*conf_read)(const struct rstx_ral_port *port,
 			 enum rstx_ral_conf_attr attribute,
@@ -278,10 +291,10 @@ struct rstx_ral_port_ops {
  * keystream block the previous one ended in. The block the backend last
  * computed is kept here with its counter, so a run starting inside it
  * takes it from here rather than computing it again, and any number of
- * data events through one block cost that block once. It is keystream,
- * and so secret material: the RAL holds one per instance, for the active
- * reception only, and sets it to zero at the reception's close and
- * wherever it erases what the reception deciphered.
+ * data events through one block cost that block once. The RAL holds one
+ * per instance, for the active reception only, and sets its counter to 0
+ * at the reception's close and wherever it erases what the reception
+ * deciphered, so no later reception takes the block as its own.
  */
 struct rstx_ral_keystream {
 	/** The keystream block. */
@@ -301,11 +314,11 @@ struct rstx_ral_keystream {
  * here: the integrity code's chain over the blocks absorbed so far, how
  * many body octets are enciphered, whether the tag is taken, and the
  * keystream block the last run computed, so a body committed a few
- * octets at a time costs each block once. The keystream block is secret
- * material, and the chain is a function of the frame under the key: the
- * RAL holds one of these per instance, for the active transmission only,
- * and sets it to zero at the transmission's close, so it is zero outside
- * one and every transmission starts from nothing. A backend reads and
+ * octets at a time costs each block once. The RAL holds one of these
+ * per instance, for the active transmission only, and sets its progress
+ * back to the start at the transmission's close - no octet absorbed,
+ * enciphered or tagged, no keystream block held - so every transmission
+ * starts from nothing. A backend reads and
  * writes it only inside `seal`.
  */
 struct rstx_ral_seal_progress {
@@ -387,30 +400,17 @@ struct rstx_ral_crypto_backend {
 	 * backend clear_key has just set to zero, keeping a copy: the
 	 * caller's storage is not referenced afterwards. Nonzero is a
 	 * key the backend cannot install, which the RAL reports as
-	 * ERROR_KEY_INSTALL_FAILED after clearing it again, whatever
-	 * the backend took of it before refusing.
+	 * ERROR_KEY_INSTALL_FAILED.
 	 */
 	int (*set_key)(const struct rstx_ral_port *port,
 		       const uint8_t *key);
 
 	/**
-	 * Prove the cipher under the key set_key just installed, before
-	 * the RAL reports the key installed: the construction's
-	 * known-answer test against a published vector, and a frame sealed
-	 * and opened under the installed key. Nonzero is a cipher that
-	 * cannot be trusted with the key, which the RAL treats as a key
-	 * that cannot be installed. `rstx_sw_ccm_selftest` in
-	 * `crypto/rstx_sw_ccm.h` is that test.
-	 */
-	int (*self_test)(const struct rstx_ral_port *port);
-
-	/**
 	 * Set to zero every copy of the network key this backend holds -
 	 * the key, its expanded schedule and any copy an engine keeps of
 	 * its own - which is what the RAL calls whenever it removes,
-	 * replaces or withdraws a key, before it reports the change,
-	 * after an install that failed, before it reports the failure,
-	 * and at instance bring-up. Cannot fail.
+	 * replaces or withdraws a key, before it reports the change.
+	 * Cannot fail.
 	 */
 	void (*clear_key)(const struct rstx_ral_port *port);
 
@@ -419,9 +419,11 @@ struct rstx_ral_crypto_backend {
 	 * source, at most RSTX_RAL_CRYPTO_IV_LEN, which is the one width
 	 * the RAL draws through this op. A source that works is drawn
 	 * from within the call, which waits for the octets its generator
-	 * is still producing and returns once they are in, waiting at most
-	 * a draw bound the port states: a generator short of its octets
-	 * once the bound has elapsed is a source that fails
+	 * is still producing and returns once they are in, stopping no
+	 * later than a time the port fixes, its draw bound and the
+	 * granularity of its reads: a
+	 * generator short of its octets once
+	 * the bound has elapsed is a source that fails
 	 * (rstx_ral_port_draw_verdict). Nonzero is a source that is
 	 * missing or fails, and only that. Nonzero
 	 * reports ERROR_CSPRNG_UNAVAILABLE and must leave `out` untouched:
@@ -522,12 +524,10 @@ struct rstx_ral_crypto_backend {
 	 * returns nonzero, and the transmission then ends
 	 * ERROR_ENCRYPTION_FAILED: the frame is refused rather than sent
 	 * with a tag nothing produced, and a run a commit issues that fails
-	 * aborts the transmission at once, the radio started or not. A
-	 * backend
-	 * whose key has passed the self-test has no failure of its cipher
-	 * left to report but its engine's own - the nRF52 ECB engine's spin
-	 * bound - and its one refusal of its own, a frame its storage
-	 * cannot hold, is one no frame the intake measured reaches.
+	 * aborts the transmission at once, the radio started or not.
+	 * Nonzero is an engine that could not run and nothing else: a port
+	 * holds in the storage it transmits from every frame the intake
+	 * admits, so no frame the intake measured is refused here.
 	 */
 	int (*seal)(const struct rstx_ral_port *port, const uint8_t *nonce,
 		    const uint8_t *aad, uint16_t aad_len,
@@ -610,7 +610,7 @@ struct rstx_ral_crypto_backend {
 	 * has a counter stage takes a block it holds from there and leaves
 	 * the last block it computed in it, so data events a few octets
 	 * apart cost one block between them rather than one each. The RAL
-	 * owns it and sets it to zero; a backend only reads and writes it
+	 * owns it and sets its counter to 0; a backend only reads and writes it
 	 * inside this call.
 	 *
 	 * Mandatory with the rest: a backend without it could not make an
@@ -627,14 +627,11 @@ struct rstx_ral_crypto_backend {
  *
  * Implementation-level, not an OpenSTX primitive: the specification has
  * no PHY selector in its normative text, and this binding fixes the PHY
- * at the port rather than at a runtime attribute. What the declaration
- * is FOR is narrow: this RAL serves the Bluetooth pair
- * `phyBleAccessAddress` and `phyBleCrcInit` only where the bound PHY is
- * a Bluetooth LE one, and does not support them anywhere else, which
- * the service can only decide from the port's own declaration. That
- * gate is what the service reads the declaration for; a port leaving it
- * unset is bound, and serves no such group. It gates no generic
- * attribute. `ral-config-service.md` defines those by importing the
+ * at the port rather than at a runtime attribute. The declaration names
+ * the standard whose definitions reach the bound PHY, which is what the
+ * rules of a Bluetooth LE binding are conditioned on; the service gates
+ * no attribute on it. `ral-config-service.md` defines the generic
+ * attributes by importing the
  * IEEE 802.15.4-2024 PHY PIB attributes of the same name, and one of
  * those definitions - `phyCurrentCode`'s - fixes the value at zero for
  * every PHY but the HRP UWB and CSS PHYs, which no port here binds, so
@@ -654,9 +651,7 @@ struct rstx_ral_crypto_backend {
  * every PHY that does not.
  */
 enum rstx_ral_phy_standard {
-	/** Nothing declared: a port leaving the field unset. The service
-	 *  serves no attribute group it gates on a standard for it, the
-	 *  Bluetooth pair being the one. */
+	/** Nothing declared: a port leaving the field unset. */
 	RSTX_RAL_PHY_STANDARD_UNSPECIFIED = 0,
 	/** No radio standard defines this PHY: an invented or idealized
 	 *  radio, such as the simulator's (platform/sim). */
@@ -677,26 +672,25 @@ enum rstx_ral_phy_standard {
 };
 
 /**
- * @brief The value `phyBleAccessAddress` reads until written.
+ * @brief The Access Address of every Bluetooth LE PPDU.
  *
- * Implementation-level, not an OpenSTX primitive: the value a port
- * declaring `RSTX_RAL_PHY_STANDARD_BLUETOOTH` holds the attribute at
- * from its initialisation until the first write. The specification
- * states no initial value yet; ReadySTX fixes one so that two RALs no
- * layer above writes the pair on still exchange frames. Every port that
- * serves the pair starts it here.
+ * Implementation-level, not an OpenSTX primitive: the Access Address a
+ * port declaring `RSTX_RAL_PHY_STANDARD_BLUETOOTH` transmits every PPDU
+ * with and receives every PPDU under. The specification states none
+ * yet; ReadySTX fixes one, which no layer above writes, so that two
+ * RALs bound to Bluetooth LE exchange frames.
  */
-#define RSTX_RAL_BLE_ACCESS_ADDRESS_INITIAL 0x13DD3B6BU
+#define RSTX_RAL_BLE_ACCESS_ADDRESS 0x13DD3B6BU
 
 /**
- * @brief The value `phyBleCrcInit` reads until written.
+ * @brief The CRC initialization value of every Bluetooth LE PPDU.
  *
- * Implementation-level, not an OpenSTX primitive: the CRC
- * initialization value a port declaring
- * `RSTX_RAL_PHY_STANDARD_BLUETOOTH` holds until the first write; the
- * specification states no initial value yet, and ReadySTX fixes this one.
+ * Implementation-level, not an OpenSTX primitive: the value a port
+ * declaring `RSTX_RAL_PHY_STANDARD_BLUETOOTH` presets the CRC it
+ * computes and checks with; the specification states none yet, and
+ * ReadySTX fixes this one.
  */
-#define RSTX_RAL_BLE_CRC_INIT_INITIAL 0x555555U
+#define RSTX_RAL_BLE_CRC_INIT 0x555555U
 
 /**
  * @brief Platform port descriptor: operations plus the platform
@@ -714,10 +708,11 @@ struct rstx_ral_port {
 	 *  width of the `RalInstant` this binding carries
 	 *  (rstx_ral_instant_t), so a wider counter's instants would not
 	 *  fit the type. rstx_ral_init() REFUSES a port declaring 0 or
-	 *  more than 64, and every layer above takes the width as given.
-	 *  Both shipped ports declare 64 - the nRF52 port extends its
-	 *  32-bit TIMER in software - and the simulator narrows for
-	 *  wraparound tests. */
+	 *  more than 64, or a width too narrow for its longest airtime
+	 *  (`octet_air_ticks`), and every layer above takes the width as
+	 *  given.
+	 *  The nRF52 port declares its TIMER's 32 bits; the simulator
+	 *  declares 32 by default and other widths for wraparound tests. */
 	uint8_t tick_counter_width;
 	/** The longest this port's wakeup op takes, in radio ticks, from
 	 *  its call to its return, which bounds the interval from the
@@ -786,10 +781,11 @@ struct rstx_ral_port {
 	 *  what a port leaving the field unset gets, which is a PHY whose
 	 *  length field counts no check field. */
 	uint8_t psdu_fcs_octets;
-	/** The standard that defines this port's PHY: what the
-	 *  Configuration Service consults before serving an attribute
-	 *  group only the PHYs of one standard belong to (the Bluetooth
-	 *  pair). Both shipped ports declare it. */
+	/** The standard that defines this port's PHY: the binding's form
+	 *  of the PHY the working group's model hands the RAL at
+	 *  initialization. The rules of a Bluetooth LE binding are
+	 *  conditioned on it and the port runs them; no service code
+	 *  reads it. Both shipped ports declare it. */
 	enum rstx_ral_phy_standard phy_standard;
 	/** PHY-characteristic scheduling lead (ramp-up + sync header) in
 	 *  ticks: commands targeting instants closer than now + lead are
@@ -802,26 +798,38 @@ struct rstx_ral_port {
 	uint32_t min_schedule_lead;
 	/** The bound this platform declares on the absolute error between `tx_at` and the
 	 *  instant the transmitted PPDU's PTA is on air, in ticks,
-	 *  calibration in effect, random term included, holding while
-	 *  `phyTxRmarkerOffset` and `phyRxRmarkerOffset` are the
-	 *  propagation times they define, which each platform's
-	 *  calibration records with its provenance. A declared
+	 *  random term included, holding while `phyTxRmarkerOffset` is
+	 *  `bound_tx_rmarker_offset`, the calibration each platform
+	 *  records with its provenance. A declared
 	 *  promise the platform must keep, not a measured property the RAL
 	 *  checks: nothing in the RAL compares an operation against it.
-	 *  Served to the layer above as `radioTxPlacementAccuracy`. */
+	 *  Served to the layer above as `radioTxPlacementAccuracy`,
+	 *  widened by the distance of the offset in effect from that one,
+	 *  the sum served in 64 bits and so whole. */
 	uint32_t tx_placement_accuracy;
 	/** The bound this platform declares on the absolute error between
 	 *  the instant a received PPDU's PTA is on air and the `t_rx` it
 	 *  reports, in ticks, on the same terms as the placement bound
-	 *  above. Served to the layer above as
-	 *  `radioRxMeasurementTolerance`. */
+	 *  above, holding while `phyRxRmarkerOffset` is
+	 *  `bound_rx_rmarker_offset`. Served to the layer above as
+	 *  `radioRxMeasurementTolerance`, widened the same way. */
 	uint32_t rx_measurement_tolerance;
+	/** The `phyTxRmarkerOffset` `tx_placement_accuracy` is declared
+	 *  under: the propagation time the offset defines on this
+	 *  platform, in ticks. A PTA placed under another offset lands
+	 *  the difference away, so the RAL serves the bound increased by
+	 *  that difference. 0 for a platform with no transmit chain
+	 *  latency to cancel. */
+	uint32_t bound_tx_rmarker_offset;
+	/** The `phyRxRmarkerOffset` `rx_measurement_tolerance` is declared
+	 *  under, on the same terms as `bound_tx_rmarker_offset`. */
+	uint32_t bound_rx_rmarker_offset;
 	/** Octets of PPDU this PHY puts on air BEFORE the PTA - its sync
 	 *  header and PHY header - expressed in ticks. The PTA is the
 	 *  beginning of the RSDU on air (ral-services introduction), so
 	 *  this is the part of a transmission that precedes the instant
-	 *  Core anchors a slot to, and it is what a per-PHY floor on
-	 *  `coreTxOffset` is computed from.
+	 *  Core anchors a slot to, and it is what Core's initial
+	 *  `coreTxOffset` covers.
 	 *
 	 *  It is deliberately NOT `min_schedule_lead`, which is the same
 	 *  quantity plus ramp-up plus whatever arming margin a port needs
@@ -830,8 +838,8 @@ struct rstx_ral_port {
 	 *  since a simulated PTA appears on air with nothing ahead of it.
 	 *  Zero is the honest value for such a port, and it is the
 	 *  default a port that leaves the field unset gets. Served to the
-	 *  layer above as `phyPrePtaDuration`, which Core reads to answer
-	 *  rstx_core_tx_offset_floor_tu(). */
+	 *  layer above as `phyPrePtaDuration`, which Core reads for its
+	 *  initial `coreTxOffset` and a guarded window's early drift room. */
 	uint32_t pta_air_lead;
 	/** Ticks one octet occupies on air after the PTA: the rate at which
 	 *  the RSDU, the MIC behind it, the FCS and any trailer go out on
@@ -844,7 +852,9 @@ struct rstx_ral_port {
 	 *  late edge. Zero is the honest value for a port that states no
 	 *  rate; a Core bound to one passes the RAL's ignore value and
 	 *  reserves no airtime a window's detection interval does not
-	 *  already hold. */
+	 *  already hold. rstx_ral_init() REFUSES a port whose longest
+	 *  airtime, `rsdu_max_length` octets with the FCS and trailer
+	 *  behind them, does not fit `tick_counter_width` bits. */
 	uint32_t octet_air_ticks;
 	/** Octets this PHY airs after the RSDU, any MIC and the FCS octets
 	 *  its length field counts (`psdu_fcs_octets`) that the length field
@@ -854,24 +864,21 @@ struct rstx_ral_port {
 	uint8_t air_trailer_octets;
 	/** Detection deadline of a `scan = false` RX, in ticks past
 	 *  `rx_max_at` (ral-execution-service.md).
-	 *  With no frame detected, the port concludes the reception with
-	 *  ERROR_DETECTION_TIMEOUT NO LATER than `rx_max_at` plus this
-	 *  value increased by the stored `phyRxRmarkerOffset`, which it
-	 *  waits out since a frame is detected at the PTA the RAL
-	 *  determines and reaches the radio that offset later; the RAL
-	 *  serves the sum as `phyDetectionInterval`, and a port declares a
-	 *  value whose sum with its initial receive offset fits that
-	 *  attribute. The spec's detection interval is that same instant
-	 *  measured from `rx_min_at`, hence increased by
-	 *  `rx_max_at - rx_min_at`. It is a worst case, not a nominal: a
-	 *  platform whose deadline timer is quantized, or whose
-	 *  conclusion is deferred out of interrupt context, adds that
-	 *  slack to its PHY-characteristic interval here. Served rather
+	 *  With no frame detected, the port's radio stops listening no
+	 *  later than `rx_max_at` plus this value increased by the stored
+	 *  `phyRxRmarkerOffset`, which the port waits out since a frame is
+	 *  detected at the PTA the RAL determines and reaches the radio
+	 *  that offset later; the ERROR_DETECTION_TIMEOUT that concludes
+	 *  the reception follows, and this value does not bound it. The
+	 *  RAL serves the sum, in 64 bits and so whole, as
+	 *  `phyDetectionInterval`. The spec's detection interval ends
+	 *  `rx_max_at - rx_min_at` further from `rx_min_at`. It is a worst
+	 *  case, not a nominal: a platform whose radio can go on listening
+	 *  past the end of its PHY-characteristic interval - a deadline
+	 *  timer that is quantized, a frame captured just ahead of it that
+	 *  an interrupt has to cut - adds that slack here. Served rather
 	 *  than kept inside the port because a timer-free Core places
-	 *  the next slot's action after this deadline, and the nominal
-	 *  value would place it exactly one scheduling lead too early.
-	 *  Served to the layer above, increased by the stored
-	 *  `phyRxRmarkerOffset`, as `phyDetectionInterval`. */
+	 *  the next slot's action after the radio has stopped. */
 	uint32_t rx_detect_ticks;
 	/** The cipher this platform offers, or NULL for a platform that
 	 *  offers none - which is what makes a RAL that has no cipher,
@@ -905,18 +912,21 @@ enum rstx_ral_port_draw {
  * @brief Judge a draw from the random source against the port's bound.
  *
  * Implementation-level, not an OpenSTX primitive. A port whose `random`
- * waits on a generator still producing its octets waits at most its own
- * draw bound, which it states: a source that has not produced every
- * octet asked for once the bound has elapsed is a source that fails, so
- * the command ends `ERROR_CSPRNG_UNAVAILABLE` within a time the port
- * states rather than when the generator next produces. Octets that are
- * all in are a draw however long they took, the read that completed the
- * draw being the one that decides it.
+ * waits on a generator still producing its octets reads it until its
+ * own draw bound has elapsed, the first read at or after the bound
+ * deciding: a source that has not produced every octet asked for by
+ * that read is a source that fails, so the command ends
+ * `ERROR_CSPRNG_UNAVAILABLE` within a time the port fixes - the bound
+ * plus the granularity of its reads -
+ * rather than when the generator
+ * next produces. Octets that are all in at a read are a draw, the
+ * deciding read included, so octets produced before the bound are not
+ * refused for being read after it.
  *
  * @param filled Octets drawn so far.
  * @param len Octets asked for.
- * @param elapsed_us Microseconds since the draw began, read after the
- *        read that brought @p filled.
+ * @param elapsed_us Microseconds the port knows have elapsed since the
+ *        draw began, read after the read that brought @p filled.
  * @param bound_us The port's draw bound, in microseconds.
  * @return RSTX_RAL_PORT_DRAW_DONE, _FAILED or _WAIT.
  */
@@ -930,6 +940,41 @@ static inline enum rstx_ral_port_draw rstx_ral_port_draw_verdict(
 		return RSTX_RAL_PORT_DRAW_FAILED;
 	}
 	return RSTX_RAL_PORT_DRAW_WAIT;
+}
+
+/**
+ * @brief The tick a port reading its generator at system ticks sleeps
+ *        to after a read that did not decide its draw.
+ *
+ * Implementation-level, not an OpenSTX primitive. A port that reads
+ * between sleeps knows, when the draw begins, the tick of the read that
+ * decides it - the first at which rstx_ral_port_draw_verdict() can find
+ * the bound elapsed - and its timer wakes at the tick it is armed for
+ * only when that tick is at least @p lead ticks past the read that arms
+ * it, and a wake can reach the reading thread a tick past the tick it
+ * was armed for. So it reads again @p lead ticks on while a read there,
+ * a tick late, still leaves @p lead ticks to the deciding tick - more
+ * than @p lead from the read on time - and otherwise sleeps to the
+ * deciding tick itself: the deciding read comes at that tick, or the
+ * tick after it where the wake reaches the thread late, whatever the
+ * cadence of the reads before it, rather than up to @p lead ticks past
+ * it, or two ticks past it where one late read left the last sleep
+ * armed under @p lead.
+ *
+ * @param now The tick of the read just made.
+ * @param deciding The tick of the read that decides the draw, later
+ *        than @p now.
+ * @param lead The fewest ticks past a read at which the port's timer
+ *        wakes at the tick it is armed for, at least 1.
+ * @return The tick to sleep to.
+ */
+static inline int64_t rstx_ral_port_draw_wake(int64_t now, int64_t deciding,
+					      uint32_t lead)
+{
+	if (deciding - now - (int64_t)lead > (int64_t)lead) {
+		return now + (int64_t)lead;
+	}
+	return deciding;
 }
 
 /**
@@ -1011,12 +1056,6 @@ struct rstx_ral {
 
 	enum rstx_ral_state state;	/**< Current RAL state. @note internal */
 	enum rstx_ral_cmd_id active_cmd;	/**< Active command while ACTIVE. @note internal */
-	/** The stored `phyTxRmarkerOffset` as the port's reader answered it
-	 *  at the last scheduling command's intake, 0 where the reader
-	 *  refused it: what rstx_ral_tx_schedule_lead() serves while an
-	 *  operation is active, the port's reader being called only while
-	 *  none is. @note internal */
-	uint32_t tx_calibration;
 
 	/** Active TX/RX PacketBuffer. @note internal */
 	struct rstx_ral_packet_buffer *active_packet;
@@ -1026,9 +1065,8 @@ struct rstx_ral {
 	 *  references still point into the client's `buffer_data`. It is the
 	 *  `packet` `tx_arm` is handed, and what the cipher, the data
 	 *  commit's translation and the late status read, so the partition
-	 *  and the `rsdu_length` the intake judged are the ones the
-	 *  transmission runs under, whatever a declaration accepted after
-	 *  it, or a write of the client's own fields, does to the instance.
+	 *  the intake judged is the one the transmission runs under,
+	 *  whatever a declaration accepted after it does to the instance.
 	 *  Read only while a transmission is active. @note internal */
 	struct rstx_ral_packet_buffer tx_packet;
 	/** The active reception's PacketBuffer as the partition it is
@@ -1040,8 +1078,9 @@ struct rstx_ral {
 	 *  every record. The two range commands read it for that buffer
 	 *  while the reception is active, for the absolute bound and for a
 	 *  region-relative translation and bound alike, so a prefix a data
-	 *  event reports is one they serve. No declaration reaches the buffer while the
-	 *  reception owns it, so the copy stays the partition in effect.
+	 *  event reports is one they serve. No declaration reaches the
+	 *  buffer while the reception owns it, whatever the caller writes
+	 *  into `buffer_size`, so the copy stays the partition in effect.
 	 *  Read only while a reception is active. @note internal */
 	struct rstx_ral_packet_buffer rx_packet;
 	/** The active transmission's commit position `c`: an offset into
@@ -1148,7 +1187,7 @@ struct rstx_ral {
 	 *  acceptance. @note internal */
 	bool tx_nonce_explicit;
 	/** How far the active protected transmission's cipher has got,
-	 *  zero outside one. @note internal */
+	 *  at its start outside one. @note internal */
 	struct rstx_ral_seal_progress tx_seal;
 	/** Whether the active transmission's return of `buffer_data` is
 	 *  due: set by the run of the cipher that composed the whole
@@ -1168,7 +1207,7 @@ struct rstx_ral {
 	 *  a reception that does not end SUCCESS erases. @note internal */
 	uint16_t rx_deciphered;
 	/** The active reception's keystream block carried from one data
-	 *  event's decipher to the next, zero outside a reception.
+	 *  event's decipher to the next, with no counter outside a reception.
 	 *  @note internal */
 	struct rstx_ral_keystream rx_keystream;
 	/** The active reception holds data events back, the range of the
@@ -1184,12 +1223,6 @@ struct rstx_ral {
 	uint16_t rx_deferred_to;
 	/** See rx_deferring. @note internal */
 	uint16_t rx_deferred_len;
-	/** The active reception's cipher failed deciphering a data event's
-	 *  range of a frame the received-length rule refuses: the reception
-	 *  emits no further data event and its end report decides its
-	 *  status. Cleared at every scheduling intake and when the
-	 *  reception closes. @note internal */
-	bool rx_reveal_spent;
 
 /** @brief Capacity of the per-instance PacketBuffer metadata pool. */
 #define RSTX_RAL_BUFFER_POOL_SIZE 6
@@ -1221,31 +1254,6 @@ static inline uint16_t rstx_ral_port_mic_len(
 	const struct rstx_ral_packet_buffer *packet)
 {
 	return rstx_ral_port_secured(packet) ? ral->mic_size : 0U;
-}
-
-/**
- * @brief The most octets a reception may store behind the `rsdu` reference.
- *
- * Implementation-level, not an OpenSTX primitive: every port bounds
- * what it stores of a reception by this, beside the room the buffer
- * affords behind the `rsdu` reference. It is the `rsdu_length` the
- * partition was declared at, the longest RSDU the reception accepts,
- * and behind it the MIC of `micSize` octets a protected frame carries
- * (rstx_ral_port_mic_len): a frame longer than that is refused whatever
- * its octets hold and its content is undefined, and no trigger position
- * past the bound names an octet a client can read.
- *
- * @param ral    The receiving RAL instance; its `micSize` decides the
- *               MIC's width.
- * @param packet The PacketBuffer handed to `rx_arm`.
- * @return The storage bound the declaration sets.
- */
-static inline uint16_t rstx_ral_port_rx_bound(
-	const struct rstx_ral *ral,
-	const struct rstx_ral_packet_buffer *packet)
-{
-	return (uint16_t)(packet->partition_rsdu_len +
-			  rstx_ral_port_mic_len(ral, packet));
 }
 
 /**
@@ -1312,8 +1320,8 @@ void rstx_ral_port_on_op_started(struct rstx_ral *ral);
  * instead, which says what the RAL needs to name the deadline
  * missed.
  *
- * A status the transmit end event's Valid Range does not carry ends the
- * transmission ERROR_TX_DATA_LATE instead.
+ * The port reports only a status the transmit end event's Valid Range
+ * carries.
  *
  * @param ral    RAL instance bound to the reporting port.
  * @param status RSTX_RAL_SUCCESS: the frame was transmitted whole.
@@ -1362,43 +1370,6 @@ void rstx_ral_port_on_tx_late(struct rstx_ral *ral, uint16_t octet,
 			      uint16_t due_end, uint16_t commit_pos);
 
 /**
- * @brief Report that the armed TX operation cannot be started at its
- *        target.
- *
- * Implementation-level, not an OpenSTX primitive: part of the platform
- * port contract. The port accepted the arm and then found it can no
- * longer begin the ramp-up in time to transmit the PTA at `tx_at` - on
- * the nRF52, a target deferred past the compare's range that the
- * periodic reading finds due. Nothing of the frame has gone on air and
- * nothing will: a late transmission is never started. Triggers the
- * emission of `RAL_Tx_Schedule_CommandEndEvent` with
- * `ERROR_TX_DATA_LATE` from the calling context.
- *
- * @param ral RAL instance bound to the reporting port.
- */
-void rstx_ral_port_on_tx_unstarted(struct rstx_ral *ral);
-
-/**
- * @brief Report that the armed operation, not started, cannot start since
- *        the port has lost count of the tick counter.
- *
- * Implementation-level, not an OpenSTX primitive: part of the platform
- * port contract. Called once, where `time_lost` turns true, outside any
- * RAL call, after every outcome the port recorded has been reported, and
- * only for an operation whose start has not happened; one that has
- * started runs to its own end, which for a reception whose deadline
- * the port can no longer place is that deadline's timeout, and the port
- * locks no frame from then on, ending a scan with none locked at once.
- * The RAL aborts it through op_abort() and
- * ends a transmission `ERROR_TX_DATA_LATE` and a reception
- * `ERROR_DETECTION_TIMEOUT`, as an operation the radio can no longer
- * start at its requested time.
- *
- * @param ral RAL instance bound to the reporting port.
- */
-void rstx_ral_port_on_time_lost(struct rstx_ral *ral);
-
-/**
  * @brief Report that the armed RX operation concluded.
  *
  * Implementation-level, not an OpenSTX primitive: part of the platform
@@ -1412,10 +1383,12 @@ void rstx_ral_port_on_time_lost(struct rstx_ral *ral);
  * A frame that ended - reported SUCCESS, or ERROR_FRAME_CORRUPTED where
  * its check field failed - is measured against the declaration first: a
  * length the reception does not accept ends it ERROR_FRAME_REJECTED
- * whatever the check field said, the MUST deciding where the SHOULD of
- * a data error would too. A status the receive end event's Valid Range
- * does not carry ends the reception ERROR_FRAME_CORRUPTED instead,
- * delivering no frame.
+ * whatever the check field said, the length rule deciding where the
+ * FCS rule would name ERROR_FRAME_CORRUPTED. So is a frame reported
+ * ERROR_FRAME_TIMEOUT with the length its PHY header stated: the header
+ * was received by the deadline, so the length rule was met first and a
+ * frame it refuses ends ERROR_FRAME_REJECTED. The port reports only a
+ * status the parameter below lists.
  *
  * @param ral         RAL instance bound to the reporting port.
  * @param status      RSTX_RAL_SUCCESS, ERROR_DETECTION_TIMEOUT,
@@ -1430,8 +1403,12 @@ void rstx_ral_port_on_time_lost(struct rstx_ral *ral);
  *                    status.
  * @param rsdu_length `W`: the complete on-air PSDU length the frame's
  *                    PHY header announced, its MIC and FCS included,
- *                    for SUCCESS and ERROR_FRAME_CORRUPTED; 0 for the
- *                    statuses that report no frame.
+ *                    for SUCCESS and ERROR_FRAME_CORRUPTED; for
+ *                    ERROR_FRAME_TIMEOUT the same where that header was
+ *                    received whole by the deadline, its end counted as
+ *                    received at the deadline itself, and
+ *                    RSTX_RAL_PORT_RX_LEN_NONE where it was not; 0 for
+ *                    the statuses that report no frame.
  */
 void rstx_ral_port_on_rx_done(struct rstx_ral *ral, enum rstx_ral_status status,
 			      rstx_ral_instant_t t_rx, uint16_t rsdu_length);
@@ -1451,11 +1428,11 @@ void rstx_ral_port_on_rx_done(struct rstx_ral *ral, enum rstx_ral_status status,
  * smaller of `W - M - F` and the `rsdu_length` the reception's partition
  * was declared at, `F` the FCS octets the length field counts - gets no
  * event, so a port reports `W` with every position it
- * reports. Where the cipher fails deciphering a position's range of a
- * frame whose `W` a length rule refuses, neither that position nor a
- * later one gets an event and the port's rstx_ral_port_on_rx_done()
- * decides the status, so a port may drain positions after the frame
- * ended without changing the outcome.
+ * reports; nor does a position the active reception does not list,
+ * such as one raised for a reception that ended, nor any position of a
+ * frame whose `W` a length rule refuses, whose port's
+ * rstx_ral_port_on_rx_done() decides the status, so a port may drain
+ * positions after the frame ended without changing the outcome.
  *
  * @param ral         RAL instance bound to the reporting port.
  * @param rsdu_index  Octet index whose delivery is reported.

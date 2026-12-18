@@ -139,10 +139,11 @@ OUTCOMES = [
 # frame came from.
 RX_CODES = (2, 3)
 # A reception in a flood slot this node declined as a synchronization
-# source, so it was not synchronized from and not relayed: its header
-# announced no timeframe counter, its payload is not the protocol's
-# length, or Core refused the sync it was offered to. A scan window's
-# declined frame is SCAN_STALE_CODE instead.
+# source, so the node did not go on from it and did not relay it: its
+# payload is not the protocol's length, Core refused the sync it was
+# offered to, or, on a run that protects its frames, the counter that sync
+# set left no room for the next flood timeframe. A scan window's declined
+# frame is SCAN_STALE_CODE instead.
 # It is a reception for the purpose of saying the radio heard something
 # and NOT one for the purpose of saying the node is on the network.
 STALE_CODE = 10
@@ -152,15 +153,16 @@ STALE_CODE = 10
 # timeframe.
 JOIN_CODE = 9
 # The scan window that caught a frame and did not join on it: Core
-# refused the synchronization or the map that follows it, and the node
-# stays scanning, or the frame's counter left no room for the timeframe a
-# join would open on a run that protects its frames, and the node
-# terminates at its next opening. Either way the record carries the
-# counter the node already held.
+# refused the synchronization, and the node stays scanning; or it refused
+# the map that follows it, and the run ends; or the counter the
+# synchronization set left no room for the timeframe a join would open on
+# a run that protects its frames, and the node terminates at its next
+# opening. Either way the record carries the counter the node already
+# held.
 # Like SCAN_IDLE_CODE it is a scan cycle rather than a network timeframe.
 SCAN_REFUSED_CODE = 11
 # The scan window that caught a frame the node declined as not one of the
-# protocol's: no timeframe counter, or a payload of another length. The
+# protocol's, its payload of another length. The
 # node did not join and stays scanning, and the record carries the
 # counter it already held. Like SCAN_IDLE_CODE it is a scan cycle rather
 # than a network timeframe. A console older than this code wrote it as

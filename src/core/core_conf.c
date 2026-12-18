@@ -12,6 +12,25 @@
 #include "core_private.h"
 
 /**
+ * @brief The TFC of the next timeframe Core schedules, which a Get of
+ *        `coreTimeframeCounter` answers.
+ *
+ * The timeframe after the one scheduled last takes one more, modulo
+ * 2^32, and before any is scheduled the first takes the counter as it
+ * stands.
+ *
+ * @param core Core instance.
+ * @return The TFC, below `RSTX_CORE_TFC_LIMIT`.
+ */
+static uint64_t next_tfc(const struct rstx_core *core)
+{
+	if (!core->tf_open) {
+		return core->tf_counter;
+	}
+	return (core->tf_counter + 1u) & (RSTX_CORE_TFC_LIMIT - 1u);
+}
+
+/**
  * @brief Whether a value fits the attribute it is written to.
  *
  * Whether a value fits the attribute's own width, or for the two
@@ -238,25 +257,11 @@ static int config_set(struct rstx_core *core,
 	} else if ((unsigned int)attribute >= RSTX_CORE_ATTR_COUNT) {
 		status = RSTX_CORE_ERROR_UNSUPPORTED;
 	} else if (attribute == RSTX_CORE_ATTR_UPCOMING_SCHEDULE_CAPACITY ||
-		   attribute == RSTX_CORE_ATTR_EXPIRED_SCHEDULE_CAPACITY ||
-		   attribute == RSTX_CORE_ATTR_PRE_PTA_DURATION ||
-		   attribute == RSTX_CORE_ATTR_OCTET_DURATION ||
-		   attribute == RSTX_CORE_ATTR_TRAILER_DURATION ||
-		   attribute == RSTX_CORE_ATTR_MAX_FRAME_LENGTH ||
-		   attribute == RSTX_CORE_ATTR_ACTION_LEAD ||
-		   attribute == RSTX_CORE_ATTR_RX_RMARKER_OFFSET ||
-		   attribute == RSTX_CORE_ATTR_DETECTION_INTERVAL ||
-		   attribute == RSTX_CORE_ATTR_RADIO_TIME_FREQUENCY) {
-		/* The schedule capacities are constant, read-only, and so are
-		 * the three airtimes, the largest frame's length and the radio
-		 * time tick's frequency, which are the bound RAL's as Core read
-		 * them when it was initialised; the detection interval and the
-		 * receive offset are read-only and read again where they are
-		 * read. The next action's lead is
-		 * read-only too: it is Core's own figure from those, the guard
-		 * as it stands and the binding's issue path. */
+		   attribute == RSTX_CORE_ATTR_EXPIRED_SCHEDULE_CAPACITY) {
+		/* The schedule capacities are constant, read-only. */
 		status = RSTX_CORE_ERROR_NOT_ALLOWED;
-	} else if (attribute == RSTX_CORE_ATTR_TU_SIZE &&
+	} else if ((attribute == RSTX_CORE_ATTR_TU_SIZE ||
+		    attribute == RSTX_CORE_ATTR_TX_OFFSET) &&
 		   rstx_core_timeframe_active(core)) {
 		/* coreTuSize is writable only while no timeframe is
 		 * active, fully allocated or not, and the most recently
@@ -264,7 +269,11 @@ static int config_set(struct rstx_core *core,
 		 * allocated and its TU interval has ended. The timeframe
 		 * scheduled next starts at that end whatever the size is
 		 * then, because TREF advances by the span the previous
-		 * timeframe was scheduled with. */
+		 * timeframe was scheduled with.
+		 *
+		 * coreTxOffset is locked alike: it gives every slot of the
+		 * timeframe its TUC, so a write inside one would let two of
+		 * its slots carry one TUC. */
 		status = RSTX_CORE_ERROR_NOT_ALLOWED;
 	} else if (attribute == RSTX_CORE_ATTR_TIMEFRAME_COUNTER &&
 		   core->tf_open) {
@@ -301,11 +310,6 @@ static int config_set(struct rstx_core *core,
 		 * place of the one that was set. One refusal covers
 		 * both. */
 		status = RSTX_CORE_ERROR_INVALID_VALUE;
-	} else if (attribute == RSTX_CORE_ATTR_TIMEFRAME_COUNTER &&
-		   value < rstx_core_timeframe_counter(core)) {
-		/* A write raises the counter and never lowers it, so the
-		 * first timeframe takes no TFC below the one it would take. */
-		status = RSTX_CORE_ERROR_INVALID_VALUE;
 	} else if (attribute == RSTX_CORE_ATTR_RX_GUARD &&
 		   value > (rstx_core_conf_value_t)
 				   rstx_core_rx_guard_max(core)) {
@@ -319,9 +323,8 @@ static int config_set(struct rstx_core *core,
 			core->tu_size = (uint32_t)value;
 			break;
 		case RSTX_CORE_ATTR_TX_OFFSET:
-			/* Every value that fits the field: the bound PHY's
-			 * floor is a figure Core serves and judges
-			 * nowhere. */
+			/* Every value that fits the field: Core refuses
+			 * no offset for what the slot contains. */
 			core->tx_offset_tu = (uint32_t)value;
 			break;
 		case RSTX_CORE_ATTR_SHORT_ADDRESS:
@@ -358,21 +361,13 @@ static int config_set(struct rstx_core *core,
 				core->mic_size = (uint16_t)value;
 			}
 			break;
-		case RSTX_CORE_ATTR_UPCOMING_SCHEDULE_CAPACITY:
-		case RSTX_CORE_ATTR_EXPIRED_SCHEDULE_CAPACITY:
-		case RSTX_CORE_ATTR_PRE_PTA_DURATION:
-		case RSTX_CORE_ATTR_OCTET_DURATION:
-		case RSTX_CORE_ATTR_TRAILER_DURATION:
-		case RSTX_CORE_ATTR_DETECTION_INTERVAL:
-		case RSTX_CORE_ATTR_RADIO_TIME_FREQUENCY:
 		case RSTX_CORE_ATTR_TIMEFRAME_COUNTER:
 			/* The TFC the first timeframe Core schedules takes,
 			 * no timeframe having been scheduled. */
 			core->tf_counter = (uint64_t)value;
 			break;
-		case RSTX_CORE_ATTR_ACTION_LEAD:
-		case RSTX_CORE_ATTR_MAX_FRAME_LENGTH:
-		case RSTX_CORE_ATTR_RX_RMARKER_OFFSET:
+		case RSTX_CORE_ATTR_UPCOMING_SCHEDULE_CAPACITY:
+		case RSTX_CORE_ATTR_EXPIRED_SCHEDULE_CAPACITY:
 		case RSTX_CORE_ATTR_COUNT:
 			/* Unreachable: the read-only attributes and every
 			 * id at or past the count are refused above. Named
@@ -385,6 +380,14 @@ static int config_set(struct rstx_core *core,
 			status = RSTX_CORE_ERROR_UNSUPPORTED;
 			break;
 		}
+	}
+	/* An accepted write of either protection attribute starts a new
+	 * protection epoch (rstx_core_security_epoch), a refused one
+	 * changes nothing. */
+	if (status == RSTX_CORE_SUCCESS &&
+	    (attribute == RSTX_CORE_ATTR_SECURITY_ENABLED ||
+	     attribute == RSTX_CORE_ATTR_SECURITY_KEY)) {
+		rstx_core_security_epoch_next(core);
 	}
 	if (attribute == RSTX_CORE_ATTR_SECURITY_KEY) {
 		/* The record a write of TRUE reads: whether the last key
@@ -405,6 +408,10 @@ int rstx_core_config_set(struct rstx_core *core,
 			 enum rstx_core_conf_attr attribute,
 			 rstx_core_conf_value_t value)
 {
+	if (rstx_core_unprocessed(core)) {
+		return -EIO;
+	}
+
 	return config_set(core, attribute, value, false, NULL, 0u);
 }
 
@@ -412,6 +419,10 @@ int rstx_core_config_set_octets(struct rstx_core *core,
 				enum rstx_core_conf_attr attribute,
 				const uint8_t *value, size_t value_len)
 {
+	if (rstx_core_unprocessed(core)) {
+		return -EIO;
+	}
+
 	return config_set(core, attribute, 0u, true, value, value_len);
 }
 
@@ -421,6 +432,10 @@ int rstx_core_config_get(struct rstx_core *core,
 	struct rstx_core_event evt = { .id = RSTX_CORE_EVT_CONFIG_GET_END };
 	enum rstx_core_status status = RSTX_CORE_SUCCESS;
 	rstx_core_conf_value_t value = 0;
+
+	if (rstx_core_unprocessed(core)) {
+		return -EIO;
+	}
 
 	if ((unsigned int)attribute >= RSTX_CORE_ATTR_COUNT) {
 		/* The range guard the Set carries, moved here so the
@@ -471,65 +486,9 @@ int rstx_core_config_get(struct rstx_core *core,
 	case RSTX_CORE_ATTR_MIC_SIZE:
 		value = core->mic_size;
 		break;
-	case RSTX_CORE_ATTR_PRE_PTA_DURATION:
-		/* The RAL's `phyPrePtaDuration` as the Configuration Service
-		 * answered it at initialisation. */
-		value = core->pre_pta_air;
-		break;
-	case RSTX_CORE_ATTR_OCTET_DURATION:
-		/* The airtime RAL_Time_Airtime_Command answered at
-		 * initialisation for a one-octet unprotected RSDU less the
-		 * one it answered for an empty one. */
-		value = core->octet_air;
-		break;
-	case RSTX_CORE_ATTR_TRAILER_DURATION:
-		/* The airtime RAL_Time_Airtime_Command answered at
-		 * initialisation for an empty unprotected RSDU: what follows
-		 * a frame's payload and MIC, its frame check sequence and
-		 * what the PHY airs behind it. */
-		value = core->trailer_air;
-		break;
-	case RSTX_CORE_ATTR_DETECTION_INTERVAL:
-		/* The RAL's `phyDetectionInterval` as the Configuration
-		 * Service answers it now, read again here and at each
-		 * reception Core submits, which a reception that detects
-		 * nothing runs past its late edge. */
-		rstx_core_calibration_refresh(core);
-		value = core->rx_detect;
-		break;
-	case RSTX_CORE_ATTR_RX_RMARKER_OFFSET:
-		/* The RAL's `phyRxRmarkerOffset` as the Configuration Service
-		 * answers it now, read again here and before each action Core
-		 * submits, by which a reception that receives a frame ends
-		 * after that frame's end on air; 0 where the RAL does not
-		 * support it. */
-		rstx_core_calibration_refresh(core);
-		value = core->rx_rmarker;
-		break;
-	case RSTX_CORE_ATTR_RADIO_TIME_FREQUENCY:
-		/* The RAL's `radioTimeFrequency` as the Configuration Service
-		 * answered it at initialisation, which every conversion Core
-		 * makes between its two clocks takes. */
-		value = core->radio_freq_hz;
-		break;
-	case RSTX_CORE_ATTR_ACTION_LEAD:
-		/* The interval the action after a slot needs between this
-		 * slot's conclusion and its own expected PTA for Core to issue
-		 * its RAL command, from the RAL's leads as Core read them last,
-		 * the transmit calibration read again here, and `coreRxGuard`
-		 * as it stands, increased by the binding's issue path. */
-		rstx_core_calibration_refresh(core);
-		value = rstx_core_action_lead(core);
-		break;
 	case RSTX_CORE_ATTR_TIMEFRAME_COUNTER:
 		/* The TFC of the next timeframe Core schedules. */
-		value = rstx_core_timeframe_counter(core);
-		break;
-	case RSTX_CORE_ATTR_MAX_FRAME_LENGTH:
-		/* `rsduMaxLength`, which bounds the octets of Core header,
-		 * payload and MIC a frame carries together, as Core read it
-		 * at initialisation. */
-		value = core->rsdu_max_length;
+		value = next_tfc(core);
 		break;
 	case RSTX_CORE_ATTR_COUNT:
 		/* Unreachable: the range guard above takes it. Named
@@ -562,4 +521,24 @@ void rstx_core_system_time_accuracy_set(struct rstx_core *core, uint64_t ppb)
 uint64_t rstx_core_system_time_accuracy_get(const struct rstx_core *core)
 {
 	return core->sys_accuracy_ppb;
+}
+
+/**
+ * @brief Every protection epoch any Core instance of this image has taken.
+ *
+ * Counted so a value is never taken twice, by one instance or by two: an
+ * instance initialised again starts an epoch no earlier one of it held.
+ * Core's commands of every instance run in one context, so the count
+ * needs no lock.
+ */
+static uint64_t security_epochs_taken;
+
+void rstx_core_security_epoch_next(struct rstx_core *core)
+{
+	core->security_epoch = ++security_epochs_taken;
+}
+
+uint64_t rstx_core_security_epoch(const struct rstx_core *core)
+{
+	return core->security_epoch;
 }

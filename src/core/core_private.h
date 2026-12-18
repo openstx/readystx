@@ -26,10 +26,12 @@
 
 /*
  * Core header wire format. The layout is the drawn Frame format
- * section's (core-overview.md); the octet order, which the section
- * leaves open, is ReadySTX's own rule, stated over the fields this
- * Core writes - little-endian, low FC bits in the first octet on
- * air:
+ * section's (core-overview.md), in the order its figure draws; that
+ * order, the octet order and the significance of a multi-bit FC value,
+ * which the section's sentences leave open, are ReadySTX's own rule,
+ * stated over the fields this Core writes - the figure's order,
+ * little-endian, low FC bits in the first octet on air, a multi-bit FC
+ * value's least significant bit at its lowest bit number:
  *
  *   FC       2      Frame Control, always present
  *   Dst PAN  0/2    present iff Dest Addr Mode is not NONE
@@ -223,6 +225,26 @@ void rstx_core_pairing_record(struct rstx_core *core,
  */
 int rstx_core_tref_pair(struct rstx_core *core);
 /**
+ * @brief Capture TREF's radio time from a pair read now, and move by it.
+ *
+ * core_exec.c: the capture `rstx_core_tref_pair` makes after a wake, and
+ * the one a Set makes where no pairing holds, from a pair the caller
+ * read: TREF's radio time is taken from the system time
+ * elapsed since TREF, TREF's system time as the pair Core holds
+ * extrapolates it, and every radio instant Core derived from TREF moves
+ * by what TREF's radio time moved - the interval end of a slot the RAL
+ * ran included - while a slot whose operation is submitted keeps its
+ * own. Records no pairing; the caller does.
+ *
+ * @param core The Core instance, holding a TREF.
+ * @param sys_now The system instant of the pair.
+ * @param radio_now The radio instant of the pair.
+ * @return What TREF's radio time moved by, modulo the counter's period.
+ */
+uint64_t rstx_core_tref_correct(struct rstx_core *core,
+				rstx_system_instant_t sys_now,
+				rstx_ral_instant_t radio_now);
+/**
  * @brief Find the retained expired entry of a handle.
  *
  * @param core The Core instance.
@@ -244,10 +266,6 @@ struct rstx_core_expired *rstx_core_expired_find(struct rstx_core *core,
  */
 bool rstx_core_schedule_has_future_slot(struct rstx_core *core);
 
-/* The smallest coreTxOffset that covers the bound PHY's on-air lead
- * ahead of the PTA, in TU. */
-uint32_t rstx_core_tx_offset_floor_tu(const struct rstx_core *core);
-
 /**
  * @brief Re-evaluate the sleep window the first action holds.
  *
@@ -261,9 +279,9 @@ uint32_t rstx_core_tx_offset_floor_tu(const struct rstx_core *core);
 void rstx_core_sleep_resume(struct rstx_core *core);
 
 /**
- * @brief `coreActionLead`, in radio ticks.
+ * @brief The action lead, in radio ticks.
  *
- * core_exec.c: `coreActionLead`, the interval Core needs between an
+ * core_exec.c: the interval Core needs between an
  * action's conclusion and the expected PTA of the action after it to
  * issue that action's RAL command, as the discovery tail and the late
  * drift share reserve it.
@@ -303,12 +321,31 @@ void rstx_core_retarget_queued(struct rstx_core *core, uint64_t delta_radio,
  *
  * core_exec.c: the most recently scheduled timeframe is active until it
  * is fully allocated and its end has passed, compared as a skip's end
- * is.
+ * is, and one that was not active when a Set or a synchronization
+ * succeeded stays so.
  *
  * @param core The Core instance.
  * @return True until it is fully allocated and its end has passed.
  */
 bool rstx_core_timeframe_active(struct rstx_core *core);
+
+/**
+ * @brief Leave where it ran what has run to completion, before a new
+ *        TREF moves the grid.
+ *
+ * core_exec.c: a timeframe no longer active is marked ended, the latest
+ * skip's end is forgotten once it has passed, and the entries that have
+ * run to completion, a timeframe start before the current one among
+ * them, keep their ends, so the move shifts none of them.
+ *
+ * @param core The Core instance.
+ * @param sys_now The system instant of the pair the command read.
+ * @param radio_now The radio instant of that pair.
+ * @param measured Whether that pair was read now.
+ */
+void rstx_core_grid_settle(struct rstx_core *core,
+			   rstx_system_instant_t sys_now,
+			   rstx_ral_instant_t radio_now, bool measured);
 
 /* Read the RAL's calibration-dependent quantities again; documented at
  * its definition in core_exec.c. */
@@ -565,15 +602,36 @@ static inline rstx_ral_instant_t rstx_core_mask_radio(const struct rstx_core *co
  * result, and a result that does not is held at the widest value
  * rather than wrapped.
  *
+ * The result depends on the ratio num : den alone and not on its terms:
+ * it is floor((|ticks| * num + floor(den / 2)) / den), and scaling both
+ * terms by g adds to that numerator at most floor(g / 2), which is
+ * below the gap of g to the next multiple of g * den; so a caller
+ * passes the ratio in its lowest terms (`ratio_rad`, `ratio_sys`).
+ * Where the magnitude fits 32 bits and both terms 16, every
+ * intermediate of the same computation fits 32 bits but the quotient's
+ * product, and it is formed so: the same value, without a 64-bit
+ * division.
+ *
  * @param ticks The tick count.
- * @param num The target frequency.
- * @param den The source frequency.
+ * @param num The target frequency, or its side of the ratio.
+ * @param den The source frequency, or its side of the ratio.
  * @return The converted count, held at the widest value where it does not fit.
  */
 static inline int64_t rstx_core_scale_round(int64_t ticks, uint64_t num,
 					    uint64_t den)
 {
 	uint64_t mag = (ticks < 0) ? -(uint64_t)ticks : (uint64_t)ticks;
+
+	if ((mag >> 32) == 0u && (num >> 16) == 0u && /* bare: shift 32, shift 16 */
+	    den != 0u && (den >> 16) == 0u) { /* bare: shift 16 */
+		uint32_t m = (uint32_t)mag;
+		uint32_t d = (uint32_t)den;
+		uint32_t n = (uint32_t)num;
+		uint64_t fit = (uint64_t)(m / d) * n +
+			       ((m % d) * n + d / 2u) / d; /* bare: round 2u */
+
+		return (ticks < 0) ? -(int64_t)fit : (int64_t)fit;
+	}
 	uint64_t whole = mag / den;
 	uint64_t part = ((mag % den) * num + den / 2) / den; /* bare: round 2 */
 	uint64_t scaled;
@@ -645,7 +703,18 @@ static inline uint64_t rstx_core_sys_tick_ticks(const struct rstx_core *core)
  *
  * Signed system-tick interval to radio ticks. Exact when the port
  * declares an integer radio-per-system-tick ratio; otherwise scaled
- * by the frequency quotient, rounded to nearest.
+ * by the frequency quotient, rounded to nearest, a half away from zero.
+ * A TREF extrapolated from a reading takes the later tick at a half
+ * instead, through rstx_core_sys_to_rad_later().
+ *
+ * The product of the integer ratio is formed in the unsigned domain,
+ * modulo 2^64: a distance from an instant left behind grows without
+ * bound, a signed product past the 64-bit range is undefined in C, and
+ * every caller that can be handed such a distance reduces the result
+ * modulo the counter's period, where the wrapped product is the right
+ * one. The quotient path saturates at the 64-bit range instead
+ * (rstx_core_scale_round), so there a distance that far gives a defined
+ * value and not that one.
  *
  * @param core The Core instance.
  * @param dsys The interval in system ticks.
@@ -655,10 +724,87 @@ static inline int64_t rstx_core_sys_to_rad(const struct rstx_core *core,
 					   int64_t dsys)
 {
 	if (core->rad_per_sys != 0) {
-		return dsys * (int64_t)core->rad_per_sys;
+		return (int64_t)((uint64_t)dsys * core->rad_per_sys);
 	}
-	return rstx_core_scale_round(dsys, core->radio_freq_hz,
-				     core->port->system_time_freq_hz);
+	return rstx_core_scale_round(dsys, core->ratio_rad, core->ratio_sys);
+}
+
+/**
+ * @brief Convert the system-tick distance from a reading to TREF to
+ * radio ticks, the later tick at a half.
+ *
+ * As rstx_core_sys_to_rad(), except that on the frequency quotient a
+ * distance whose conversion lies exactly halfway between two radio
+ * ticks takes the later one, whichever side of the reading TREF lies:
+ * rstx_core_scale_round() rounds a half away from zero, which is the
+ * later tick ahead of the reading and the earlier one behind it, so a
+ * half behind it is moved one tick on. With an integer ratio the
+ * conversion is exact and there is no half.
+ *
+ * @param core The Core instance.
+ * @param dsys The distance from the reading's system time to TREF's, in
+ *        system ticks.
+ * @return The distance in radio ticks.
+ */
+static inline int64_t rstx_core_sys_to_rad_later(const struct rstx_core *core,
+						 int64_t dsys)
+{
+	int64_t dradio = rstx_core_sys_to_rad(core, dsys);
+	uint64_t mag;
+
+	if (core->rad_per_sys == 0 && dsys < 0) {
+		mag = -(uint64_t)dsys;
+		if (2u * ((mag % core->ratio_sys) * core->ratio_rad % /* bare: round 2u */
+			  core->ratio_sys) == core->ratio_sys) {
+			dradio += 1;
+		}
+	}
+	return dradio;
+}
+
+/**
+ * @brief Convert the system time a capture spans to radio ticks, taking
+ *        up the previous capture's rounding.
+ *
+ * Exact where the port declares an integer ratio. On the frequency
+ * quotient the interval is scaled less the fraction of a radio tick
+ * @p rem says TREF's radio time as stored lies before the instant the
+ * previous capture's conversion gave, rounded to nearest, and @p rem
+ * becomes what this rounding leaves: so the fractions the captures
+ * round away do not sum, and TREF's radio time lies within half a
+ * radio tick of the conversion of all the system time the captures
+ * spanned. An interval that runs backwards is converted as
+ * rstx_core_sys_to_rad() converts it and leaves no remainder.
+ *
+ * @param core The Core instance.
+ * @param dsys The system time the capture spans, in system ticks.
+ * @param rem The remainder, in units of 1/system_time_freq_hz of a
+ *        radio tick, within half a radio tick; updated.
+ * @return The interval in radio ticks.
+ */
+static inline int64_t rstx_core_capture_rad(const struct rstx_core *core,
+					    int64_t dsys, int64_t *rem)
+{
+	uint64_t fr = core->radio_freq_hz;
+	uint64_t fs = core->port->system_time_freq_hz;
+	uint64_t whole, part, pq;
+	int64_t t, frac;
+
+	if (core->rad_per_sys != 0 || dsys < 0) {
+		*rem = 0;
+		return rstx_core_sys_to_rad(core, dsys);
+	}
+	whole = (uint64_t)dsys / fs;
+	part = (uint64_t)dsys % fs * fr;
+	pq = part / fs;
+	t = (int64_t)(part % fs) - *rem;
+	frac = rstx_core_floordiv(2 * t + (int64_t)fs, 2 * (int64_t)fs); /* bare: round 2 */
+	if (whole > ((uint64_t)INT64_MAX - pq - 1u) / fr) {
+		*rem = 0;
+		return INT64_MAX;
+	}
+	*rem = frac * (int64_t)fs - t;
+	return (int64_t)(whole * fr + pq) + frac;
 }
 
 /**
@@ -691,8 +837,8 @@ static inline uint64_t rstx_core_age_radio(const struct rstx_core *core,
 		return UINT64_MAX;
 	}
 	return (uint64_t)rstx_core_scale_round((int64_t)age_sys,
-					       core->radio_freq_hz,
-					       core->port->system_time_freq_hz);
+					       core->ratio_rad,
+					       core->ratio_sys);
 }
 
 /**
@@ -717,8 +863,7 @@ static inline int64_t rstx_core_rad_to_sys(const struct rstx_core *core,
 	if (core->rad_per_sys != 0) {
 		return rstx_core_scale_round(dradio, 1, core->rad_per_sys);
 	}
-	return rstx_core_scale_round(dradio, core->port->system_time_freq_hz,
-				     core->radio_freq_hz);
+	return rstx_core_scale_round(dradio, core->ratio_sys, core->ratio_rad);
 }
 
 /**
@@ -801,6 +946,51 @@ static inline int64_t rstx_core_radio_diff_near(const struct rstx_core *core,
 }
 
 /**
+ * @brief A radio interval past a system instant, at the nominal ratio.
+ *
+ * The system instant `ticks` radio ticks past `base`, which lies `frac`
+ * past the start of its system time tick, converted at the nominal ratio
+ * and floored to a tick; `*rem`, where non-NULL, receives the part of a
+ * tick the floor drops, in the units `frac` is given in (radio ticks
+ * where the binding declares an integer ratio, otherwise radio ticks
+ * times the system time frequency). An advance at the nominal ratio
+ * carries it to the next, so successive advances convert their spans
+ * together.
+ *
+ * The quotient path splits `ticks` at the radio frequency before it
+ * scales them, so no intermediate leaves 64 bits unless the instant
+ * itself would.
+ *
+ * @param core The Core instance.
+ * @param base The system instant the interval starts at.
+ * @param frac The part of a tick `base` carries.
+ * @param ticks The interval in radio ticks.
+ * @param rem Where non-NULL, receives the part of a tick left over.
+ * @return The instant in system time.
+ */
+static inline rstx_system_instant_t rstx_core_nominal_sys(
+	const struct rstx_core *core, rstx_system_instant_t base,
+	uint64_t frac, uint64_t ticks, uint64_t *rem)
+{
+	uint64_t whole, num, den;
+
+	if (core->rad_per_sys != 0) {
+		whole = 0u;
+		num = ticks;
+		den = core->rad_per_sys;
+	} else {
+		den = core->radio_freq_hz;
+		whole = ticks / den * core->port->system_time_freq_hz;
+		num = ticks % den * core->port->system_time_freq_hz;
+	}
+	num += frac;
+	if (rem != NULL) {
+		*rem = num % den;
+	}
+	return base + (rstx_system_instant_t)(whole + num / den);
+}
+
+/**
  * @brief A radio instant expressed in system time from a correspondence pair.
  *
  * A radio instant expressed in system time from a correspondence pair
@@ -811,7 +1001,8 @@ static inline int64_t rstx_core_radio_diff_near(const struct rstx_core *core,
  * the later of two where the extrapolation lies halfway between them.
  * Every TREF Core establishes from a radio instant is expressed this
  * way - by a synchronization, with the start of every timeframe
- * scheduled behind it, and at every timeframe transition - so the two
+ * scheduled behind it, and at the accept of every timeframe advancing
+ * it - so the two
  * expressions of one TREF differ by the conversion of the interval
  * from the pair to it and never by an error carried from an earlier
  * timeframe.
@@ -876,6 +1067,32 @@ static inline rstx_system_instant_t rstx_core_tref_sys_at(
 }
 
 /**
+ * @brief Start a new protection epoch on the instance
+ *        (rstx_core_security_epoch).
+ *
+ * @param core The Core instance.
+ */
+void rstx_core_security_epoch_next(struct rstx_core *core);
+
+/**
+ * @brief Whether the instance processes no command.
+ *
+ * A Core whose initialisation failed after it cleared the instance holds
+ * none of the RAL's values a command is judged or placed with, so it
+ * processes no command: the command returns -EIO, the code
+ * rstx_core_init() reported the failure with, emits no end event and
+ * issues nothing to the RAL. No status of any end event fits every
+ * command, so the binding's return is the only report.
+ *
+ * @param core The Core instance.
+ * @return True where the instance's initialisation failed.
+ */
+static inline bool rstx_core_unprocessed(const struct rstx_core *core)
+{
+	return core->init_failed;
+}
+
+/**
  * @brief The int a command returns for the status its end event carried.
  *
  * Convenience int mirror of the synchronously emitted status; the
@@ -909,6 +1126,8 @@ static inline int rstx_core_status_ret(enum rstx_core_status status)
 	case RSTX_CORE_ERROR_NO_TIMEFRAME:
 	case RSTX_CORE_ERROR_NOT_ALLOWED:
 		return -EPERM;
+	case RSTX_CORE_ERROR_START_PASSED:
+		return -ETIME;
 	case RSTX_CORE_ERROR_UNSUPPORTED:
 		return -ENOTSUP;
 	case RSTX_CORE_ERROR_OVERRUN:

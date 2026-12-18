@@ -13,13 +13,16 @@
  * RSTX_TIMER_BASE_ADDR and enforces that the node stays disabled so no
  * Zephyr driver claims it. CC usage is documented in nrf52_private.h.
  *
- * The port declares a 64-bit counter on a TIMER that counts 32 bits,
- * so radio time is the TIMER's count extended in software - each
- * reading adds the TIMER's advance since the previous one
- * (nrf52_bridge.h) - plus an offset. The extension is exact while two
- * readings are less than one TIMER period (2^32 ticks, 268 s at 16
- * MHz) apart, and a kernel timer reads the counter every 2^30 ticks of
- * it so that no idle interval, however long, breaks that.
+ * The port declares the TIMER's own 32 bits, so the radio time it
+ * serves is the TIMER's count plus an offset, modulo 2^32, with nothing
+ * between the TIMER and the value served (nrf52_port.c, time_now). The
+ * port's own count, which every function here reads and writes, is
+ * that count extended by the TIMER's wraps - each reading adds the
+ * TIMER's advance since the previous one (nrf52_bridge.h) - so that a
+ * reception's window and deadlines keep their distances past half a
+ * period; a kernel timer reads the counter every 2^30 ticks so that the
+ * extension stays exact on an idle port. Its low 32 bits are the served
+ * counter whatever the extension holds.
  *
  * The offset exists because the counter does not run in `SLEEP`. The
  * port releases the HF crystal there and only there, and the TIMER is
@@ -47,22 +50,15 @@
  * to the write is longer than any such distance would have to be to mean
  * anything.
  *
- * A target is armed on the compare only once it lies within half the
- * TIMER's period of the counter, because the compare register holds 32
- * bits and the arm's own checks are signed differences over them. A
- * target further out - which a 64-bit counter admits - is DEFERRED: the
- * compare stays parked and the kernel timer that keeps the extension
- * within one wrap re-parks it on every reading and arms the target on
- * the first reading that finds it within range, a quarter period or
- * more before it is due. The radio is already programmed beneath the
- * deferred target (the port powers nothing down beneath an armed
- * operation), but its start route and the compare's interrupt are enabled
- * by the reading that writes the target and not by the arm, so a park
- * position the counter reaches while the target waits - a reading delayed
- * past it, a debugger halt across it - starts nothing, and the compare
- * that reading writes is what starts the operation. A target further
- * BEHIND the counter than that is refused, as a missed target: its low
- * 32 bits read as ahead.
+ * A target is armed on the compare only strictly less than half the
+ * TIMER's period from the counter, because the compare register holds
+ * 32 bits and the arm's own checks are signed differences over them. A
+ * target half the period or more from the counter on either side is
+ * refused before the write, as a missed target: its low 32 bits would
+ * read as lying on the other side, or on neither. The arm writes every
+ * target it keeps at once and holds none for later: every target the
+ * RAL accepts at the port's 32 bits lies less than half a period ahead
+ * of the arm's reading.
  */
 
 #include <zephyr/drivers/timer/nrf_rtc_timer.h>
@@ -86,17 +82,15 @@ LOG_MODULE_REGISTER(readystx_nrf52_timer, CONFIG_READYSTX_LOG_LEVEL);
 #define RSTX_TIMER ((NRF_TIMER_Type *)(uintptr_t)(RSTX_TIMER_BASE_ADDR))
 
 /** Half the 32-bit compare wrap (~134 s at 16 MHz), out of reach of any
- * target the compare is armed with. While a target is deferred the
- * epoch reading below moves the parked compare on long before the
- * counter reaches it; a parked compare reached all the same is harmless,
- * since no route from it is enabled while no operation is armed or while
- * its target is deferred, and its event starts nothing. */
+ * target the compare is armed with. A parked compare the counter reaches
+ * all the same is harmless: no route from it is enabled while no
+ * operation is armed, and its event starts nothing. */
 #define RSTX_TIMER_CC_PARK_TICKS 0x80000000U
 
 /** How often the counter is read whether anybody asks or not: a quarter
  * of the TIMER's period, 2^30 ticks = 67.1 s at 16 MHz. Well inside the
- * one period the extension needs, and a deferred target first found
- * within the arm range is then still a quarter period away. */
+ * one period the extension needs, and a deferred receive deadline first
+ * found within the arm range is then still a quarter period away. */
 #define RSTX_TIMER_EPOCH_US ((1U << 30) / 16U)
 
 /**
@@ -109,11 +103,6 @@ static uint64_t timer_offset;
 static uint64_t timer_raw_ext;
 /** The state of the bridged interval. */
 static struct rstx_nrf52_bridge timer_bridge;
-/** A target in radio time the compare is not armed with yet because it
- * lies beyond the arm range; cleared by every park and every arm. */
-static bool sched_deferred;
-/** The deferred target, in radio time, while sched_deferred is set. */
-static uint64_t sched_target;
 /** A receive deadline the deadline compare is not armed with yet because
  * it lies beyond the arm range: `dl_dist` ticks past the extended reading
  * `dl_origin`. Cleared by every park of that compare and every write. */
@@ -122,13 +111,6 @@ static bool dl_deferred;
 static uint64_t dl_origin;
 /** The ticks a deferred deadline lies past dl_origin. */
 static struct rstx_nrf52_ticks dl_dist;
-
-/** Radio time has lost a TIMER wrap since boot. */
-static bool timer_lost;
-/** The always-on counter's tick at the last continuity check. */
-static uint64_t chk_lf;
-/** Radio time at the last continuity check. */
-static uint64_t chk_time;
 
 /** The periodic reading (RSTX_TIMER_EPOCH_US), started with the clock
  * and delivered on the system work queue (nrf52_alarm.h): the kernel
@@ -188,14 +170,12 @@ static uint64_t timer_ext_capture(uint8_t cc)
 }
 
 /**
- * @brief Park CC[SCHEDULE] out of reach and drop a deferred target.
+ * @brief Park CC[SCHEDULE] out of reach.
  *
- * Park the schedule compare out of reach and drop any deferred target.
- * Interrupts locked.
+ * Park the schedule compare out of reach. Interrupts locked.
  */
 static void timer_park_locked(void)
 {
-	sched_deferred = false;
 	nrf_timer_cc_set(RSTX_TIMER,
 			 (nrf_timer_cc_channel_t)RSTX_NRF52_CC_SCHEDULE,
 			 timer_raw_now() + RSTX_TIMER_CC_PARK_TICKS);
@@ -221,92 +201,6 @@ static void timer_park_deadline_locked(void)
 						  RSTX_NRF52_CC_DEADLINE));
 }
 
-/**
- * @brief Check radio time against the always-on counter.
- *
- * A reading that extends the TIMER more than one period after the one
- * before it misses a wrap, which a work queue stalled for that long, or
- * a debugger halt the system clock counts, produces. Radio time is then
- * a whole period short of the always-on counter's span since the last
- * check, and is declared lost (rstx_nrf52_timer_wrap_missed). Skipped
- * while the bridge is open: the TIMER is stopped and wraps nothing.
- * Interrupts locked.
- *
- * @return True where this check declared the loss.
- */
-static bool timer_check_locked(void)
-{
-	uint64_t lf;
-	uint64_t t;
-	bool found = false;
-
-	if (timer_bridge.open) {
-		return false;
-	}
-	lf = rstx_nrf52_lf_now();
-	t = timer_ext_now() + timer_offset;
-	if (!timer_lost &&
-	    rstx_nrf52_timer_wrap_missed(t - chk_time, lf - chk_lf)) {
-		timer_lost = true;
-		found = true;
-		/* Handed to the port inside this lock, so no ADDRESS capture
-		 * locks a frame between the declaration and the port's
-		 * flag. */
-		rstx_nrf52_port_time_lost();
-	}
-	chk_lf = lf;
-	chk_time = t;
-	return found;
-}
-
-/**
- * @brief Report a loss just declared.
- *
- * Logged once, so the console says why the node goes off air; the
- * check that declared it has handed it to the port. A receive
- * deadline still deferred can no longer be placed, so it is reported
- * expired here, on whichever check declared the loss, and the reception
- * ends at once with its timeout status. Callable with interrupts
- * locked.
- */
-static void timer_lost_report(void)
-{
-	unsigned int key = irq_lock();
-	bool deadline_due = dl_deferred;
-
-	if (deadline_due) {
-		timer_park_deadline_locked();
-	}
-	irq_unlock(key);
-	LOG_ERR("radio time lost: a TIMER wrap was missed; off air until "
-		"reboot");
-	if (deadline_due) {
-		rstx_nrf52_port_deadline();
-	}
-}
-
-bool rstx_nrf52_timer_lost(void)
-{
-	unsigned int key = irq_lock();
-	bool found = timer_check_locked();
-	bool lost = timer_lost;
-
-	irq_unlock(key);
-	if (found) {
-		timer_lost_report();
-	}
-	return lost;
-}
-
-void rstx_nrf52_timer_check_base(void)
-{
-	unsigned int key = irq_lock();
-
-	chk_lf = rstx_nrf52_lf_now();
-	chk_time = timer_ext_now() + timer_offset;
-	irq_unlock(key);
-}
-
 void rstx_nrf52_timer_start(void)
 {
 	unsigned int key = irq_lock();
@@ -314,7 +208,6 @@ void rstx_nrf52_timer_start(void)
 	timer_offset = 0;
 	timer_raw_ext = 0;
 	timer_bridge = (struct rstx_nrf52_bridge){0};
-	sched_deferred = false;
 	dl_deferred = false;
 
 	nrf_timer_task_trigger(RSTX_TIMER, NRF_TIMER_TASK_STOP);
@@ -323,9 +216,6 @@ void rstx_nrf52_timer_start(void)
 	nrf_timer_prescaler_set(RSTX_TIMER, 0); /* f_TIMER = 16 MHz */
 	nrf_timer_task_trigger(RSTX_TIMER, NRF_TIMER_TASK_CLEAR);
 	nrf_timer_task_trigger(RSTX_TIMER, NRF_TIMER_TASK_START);
-	timer_lost = false;
-	chk_lf = rstx_nrf52_lf_now();
-	chk_time = 0;
 	irq_unlock(key);
 
 	rstx_nrf52_reading_start(&timer_epoch, nrf52_timer_epoch_reading,
@@ -435,9 +325,7 @@ static int timer_compare_write(uint64_t raw_target)
 	 * the event is cleared, so a compare that fires between this
 	 * reading and the park is cleared rather than left latched.
 	 * Nothing has started from it: the arms enable the route from the
-	 * event only after this returns, and the epoch reading only
-	 * behind a write this has passed, the target it writes lying more
-	 * than the margin ahead.
+	 * event only after this returns.
 	 */
 	if (!rstx_nrf52_timer_compare_ahead((uint32_t)raw_target,
 					    timer_raw_now())) {
@@ -502,10 +390,7 @@ int rstx_nrf52_timer_arm_deadline(uint64_t from, struct rstx_nrf52_ticks dt)
 	int ret;
 
 	timer_park_deadline_locked();
-	if (!rstx_nrf52_deadline_writable(remain) && timer_lost) {
-		/* Not placeable against a lost count: expired at once. */
-		ret = RSTX_NRF52_TIMER_REACHED;
-	} else if (!rstx_nrf52_deadline_writable(remain)) {
+	if (!rstx_nrf52_deadline_writable(remain)) {
 		dl_origin = ext;
 		dl_dist = remain;
 		dl_deferred = true;
@@ -574,20 +459,12 @@ int rstx_nrf52_timer_arm_schedule(uint64_t target)
 	nrf_timer_event_clear(RSTX_TIMER, event);
 
 	ahead = (int64_t)(target - timer_offset - now);
-	if (ahead <= -RSTX_NRF52_TIMER_ARM_RANGE_TICKS) {
-		/* Behind the counter by more than the compare's 32 bits
+	if (ahead <= -RSTX_NRF52_TIMER_ARM_RANGE_TICKS ||
+	    ahead >= RSTX_NRF52_TIMER_ARM_RANGE_TICKS) {
+		/* Further from the counter than the compare's 32 bits
 		 * order: missed, whatever the reading after a write would
-		 * make of its low half. */
-		goto out;
-	}
-	if (ahead >= RSTX_NRF52_TIMER_ARM_RANGE_TICKS) {
-		/* Too far out for the compare's 32 bits: parked, and
-		 * written by the epoch reading once it is in range, which
-		 * then enables the start route and the compare's interrupt
-		 * (rstx_nrf52_port_route_on). The caller leaves both off. */
-		sched_target = target;
-		sched_deferred = true;
-		err = RSTX_NRF52_TIMER_DEFERRED;
+		 * make of its low half. No target the RAL accepts lies that
+		 * far ahead, so the arm holds none for a later write. */
 		goto out;
 	}
 	err = timer_compare_write(target - timer_offset);
@@ -600,94 +477,29 @@ out:
  * @brief The periodic reading of the radio clock.
  *
  * The epoch reading, on the system work queue: it keeps the extension
- * within one TIMER period on an idle port, and it is where a deferred
- * target reaches the compare. It parks the compare half a period ahead of
- * itself first and clears the event the old park position may have raised,
- * which started nothing: beneath a deferred target neither the start route
- * nor the compare's interrupt is enabled. A target still beyond the arm
- * range then waits on, the park position - half a period from where it was
- * written, and no later than the target - not reached while the readings
- * come on time, and starting nothing where a delayed reading finds it
- * reached. One found in range and more than the margin ahead is written,
- * with a quarter period or more to spare while the readings come on time,
- * on a radio the arm already programmed, and only behind a write that
- * holds are the route and the interrupt enabled
- * (rstx_nrf52_port_route_on). One found due, behind the counter or inside
- * the margin - which only a kernel timer delayed a quarter of the TIMER's
- * period past its own can produce - is not written: no compare will start
- * it, and a late operation is never started, so the compare stays parked
- * and the port concludes the operation unstarted, nothing of it having
- * gone on air.
+ * within one TIMER period on an idle port, and it is where a receive
+ * deadline deferred past the compare's range reaches its compare.
  */
 static void nrf52_timer_epoch_reading(void)
 {
 	unsigned int key = irq_lock();
-	/* The loss is checked first: a reading a missed wrap left a period
-	 * short would find a target past due in range, and a deferred
-	 * target is not armed against a count that is lost. */
-	bool found = timer_check_locked();
 	uint64_t now = timer_ext_now();
-	bool unstarted = false;
 	bool deadline_due = false;
 
-	if (sched_deferred && !timer_bridge.open) {
-		int64_t ahead = (int64_t)(sched_target - timer_offset - now);
-		enum rstx_nrf52_deferral step = timer_lost ?
-			RSTX_NRF52_DEFERRAL_DUE : rstx_nrf52_timer_deferral(ahead);
-
-		/* Parked half a period ahead of this reading first, so the
-		 * compare cannot fire from here on, and the event the old
-		 * park position may have raised cleared behind it, as the arm
-		 * sequence parks before it clears. */
-		nrf_timer_cc_set(RSTX_TIMER,
-				 (nrf_timer_cc_channel_t)RSTX_NRF52_CC_SCHEDULE,
-				 (uint32_t)now + RSTX_TIMER_CC_PARK_TICKS);
-		__DMB();
-		nrf_timer_event_clear(RSTX_TIMER, nrf_timer_compare_event_get(
-						      RSTX_NRF52_CC_SCHEDULE));
-		if (step == RSTX_NRF52_DEFERRAL_ARM) {
-			sched_deferred = false;
-			/* More than the margin ahead of a reading a few
-			 * instructions old, so the write's checks cannot find
-			 * the target reached; were they to, the compare is
-			 * parked and the operation is concluded unstarted as
-			 * one found due is. The route and the interrupt follow
-			 * the write, inside this lock, so the one compare that
-			 * starts the operation is its target's. */
-			if (timer_compare_write(sched_target - timer_offset) !=
-			    0) {
-				unstarted = true;
-			} else if (rstx_nrf52_port_route_on()) {
-				/* Fired inside the write's window, which
-				 * only a halt reaches: the edge started
-				 * nothing, as one found due. */
-				timer_park_locked();
-				unstarted = true;
-			}
-		} else if (step == RSTX_NRF52_DEFERRAL_DUE) {
-			/* Left parked where the line above put it. */
-			sched_deferred = false;
-			unstarted = true;
-		}
-	}
 	/*
 	 * A receive deadline waiting beyond the arm range is re-parked half
-	 * a period ahead of this reading, as the schedule compare is, and
-	 * written once it is in range. Written whatever its distance then:
-	 * a deadline is a bound and not a start, so one this reading finds
-	 * close is armed and one it finds reached - which only a reading
-	 * delayed past it can - is reported expired late rather than early
-	 * (timer_deadline_write). Against a lost count it can no longer be
-	 * placed, so the reception ends now with its timeout status.
+	 * a period ahead of this reading and written once it is in range,
+	 * whatever its distance then: a deadline is a bound and not a
+	 * start, so one this reading finds close is armed and one it finds
+	 * reached - which only a reading delayed past it can - is reported
+	 * expired late rather than early (timer_deadline_write).
 	 */
 	if (dl_deferred && !timer_bridge.open) {
 		struct rstx_nrf52_ticks remain =
 			rstx_nrf52_deadline_remain(dl_dist, now - dl_origin);
 
 		timer_park_deadline_locked();
-		if (timer_lost) {
-			deadline_due = true;
-		} else if (rstx_nrf52_deadline_writable(remain)) {
+		if (rstx_nrf52_deadline_writable(remain)) {
 			deadline_due = timer_deadline_write(now, remain.lo) != 0;
 		} else {
 			dl_origin = now;
@@ -696,12 +508,6 @@ static void nrf52_timer_epoch_reading(void)
 		}
 	}
 	irq_unlock(key);
-	if (found) {
-		timer_lost_report();
-	}
-	if (unstarted) {
-		rstx_nrf52_port_unstarted();
-	}
 	if (deadline_due) {
 		rstx_nrf52_port_deadline();
 	}
@@ -740,6 +546,11 @@ bool rstx_nrf52_timer_schedule_take(void)
 	return true;
 }
 
+uint32_t rstx_nrf52_timer_raw_of(uint8_t cc)
+{
+	return nrf_timer_cc_get(RSTX_TIMER, (nrf_timer_cc_channel_t)cc);
+}
+
 uint64_t rstx_nrf52_timer_cc_get(uint8_t cc)
 {
 	unsigned int key = irq_lock();
@@ -759,12 +570,7 @@ uint64_t rstx_nrf52_timer_cc_get(uint8_t cc)
 void rstx_nrf52_timer_bridge_open(uint64_t lf_tick)
 {
 	unsigned int key = irq_lock();
-	uint64_t raw;
-	/* The last check before the TIMER stops, so a wrap missed while it
-	 * ran is reported in SLEEP too. */
-	bool found = timer_check_locked();
-
-	raw = timer_ext_capture(RSTX_NRF52_CC_BRIDGE);
+	uint64_t raw = timer_ext_capture(RSTX_NRF52_CC_BRIDGE);
 
 	/* The third argument is the radio time this path has ALREADY
 	 * served, which is a little past the pin: the counter kept running
@@ -780,9 +586,6 @@ void rstx_nrf52_timer_bridge_open(uint64_t lf_tick)
 	 */
 	nrf_timer_task_trigger(RSTX_TIMER, NRF_TIMER_TASK_STOP);
 	irq_unlock(key);
-	if (found) {
-		timer_lost_report();
-	}
 }
 
 void rstx_nrf52_timer_bridge_resume(void)
@@ -834,6 +637,13 @@ uint32_t rstx_nrf52_timer_schedule_event_addr(void)
 	return nrf_timer_event_address_get(
 		RSTX_TIMER,
 		nrf_timer_compare_event_get(RSTX_NRF52_CC_SCHEDULE));
+}
+
+uint32_t rstx_nrf52_timer_deadline_event_addr(void)
+{
+	return nrf_timer_event_address_get(
+		RSTX_TIMER,
+		nrf_timer_compare_event_get(RSTX_NRF52_CC_DEADLINE));
 }
 
 uint32_t rstx_nrf52_timer_capture_task_addr(uint8_t cc)

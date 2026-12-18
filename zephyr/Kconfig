@@ -21,10 +21,12 @@ config READYSTX_PLATFORM_NRF52
 	# RAL wakeup/sleep commands.
 	select CLOCK_CONTROL
 	help
-	  RAL platform port for the nRF52 family: RADIO + a dedicated
-	  32-bit TIMER at 16 MHz as radio clock, extended in software to
-	  the 64-bit counter the port declares, PPI-wired absolute-time
-	  TX/RX scheduling and PTA timestamp capture.
+	  RAL platform port for the nRF52 family, built for the parts
+	  its timing figures are measured on (nRF52840, nRF52832): an
+	  image for another part fails at configuration. RADIO + a dedicated
+	  32-bit TIMER at 16 MHz as radio clock, whose 32 bits are the
+	  counter the port declares, PPI-wired absolute-time TX/RX
+	  scheduling and PTA timestamp capture.
 
 # The port gives the HF crystal up in RAL `SLEEP`, and bridges the radio
 # clock across that interval on the always-on 32.768 kHz counter, and
@@ -83,8 +85,9 @@ config READYSTX_NRF52_PHY_IEEE
 	  rstx_nrf52_ieee_port_get(): 802.15.4 PPDUs, SFD 0xA7, no
 	  access address, FCS-inclusive PHR, channels 11..26
 	  (phyCurrentChannelInfo default 25 = 2475 MHz). Needs a part
-	  whose RADIO has the mode (nRF52840, nRF52833); the nRF52832
-	  RADIO does not.
+	  whose RADIO has the mode (nRF52840, nRF52833; the nRF52832
+	  RADIO does not) and that the port is measured on, which
+	  leaves the nRF52840.
 
 	  A network must agree on the PHY: every node needs the same
 	  image variant (snippet rstx-phy-ieee).
@@ -105,37 +108,45 @@ config READYSTX_NRF52_PHY_IEEE_REQUESTED
 config READYSTX_NRF52_WAKEUP_TICKS
 	int "Radio ticks this port needs to leave SLEEP"
 	depends on READYSTX_PLATFORM_NRF52
-	default 13600
-	range 4992 16000000
+	default 14400
+	range 6272 16000000
 	help
 	  Served as the `wakeupDuration` configuration attribute: the
 	  maximum time from the issue of RAL_State_Wakeup_Command until
 	  the emission of its end event, in radio ticks. The RAL emits
 	  that event once the port's wakeup has returned, so the
-	  interval is the port's wakeup. The default, 13600 ticks, is
-	  850 us at 16 MHz.
+	  interval is the port's wakeup. The default, 14400 ticks, is
+	  900 us at 16 MHz.
 
 	  What dominates it is the high-frequency crystal's startup, so
 	  the figure belongs to the BOARD's crystal rather than to the
 	  part, which is why it is a build-time constant an integrator
 	  sets rather than a number this port computes. The default is
-	  the longest wakeup measured on three nRF52840
-	  DKs and an nRF52 DK, from the port's wakeup being called to its
-	  return, the first wake after a reset or a power-on included,
-	  546 us on an nRF52840 (516 us on the nRF52832), and half as
-	  much again, rounded up to 50 us:
-	  it bounds the boards measured and no
+	  the sum the build checks at the default crystal timeout, 876
+	  us, rounded up to 50 us, and is longer than the longest wake
+	  any image measured on three nRF52840 DKs and an nRF52 DK read,
+	  the first wake after a reset or a power-on included and an
+	  injected fault's wakes left out, and half as much again: 574 us
+	  on an nRF52840 (543 us on the nRF52832), 861 us.
+	  It bounds the boards measured and no
 	  other, and a deployment that measures its own board should
-	  set what it measured. A wake can take up to
+	  set what it measured. It allows 80 us for the interrupts taken
+	  while a wake runs, more than was read in any wake measured of a
+	  timesync node on Bluetooth LE 1M; a follower, IEEE 802.15.4 and
+	  the random source's interrupts inside a wake were not measured.
+	  An image whose interrupts take longer raises it. A wake can take
+	  up to
 	  READYSTX_NRF52_HFXO_START_TIMEOUT_US, plus the 200 us of the
 	  wakeup's path beyond the crystal (RSTX_NRF52_WAKE_PATH_US in
-	  nrf52_phy.h) and the time the counted wait runs past its bound,
-	  an eighth of it allowed (RSTX_NRF52_HFXO_WAIT_OVERRUN_DIV),
+	  nrf52_phy.h), the time the counted wait runs past its bound,
+	  an eighth of it allowed (RSTX_NRF52_HFXO_WAIT_OVERRUN_DIV), and
+	  80 us for the interrupts taken meanwhile (RSTX_NRF52_WAKE_IRQ_US),
 	  before it fails, so the build refuses a value below that sum:
-	  the default timeout, 530 us, with its eighth and the path,
-	  796 us, fits this default. The range's floor, 4992 ticks, is
-	  that sum at the shortest timeout READYSTX_NRF52_HFXO_START_TIMEOUT_US
-	  admits, 100 us, its eighth, 12 us, and the path: 312 us. A value larger than the truth costs a
+	  the default timeout, 530 us, with its eighth, the path and the
+	  interrupts, 876 us, fits this default. The range's floor, 6272
+	  ticks, is that sum at the shortest timeout
+	  READYSTX_NRF52_HFXO_START_TIMEOUT_US admits, 100 us, with 12 us
+	  for its eighth: 392 us. A value larger than the truth costs a
 	  client margin it did not need; one smaller than the truth is
 	  a client scheduling against a radio that is not ready yet -
 	  Core wakes the radio after a slept skip too late for the
@@ -159,13 +170,14 @@ config READYSTX_NRF52_HFXO_START_TIMEOUT_US
 
 	  A wake can take up to this bound, plus the 200 us of the
 	  wakeup's path beyond the crystal (RSTX_NRF52_WAKE_PATH_US in
-	  nrf52_phy.h) and an eighth of the bound for the time the
+	  nrf52_phy.h), an eighth of the bound for the time the
 	  counted wait runs past it (a crystal that never started was
-	  waited on up to 2242 us for a counted 2000 us), before it fails, and
+	  waited on up to 2214 us for a counted 2000 us) and 80 us for the
+	  interrupts taken meanwhile (RSTX_NRF52_WAKE_IRQ_US), before it fails, and
 	  the RAL serves READYSTX_NRF52_WAKEUP_TICKS as wakeupDuration,
 	  the longest any wake takes to its end event, so the build
 	  refuses a bound whose sum exceeds that value. The default,
-	  530 us, has a sum of 796 us, inside the default wake, 850 us.
+	  530 us, has a sum of 876 us, inside the default wake, 900 us.
 	  It is chosen against the crystal hold measured on three
 	  nRF52840 DKs and an nRF52 DK, 534 us at most. The hold runs
 	  from the wakeup's entry to the bridge's close and so carries
@@ -181,21 +193,6 @@ config READYSTX_NRF52_HFXO_START_TIMEOUT_US
 	  in; the next wake waits on the same start where it comes before
 	  the crystal is running, and starts the crystal over where the
 	  crystal has started and stopped again in between.
-
-config READYSTX_NRF52_DETECT_HANDOFF_TICKS
-	int
-	depends on READYSTX_PLATFORM_NRF52
-	depends on SOC_NRF52840 || SOC_NRF52832
-	default 1683 if SOC_NRF52840
-	default 1682 if SOC_NRF52832
-	help
-	  The detection handoff measured on the part the image is built
-	  for, in radio ticks: the figure
-	  RSTX_NRF52_DETECT_HANDOFF_TICKS_NRF52840 or
-	  RSTX_NRF52_DETECT_HANDOFF_TICKS_NRF52832 in
-	  platform/nrf52/nrf52_phy.h carries for that part. nrf52_port.c
-	  holds the handoff it selects to this one, so a selection that
-	  takes the other part's figure fails the build.
 
 config READYSTX_NRF52_ALARM_DELIVERY_DERIVED_TICKS
 	int
@@ -270,9 +267,7 @@ config READYSTX_NRF52_HFXO_ACCURACY_PPM
 	  rstx-bcast writes is sized by the network's
 	  READYSTX_BCAST_CLOCK_ACCURACY_PPB, one value on every node, so
 	  a board whose crystal is better than its peers' writes the
-	  network's offset all the same, and one whose served figure,
-	  doubled, is wider than the network's bound is refused at
-	  rstx_bcast_start(). The low-frequency half is not configured
+	  network's guard all the same. The low-frequency half is not configured
 	  here - it is the ceiling of the band Zephyr's clock driver was
 	  set up for, CLOCK_CONTROL_NRF_ACCURACY - and the served value
 	  is the larger of the two, because radio time is carried on the
@@ -373,18 +368,27 @@ config READYSTX_NRF52_IV_SEED_CC310
 	  the devicetree's chosen zephyr,entropy device, which on the
 	  nRF52840 is CryptoCell's CTR_DRBG, instead of from the RNG
 	  peripheral. The driver's read blocks without a timeout, so the
-	  port runs it on a helper thread of its own, preemptible at the
-	  lowest application priority, and waits for it at most
-	  READYSTX_NRF52_CSPRNG_BOUND_US: a draw the helper has not
+	  port runs it on a helper thread of its own and waits for it at
+	  most READYSTX_NRF52_CSPRNG_BOUND_US: a draw the helper has not
 	  finished by then ends ERROR_CSPRNG_UNAVAILABLE, as on the RNG
-	  path.
+	  path. The helper is preemptible, below the system work queue
+	  and the main thread, and a caller of a draw runs above it, as
+	  those two do: a caller at the lowest two application priorities
+	  would be preempted by a helper that spins, and its timeout would
+	  not run. It runs a handed-over draw two above the lowest
+	  application priority, above an application's threads at the
+	  lowest two, so neither holds a draw past its bound, and drops to
+	  the lowest once the draw is given up, so a CryptoCell that spins
+	  holds a thread at the lowest but one off at most that bound per
+	  draw, and shares the CPU with one at the lowest, as time slicing
+	  allows, for as long as it spins.
 
 	  The cost: the helper thread and its stack, and a CryptoCell that
 	  stalls keeps the helper inside the driver, so every draw until it
 	  returns fails ERROR_CSPRNG_UNAVAILABLE at once, and a stall that
 	  never ends leaves the node unable to draw a seed. A stall that
-	  spins rather than blocks also keeps the CPU busy at the helper's
-	  priority, below every other application thread, for as long as
+	  spins rather than blocks also keeps the CPU busy at the lowest
+	  application priority, once the draw is given up, for as long as
 	  it lasts.
 
 config READYSTX_NRF52_IV_SEED_STACK_SIZE
@@ -407,12 +411,20 @@ config READYSTX_NRF52_CSPRNG_BOUND_US
 	help
 	  The port's draw bound: how long the cipher backend's random op
 	  waits for the RNG peripheral to produce the octets of an IV
-	  seed. A draw still short of its octets once the bound has
-	  elapsed is a source that fails, and RAL_Crypto_Iv_Seed_Command
-	  ends ERROR_CSPRNG_UNAVAILABLE. Both parts draw from the RNG
-	  peripheral unless READYSTX_NRF52_IV_SEED_CC310 is set, where the
-	  same bound is the longest the port waits for its CryptoCell
-	  helper thread.
+	  seed. The port decides the draw at its first check at or after
+	  the bound, which it times to a system tick before three ticks past
+	  the bound; the kernel can deliver the wake of that check two
+	  ticks late, which puts it a tick later still, so the time it
+	  fixes for the wait is the bound plus four system ticks (122 us at
+	  the default 32768 Hz). A draw that ends later, as anything
+	  holding the CPU from the work queue's thread beyond that can make
+	  it, is the port's defect against that time. A draw still
+	  short of its octets at that check is a source that fails, and
+	  RAL_Crypto_Iv_Seed_Command ends ERROR_CSPRNG_UNAVAILABLE;
+	  octets that are in by it are drawn. Both parts draw from the
+	  RNG peripheral unless READYSTX_NRF52_IV_SEED_CC310 is set,
+	  where the same bound is how long the port waits for its
+	  CryptoCell helper thread, decided the same way.
 
 	  The Product Specification of either part gives the RNG's timing
 	  as typical values only (RNG Electrical Specification, 26.4.1,
@@ -425,15 +437,17 @@ config READYSTX_NRF52_CSPRNG_BOUND_US
 	  takes about 128 + 4 x 120 = 608 us; the default is about sixteen
 	  times that, so a generator that works is not called failed,
 	  while one that has stopped holds the work queue for no longer
-	  than 10 ms. The figure is this port's choice: the document
-	  states no maximum to derive it from.
+	  than 10 ms and four system ticks. The figure is this port's
+	  choice: the document states no maximum to derive it from.
 
 config READYSTX_CORE
 	bool "Core layer (timeframes, slots, TREF synchronization)"
 	default y
 	help
 	  The OpenSTX Core layer: timeframe/slot scheduling in time
-	  units (TU), TREF management, CorePacket manager.
+	  units (TU), TREF management, CorePacket manager. Without it the
+	  build carries the RAL alone, and the stack bring-up of
+	  <readystx/readystx.h> returns -ENOTSUP.
 
 config READYSTX_PROTO_BCAST
 	bool "Toy broadcast protocol"
@@ -482,17 +496,40 @@ endchoice
 config READYSTX_BCAST_NSLOTS
 	int "Flood slots per timeframe"
 	default 12
-	range 1 32
+	range 1 32 if READYSTX_BCAST_DIAG
+	range 1 255
 	help
 	  Action slots the protocol lays out in each timeframe, slot 0
-	  being the timesync node's beacon. Slot k+1 carries a relay of
-	  what slot k delivered, which is the synchronous transmission
+	  being the timesync node's beacon: the number of flood actions
+	  available. Which of them a node transmits in is the relay
+	  mode's and the transmission budget's (READYSTX_BCAST_ROF,
+	  READYSTX_BCAST_NTX); under the default mode slot k+1 carries a
+	  relay of what slot k delivered, the synchronous transmission
 	  this protocol exists to exercise.
 
 	  1 makes the timeframe a bare beacon and 2 puts a single relay
 	  behind it - the same mechanism, not special cases. ALL nodes of
 	  a network must agree, and nslots * action_slot_tu must fit the
-	  timeframe.
+	  timeframe. With READYSTX_BCAST_DIAG the per-timeframe record
+	  bounds it at the 32 slots the record describes.
+
+config READYSTX_BCAST_DIAG
+	bool "rstx-bcast diagnostics: per-timeframe record and counters"
+	default n
+	help
+	  Build rstx-bcast's diagnostics: the per-timeframe record
+	  (rstx_bcast_frame_cb_set) and the counters
+	  (rstx_bcast_stats_get, and the state callback's `stats`
+	  argument). Without it neither is built, the state callback is
+	  handed NULL for its counters, and the flood layout is not
+	  bounded by the record's width. Every other rule of the protocol
+	  runs the same either way, and the counters issue no Core command
+	  of their own.
+
+	  A diagnostic: the bench images set it, since every console
+	  reader reads the lines it feeds - samples/bcast's trace.conf,
+	  and diag.conf for an image that does not carry that one - and
+	  a production image leaves it off.
 
 config READYSTX_BCAST_NTX
 	int "Transmissions per node per timeframe"
@@ -511,49 +548,25 @@ config READYSTX_BCAST_CLOCK_ACCURACY_PPB
 	  The protocol's BCAST_CLOCK_ACCURACY, which
 	  rstx_bcast_config_default() fills: the bound on the deviation
 	  between the clock rates of two devices of the network. With
-	  resync_threshold it sizes the drift room of the coreTxOffset
+	  resync_threshold it sizes the drift room of the coreRxGuard
 	  rstx_bcast_start() writes, so ALL nodes of a network must carry
-	  the same value: two nodes whose values differ can write
-	  different offsets, place their frames at different positions in
-	  the slot and hear nothing of each other. It is the network's
-	  figure, not a board's: set it for the least accurate pair of
-	  clocks the network holds, whatever the crystal of the board an
-	  image is built for. A board's own clock bound
-	  (READYSTX_NRF52_HFXO_ACCURACY_PPM on the nRF52) sizes that
-	  board's receive windows and not this offset, and a board whose
-	  pairwise bound, Core's, is wider than this one is refused at
-	  rstx_bcast_start(). It also widens a follower's discovery step
+	  the same value: two nodes whose values differ listen across
+	  different windows. It is the
+	  network's figure, not a board's: set it for the least accurate
+	  pair of clocks the network holds, whatever the crystal of the
+	  board an image is built for. A board's own clock bound
+	  (READYSTX_NRF52_HFXO_ACCURACY_PPM on the nRF52) sizes the drift
+	  term that board's Core adds to its receive windows past the
+	  guard and not this room. It also widens a follower's discovery step
 	  range by the drift over two discovery windows and the step
-	  between them, which lengthens the step the start derives and
-	  refuses a configured one outside the range.
+	  between them, which lengthens the step the start derives; a
+	  configured step is taken as configured.
 
 	  The default, 120 ppm, is how far apart two clocks each within
 	  60 ppm of their nominal rate can run: 60 ppm is the one-device
 	  figure the nRF52 port takes for its crystals by default, so on
-	  the shipped images the offset's drift room and Core's own
-	  pairwise bound agree.
-
-config READYSTX_BCAST_HANDLING_NS
-	int "The protocol's own time inside a Core end event, in nanoseconds"
-	default 181815 if READYSTX_PLATFORM_NRF52
-	default 0
-	range 0 2147483647
-	help
-	  The BCAST section's BCAST_HANDLING_TIME, which this binding
-	  fills from the part it is built for: the longest the protocol
-	  takes from the delivery of a Core end event to the request of
-	  the next action it makes inside that event, apart from what the
-	  application's callbacks take there, which the configuration's
-	  callback_ns declares. rstx_bcast_start() converts the sum to
-	  radio ticks at coreRadioTimeFrequency and holds every action
-	  slot to it beside coreActionLead, which counts neither.
-
-	  On the nRF52 port it is the deepest clean share
-	  measured over every image on either part, the log-on images
-	  included: 158.001 us, the nRF52840 follower's beacon conclusion
-	  with the log on (152.4 us on the nRF52832), 158.1 us rounded up
-	  to the tenth, and 15 per cent more, 181.815 us. Elsewhere it is
-	  0: the simulator spends no simulated time in code.
+	  the shipped images the drift room and Core's own pairwise bound
+	  agree.
 
 endif # READYSTX_PROTO_BCAST
 
@@ -569,11 +582,10 @@ config READYSTX_UPCOMING_SCHEDULE_CAPACITY
 	  The value is a readable attribute, so a client can size what it
 	  schedules ahead to it. The port decides it, at least 2, so the
 	  set holds a timeframe start and an action of it; the range is a
-	  build choice. The default of 16 is this port's decision: since
-	  skips hold entries until their intervals end, a bcast follower
-	  that loses its lock inside a refused timeframe opening needs 9
-	  entries for the discovery cycle behind it, and bcast refuses to
-	  start on a capacity smaller than its configuration needs.
+	  build choice. The default of 16 is this port's decision. Skips
+	  hold entries until their intervals end, and on a capacity
+	  smaller than a bcast run needs Core refuses one of its
+	  openings, which ends the run early.
 
 config READYSTX_EXPIRED_SCHEDULE_CAPACITY
 	int "Core expired schedule capacity"
@@ -590,6 +602,7 @@ config READYSTX_EXPIRED_SCHEDULE_CAPACITY
 config READYSTX_CORE_RX_GUARD_TICKS
 	int "RX guard floor in radio ticks"
 	default 800
+	range 0 2147483647
 	help
 	  The FLOOR of the half-width a synced receive window takes to
 	  each side of the expected PTA. Core issues rx_min_at = pta - G -
@@ -611,7 +624,7 @@ config READYSTX_CORE_RX_GUARD_TICKS
 	  constant is not a drift budget. What it holds is placement
 	  error, and it stays at 50 us because that is what an
 	  UNCALIBRATED follower needs: with phyRxRmarkerOffset and
-	  phyTxRmarkerOffset at their defaults of 0, the grid bias those
+	  phyTxRmarkerOffset at 0, the uncalibrated binding, the grid bias those
 	  attributes exist to remove is about 11.0 to 11.2 us on Bluetooth
 	  LE 1M and 43.8 us on IEEE 802.15.4 250K - 177 to 180 and 701
 	  ticks, measured on the radio's debug pins against the transmit
@@ -623,11 +636,13 @@ config READYSTX_CORE_RX_GUARD_TICKS
 	  since their grids carry one and its own reception adds the
 	  other: about 22.4 us on Bluetooth LE 1M, inside this floor, and
 	  about 87.6 us on IEEE 802.15.4, outside it. So an uncalibrated
-	  IEEE 802.15.4 image leaves rstx-bcast's timesync node deaf to
-	  its followers' relays, and in Glossy mode, which relays only
-	  what it received, that node transmits once per flood - measured,
-	  not only derived. Calibrated, the bias is gone and the floor
-	  holds on both PHYs.
+	  IEEE 802.15.4 node listening this floor alone is deaf to its
+	  followers' relays, and in Glossy mode, which relays only what it
+	  received, transmits once per flood - measured, not only derived.
+	  Calibrated, the bias is gone and the floor holds on both PHYs.
+	  rstx-bcast takes this value as its network's guard and writes
+	  coreRxGuard at it increased by its drift room, wider than that
+	  bias at the shipped IEEE 802.15.4 periods.
 
 	  Calibrate the population and what remains is smaller by two
 	  orders of magnitude: over three captures and about nine
@@ -677,9 +692,10 @@ config READYSTX_CORE_TIMING_DIAG
 	bool "Core timing diagnostics log"
 	default n
 	help
-	  Log, for every successful receive action, the signed offset in
-	  radio ticks between the received PTA timestamp and the slot
-	  start. Implementation diagnostics only (the Core API never
+	  Log, for every receive action the RAL ends SUCCESS, before Core
+	  validates the frame, the signed offset in radio ticks between
+	  the received PTA timestamp and the expected PTA, the slot start
+	  plus coreTxOffset. Implementation diagnostics only (the Core API never
 	  exposes radio time, per the spec); used for on-air calibration.
 
 config READYSTX_CORE_DISPATCH_DIAG
@@ -708,12 +724,15 @@ config READYSTX_DEBUG_GPIO
 	help
 	  Route radio events to GPIOTE pins via PPI for logic-analyzer
 	  timing capture: the txrx window (READY set, END clear), the
-	  ADDRESS toggle (the PTA edge), the TXEN/RXEN arming edges
-	  (forks of the schedule PPI channels), and BCMATCH, the RSDU
-	  trigger edge, which shares the TXEN pin unless the board
-	  gives it one of its own - a transmit arm and a bit-counter
-	  match cannot occur in the same operation, which is a property
-	  of the port parking that compare rather than of the hardware.
+	  ADDRESS toggle (the ADDRESS anchor, one PHY header of airtime
+	  ahead of the PTA; the devicetree binding gives the offset per
+	  PHY), the TXEN/RXEN arming edges (forks of the schedule PPI
+	  channels), and BCMATCH, the RSDU trigger edge of a receive and
+	  the missed commit deadline of a transmit, which shares the TXEN
+	  pin unless the board gives it one of its own - so a transmit
+	  that misses a commit deadline toggles that pin twice, and on
+	  any other transmit the port parks that compare, which is what
+	  keeps it from matching rather than the hardware.
 
 	  WHICH pins carry them is board data: a readystx,debug-pins
 	  devicetree node names one per event (the rstx-debug-pins

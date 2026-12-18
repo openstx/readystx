@@ -9,8 +9,8 @@
  * @brief ReadySTX - nRF52 platform port.
  *
  * RAL platform port for the nRF52 family: RADIO peripheral plus one
- * dedicated 32-bit TIMER at 16 MHz as the radio clock, extended in
- * software to the 64-bit counter the port declares, PPI-wired
+ * dedicated 32-bit TIMER at 16 MHz as the radio clock, whose 32 bits
+ * are the counter the port declares, PPI-wired
  * absolute-time TX/RX and hardware PTA timestamp capture. Event delivery
  * context: the ISR records the outcome, and a k_work item calls the
  * rstx_ral_port_on_*() functions.
@@ -92,7 +92,9 @@ const struct rstx_ral_port *rstx_nrf52_ble_port_get(void);
  * compared against the PHR (measured), which counts the FCS, so a buffer
  * of that size affords the value its RSDU needs.
  *
- * Only available where the RADIO has the mode (nRF52840, nRF52833).
+ * Only available where the RADIO has the mode and the port builds: the
+ * nRF52840 (the nRF52833's RADIO has the mode, and the port does not
+ * build for that part).
  * There is one radio per SoC, shared by both of this platform's ports:
  * rstx_ral_init() over either ends every instance initialised earlier
  * over either, so a client does not use an earlier instance again.
@@ -108,12 +110,16 @@ const struct rstx_ral_port *rstx_nrf52_ieee_port_get(void);
  * @brief Give the port the rmarker calibration its RAL instance carries.
  * The values `phyRxRmarkerOffset` and `phyTxRmarkerOffset` hold from the
  * next rstx_ral_init() over either of this platform's ports, in radio
- * ticks. A calibration is the binding's: it is measured per PHY and per
- * part, it enters with the RAL instance rather than through a primitive,
+ * ticks. It is measured per PHY and per part, it enters with the RAL
+ * instance rather than through a primitive,
  * and Core reads the transmit half with the rest of the RAL's quantities
  * when it is initialised, so it is in force from the first action. Call
  * before rstx_ral_init(), or before rstx_stack_init(); 0 for both is the
- * uncalibrated port, which is what it holds until called.
+ * uncalibrated port. Until called, each init starts the pair at the one
+ * measured for the part and the bound PHY
+ * (rstx_nrf52_phy_rmarker_measured), under which the port declares
+ * `radioTxPlacementAccuracy` and `radioRxMeasurementTolerance`; under
+ * another pair the RAL serves both wider by its distance from that one.
  * Implementation-level, not an OpenSTX primitive.
  * @param rx_rmarker_offset Initial `phyRxRmarkerOffset`.
  * @param tx_rmarker_offset Initial `phyTxRmarkerOffset`.

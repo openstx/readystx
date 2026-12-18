@@ -130,10 +130,10 @@
  * them. A default that collides is not a theoretical risk: a receiver
  * that address-matches a foreign network synchronizes to it.
  *
- * Any address meeting the rules works; all nodes of a network must
- * simply agree on it.
+ * The binding states the value, so every node of a network airs and
+ * correlates on the same one.
  */
-#define BLE_ACCESS_ADDRESS     ((uint32_t)RSTX_RAL_BLE_ACCESS_ADDRESS_INITIAL)
+#define BLE_ACCESS_ADDRESS     ((uint32_t)RSTX_RAL_BLE_ACCESS_ADDRESS)
 
 /*
  * The packet profile. A fixed-header binding picks one PDU kind and is
@@ -191,7 +191,7 @@ static const struct rstx_nrf52_phy nrf52_phy_ble_1m = {
 	 * implicit in the 24-bit CRCPOLY field, so only the low
 	 * coefficients are written (as Zephyr does). */
 	.crc_poly = 0x65BUL,
-	.crc_init = RSTX_RAL_BLE_CRC_INIT_INITIAL,
+	.crc_init = RSTX_RAL_BLE_CRC_INIT,
 	.base0 = (BLE_ACCESS_ADDRESS << 8) & 0xFFFFFF00UL,
 	.prefix0 = (uint8_t)(BLE_ACCESS_ADDRESS >> 24),
 	/* The SFD register has no meaning outside 802.15.4 mode. */

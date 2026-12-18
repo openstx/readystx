@@ -130,13 +130,13 @@
  *    compare whose PPI route starts the ramp-up: the instant the
  *    ramp-up begins, reported some microseconds after it.
  *  - The rmarker calibration attributes phyRxRmarkerOffset and
- *    phyTxRmarkerOffset default to 0: t_rx is then the ADDRESS
- *    capture plus the structural PHY-header airtime, so the
- *    ADDRESS-anchored RX-chain detection latency (~10.8 us measured
- *    for BLE 1M) is not subtracted, and a transmission's PTA airs
- *    after tx_at by the part of its compare-to-PTA span the transmit
- *    lead leaves out, until the attributes are set from a bench
- *    measurement.
+ *    phyTxRmarkerOffset start at the pair measured for the part and
+ *    PHY on the bench's boards. Given 0 by a binding, t_rx is the
+ *    ADDRESS capture plus the structural PHY-header airtime, so the
+ *    ADDRESS-anchored RX-chain detection latency is not subtracted,
+ *    and a transmission's PTA airs after tx_at by the part of its
+ *    compare-to-PTA span the transmit lead leaves out; the RAL then
+ *    serves the accuracy bounds wider by both.
  *  - The RX detection deadline (scan = false) and the frame deadline
  *    (frame_timeout > 0) run on the radio TIMER's CC5, in
  *    radio ticks, under the schedule compare's arm discipline
@@ -146,8 +146,8 @@
  *    frame lock, so the two are never armed together; a deadline the
  *    counter reaches before its write holds is reported once the
  *    counter is there and not before, so neither can fire inside the
- *    interval it bounds. What the slack the port serves still carries
- *    is the handoff from the compare's interrupt to the end event
+ *    interval it bounds. The handoff from the compare's interrupt to
+ *    the end event is not in the interval the port serves
  *    (RSTX_NRF52_DETECT_SLACK_TICKS); a frame that DOES end is judged
  *    on its exact END capture instead.
  *
@@ -315,11 +315,30 @@ enum nrf52_op {
 /** @brief The transmission met a deadline at an octet not final. */
 #define NRF52_EVT_TX_LATE BIT(8) /* an octet not committed, or not sealed,
 				  * met its deadline */
-/** @brief A deferred target was found due; the operation never started. */
-#define NRF52_EVT_UNSTARTED BIT(9) /* a deferred target found due: no
-				    * compare will start the operation */
-/** @brief Radio time was declared lost; an operation not started ends. */
-#define NRF52_EVT_TIME_LOST BIT(10) /* radio time declared lost */
+
+/**
+ * @brief One record the transmit watch has written.
+ *
+ * The compare it arms, the octet that compare is the deadline of, the
+ * octets due with it, the commit position the watch held when it wrote
+ * it, and the instant it takes effect (nrf52_tx_watch): what a stop in
+ * force under it reports.
+ */
+struct nrf52_tx_mark {
+	/** The TIMER's raw count the watch captured right after writing
+	 * the compare, which is when it takes effect; the arm's own for the
+	 * record it starts from (rstx_nrf52_timer_raw). */
+	uint32_t t;
+	/** The bit count the compare holds: 0 for an octet due by the
+	 * instant the radio starts, UINT32_MAX for none. */
+	uint32_t bcc;
+	uint16_t at; /**< The octet whose deadline it is. */
+	/** One past the last octet whose deadline it is too
+	 * (rstx_nrf52_phy_tx_due_end): all of them are due when the radio
+	 * is stopped there. */
+	uint16_t end;
+	uint16_t committed; /**< The commit position the watch held with it. */
+};
 
 /** @brief State of the one radio this port drives. */
 struct nrf52_port_data {
@@ -332,10 +351,26 @@ struct nrf52_port_data {
 	uint8_t ch_rxen; /**< PPI channel COMPARE[SCHEDULE] -> TASKS_RXEN. */
 	uint8_t ch_addr_capture; /**< PPI channel EVENTS_ADDRESS -> the ADDRESS capture. */
 	uint8_t ch_end_capture; /**< PPI channel EVENTS_END -> the END capture. */
-	/** EVENTS_BCMATCH -> TASKS_DISABLE, enabled while a transmission
-	 * holds an uncommitted frame-content octet whose deadline the bit counter
-	 * watches (nrf52_tx_watch). */
+	/** EVENTS_BCMATCH -> TASKS_DISABLE, its fork capturing the TIMER
+	 * into the END capture, enabled from the first frame-content octet
+	 * not held final whose deadline the bit counter watches until
+	 * nrf52_op_finish; once none is left the compare is parked beyond
+	 * every frame and the route stays enabled, so a deadline met
+	 * before the parking is still recorded (nrf52_tx_watch). */
 	uint8_t ch_tx_late;
+	/** COMPARE[DEADLINE] -> TASKS_DISABLE, enabled while the deadline
+	 * compare holds a detection deadline: the radio stops listening at
+	 * the deadline's own radio tick, whatever the work item waits on
+	 * (nrf52_deadline_arm). */
+	uint8_t ch_detect_stop;
+	/** EVENTS_ADDRESS -> the disable task of grp_detect_stop, always
+	 * enabled: a frame the radio captures disarms the detection stop in
+	 * hardware, ahead of the interrupt that judges it, so a frame
+	 * detected within the interval is never cut by the deadline. */
+	uint8_t ch_detect_disarm;
+	/** The PPI group holding ch_detect_stop alone, which
+	 * ch_detect_disarm disables. */
+	nrfx_gppi_group_handle_t grp_detect_stop;
 
 	/* Armed operation; written under irq_lock. arm_seq changes on
 	 * every arm so the work handler can detect that its snapshot
@@ -356,21 +391,6 @@ struct nrf52_port_data {
 	/** A frame the ADDRESS capture let through is locked: the detection
 	 * deadline no longer concludes the reception. */
 	bool addr_seen;
-	/** Radio time was declared lost (rstx_nrf52_port_time_lost): no
-	 * ADDRESS capture locks a frame from then on. */
-	bool time_lost;
-
-	/* The two Bluetooth link-layer parameters a client may write.
-	 * Initialised from the bound profile and written to the
-	 * registers by nrf52_apply_ble_pair - at radio setup, and again
-	 * at an accepted write while awake, because the operation after
-	 * that write may arm without a radio setup between them. Held
-	 * here rather than in the profile because the profile is `const`
-	 * and shared, and a value one instance wrote must not reach
-	 * another. */
-	uint32_t crc_init; /**< The Bluetooth CRC initialisation value. */
-	uint32_t base0; /**< BASE0 of the Bluetooth access address. */
-	uint8_t prefix0; /**< PREFIX0 of the Bluetooth access address. */
 
 	/* ISR -> work outcome record */
 	uint32_t evt_flags; /**< NRF52_EVT_ flags the ISRs recorded. */
@@ -419,26 +439,26 @@ struct nrf52_port_data {
 	 * starts rather than at a bit count; written under irq_lock and
 	 * read by the TIMER ISR. */
 	uint16_t tx_committed; /**< The armed transmission's commit position. */
-	bool tx_due_at_start; /**< The first uncommitted octet is due at the radio's start. */
 	/** An ISR recorded the transmission late; the watch leaves the
 	 * radio where that left it. */
 	bool tx_late_seen;
-	/** The schedule compare has started the armed transmission's
-	 * ramp-up (nrf52_timer_isr): set in the ISR, ahead of the work item
-	 * that reports it, and cleared at the arm and at the operation's
-	 * end. */
-	bool tx_radio_started;
-	/* The octet whose deadline the watch holds (nrf52_tx_watch), and
-	 * what the ISR that stopped the radio latched of the instant it
-	 * did: that octet and the commit position then, which the RAL
-	 * names the missed deadline from (rstx_ral_port_on_tx_late). Both
-	 * are taken in the ISR because a commit arriving before the work
-	 * item reports is late all the same. */
-	uint16_t tx_watch_at; /**< The octet whose deadline the watch holds. */
-	/** One past the last octet whose deadline is the watched octet's
-	 * (rstx_nrf52_phy_tx_due_end): all of them are due when the radio
-	 * is stopped there. */
-	uint16_t tx_watch_end;
+	/** The TIMER's raw count at the arm, before its schedule compare
+	 * can have started the radio: every instant of the transmission is
+	 * ordered as an offset from it (rstx_nrf52_raw_at_or_before). */
+	uint32_t tx_raw_origin;
+	/** The record the watch wrote last (nrf52_tx_watch): kept where
+	 * the watch returns early or finds nothing changed. */
+	struct nrf52_tx_mark tx_watch;
+	/** The record `tx_watch` replaced, which the commit-stop
+	 * interrupt reports where the stop's own instant puts it there
+	 * (nrf52_tx_stopped_mark). */
+	struct nrf52_tx_mark tx_watch_prev;
+	/* What the ISR that stopped the radio latched of the instant it
+	 * did: the octet, the octets due with it and the commit position
+	 * the watch held for that deadline, which the RAL names the missed
+	 * deadline from (rstx_ral_port_on_tx_late). Taken in the ISR
+	 * because a commit arriving before the work item reports is late
+	 * all the same. */
 	uint16_t tx_late_at; /**< The octet the radio was stopped at. */
 	uint16_t tx_late_end; /**< One past the last octet due when it was stopped. */
 	uint16_t tx_late_committed; /**< The commit position when the radio was stopped. */
@@ -504,13 +524,14 @@ struct nrf52_port_data {
 	 * corrected ADDRESS capture when reporting t_rx (it holds the
 	 * ADDRESS-anchored chain latency - the capture's lag behind the
 	 * on-air end of the sync header, ~10.6 us on BLE 1M and ~43.4 us
-	 * on 802.15.4, both measured on an nRF52840 and carried by the
-	 * sample's calibration defaults); tx is subtracted from the TX arm
-	 * CC target beside the transmit lead, so the transmission starts
-	 * that much earlier. Both start, at each port init, at the
-	 * calibration the binding gave the port
-	 * (rstx_nrf52_port_calibration_set), 0 = uncalibrated behavior,
-	 * bit-exact. */
+	 * on 802.15.4, both measured on an nRF52840); tx is subtracted from
+	 * the TX arm CC target beside the transmit lead, so the
+	 * transmission starts that much earlier. Both start, at each port
+	 * init, at the calibration the binding gave the port
+	 * (rstx_nrf52_port_calibration_set), and where it gave none at the
+	 * pair measured for the part and the bound PHY, which the
+	 * descriptor declares its accuracy bounds under; a given 0 is the
+	 * uncalibrated behavior, bit-exact. */
 	uint32_t rx_rmarker_offset; /**< phyRxRmarkerOffset, in radio ticks. */
 	uint32_t tx_rmarker_offset; /**< phyTxRmarkerOffset, in radio ticks. */
 #ifdef CONFIG_READYSTX_SECURITY
@@ -566,17 +587,49 @@ static struct nrf52_port_data port_data;
 static struct rstx_nrf52_alarm nrf52_alarm;
 
 /* The rmarker calibration the binding gave the port, which each port
- * init starts the RAL instance's pair of attributes at. */
+ * init starts the RAL instance's pair of attributes at; until one is
+ * given, each init starts it at the pair measured for the part and the
+ * bound PHY, the calibration the placement and measurement bounds the
+ * port serves hold under. */
 /** @brief The binding's initial phyRxRmarkerOffset, in radio ticks. */
 static uint32_t nrf52_cal_rx_rmarker;
 /** @brief The binding's initial phyTxRmarkerOffset, in radio ticks. */
 static uint32_t nrf52_cal_tx_rmarker;
+/** @brief Whether the binding gave a calibration. */
+static bool nrf52_cal_given;
 
 void rstx_nrf52_port_calibration_set(uint32_t rx_rmarker_offset,
 				     uint32_t tx_rmarker_offset)
 {
 	nrf52_cal_rx_rmarker = rx_rmarker_offset;
 	nrf52_cal_tx_rmarker = tx_rmarker_offset;
+	nrf52_cal_given = true;
+}
+
+/** @brief The phyRxRmarkerOffset the init in progress starts its instance at. */
+static uint32_t nrf52_init_rx_rmarker;
+/** @brief The phyTxRmarkerOffset the init in progress starts its instance at. */
+static uint32_t nrf52_init_tx_rmarker;
+
+/**
+ * @brief Resolve the rmarker pair an init starts its instance at.
+ *
+ * The binding's pair where it gave one, else the pair the descriptor
+ * declares its bounds under, measured for this part and the bound PHY,
+ * into the two variables above rather than onto the init's frame, the
+ * deepest on the bring-up chain.
+ *
+ * @param port The port descriptor the instance is bound over.
+ */
+static void nrf52_cal_resolve(const struct rstx_ral_port *port)
+{
+	if (nrf52_cal_given) {
+		nrf52_init_rx_rmarker = nrf52_cal_rx_rmarker;
+		nrf52_init_tx_rmarker = nrf52_cal_tx_rmarker;
+	} else {
+		nrf52_init_rx_rmarker = port->bound_rx_rmarker_offset;
+		nrf52_init_tx_rmarker = port->bound_tx_rmarker_offset;
+	}
 }
 
 /**
@@ -607,6 +660,8 @@ static struct nrf52_port_data *nrf52_data(const struct rstx_ral_port *port)
 /* ------------------------------------------------------------------ */
 /* Receive deadlines on the deadline compare (CC5)                     */
 /* ------------------------------------------------------------------ */
+
+static uint32_t nrf52_gppi_domain(void);
 
 /* The role the deadline compare holds (dl_role). */
 /** @brief The deadline compare holds no deadline. */
@@ -657,8 +712,7 @@ static void nrf52_deadline_expired(struct nrf52_port_data *d)
  *
  * Arm the deadline compare for `role`, `dt` radio ticks after `now`, the
  * radio time `dt` was computed at. A deadline the counter reached before
- * the write held is reported here, once the counter is there, and so is
- * one radio time lost leaves the TIMER unable to place, at once.
+ * the write held is reported here, once the counter is there.
  *
  * @param d The port's data block.
  * @param role The role armed, NRF52_DL_DETECT or NRF52_DL_FRAME.
@@ -673,6 +727,17 @@ static void nrf52_deadline_arm(struct nrf52_port_data *d, uint8_t role,
 	    RSTX_NRF52_TIMER_REACHED) {
 		nrf52_deadline_expired(d);
 	}
+	/* A detection deadline the compare holds stops the radio through
+	 * PPI at its own radio tick, so the moment the radio stops
+	 * listening is the compare's and not the work item's; the route is
+	 * enabled once the compare holds this deadline, and only for the
+	 * detection role, the frame deadline's cut staying the work item's
+	 * (nrf52_rx_certify_cut). One the counter reached before its write
+	 * held has no compare left to fire and is stopped by the work item. */
+	if (d->dl_role == NRF52_DL_DETECT) {
+		nrfx_gppi_channels_enable(nrf52_gppi_domain(),
+					  BIT(d->ch_detect_stop));
+	}
 }
 
 /**
@@ -686,6 +751,8 @@ static void nrf52_deadline_arm(struct nrf52_port_data *d, uint8_t role,
 static void nrf52_deadline_stop(struct nrf52_port_data *d)
 {
 	d->dl_role = NRF52_DL_NONE;
+	nrfx_gppi_channels_disable(nrf52_gppi_domain(),
+				   BIT(d->ch_detect_stop));
 	rstx_nrf52_timer_park_deadline();
 }
 
@@ -809,23 +876,18 @@ static void nrf52_apply_tx_power(const struct nrf52_port_data *d)
 /**
  * @brief Write the CRC initialisation and the access address to the RADIO.
  *
- * The Bluetooth access address and its checksum initialisation, written
- * to the registers that correlate and check them. Applied here rather
- * than only at radio setup because an accepted write takes effect on
- * the next operation, and every operation arms through
- * nrf52_radio_program on a radio that stayed powered since the last
- * one, which programs the packet layout, the pointer and the channel
- * and none of these three. What the wake from `SLEEP` restores is the
- * same instance fields this reads, so it needs no second store.
+ * The bound profile's checksum preset, and on a PHY with an access
+ * address the profile's split of it, written to the registers that
+ * check and correlate them at every radio setup.
  *
  * @param d The port's data block.
  */
-static void nrf52_apply_ble_pair(const struct nrf52_port_data *d)
+static void nrf52_apply_address_and_crc(const struct nrf52_port_data *d)
 {
-	nrf_radio_crcinit_set(NRF_RADIO, d->crc_init);
+	nrf_radio_crcinit_set(NRF_RADIO, d->phy->crc_init);
 	if (d->phy->balen > 0U) {
-		nrf_radio_base0_set(NRF_RADIO, d->base0);
-		nrf_radio_prefix0_set(NRF_RADIO, d->prefix0);
+		nrf_radio_base0_set(NRF_RADIO, d->phy->base0);
+		nrf_radio_prefix0_set(NRF_RADIO, d->phy->prefix0);
 	}
 }
 
@@ -1000,6 +1062,53 @@ static uint8_t *nrf52_length_octet(const struct nrf52_port_data *d,
 }
 
 /**
+ * @brief What a reception its frame deadline ends reports.
+ *
+ * What a reception the frame deadline ends reports, the radio stopped:
+ * where the PHY header of the locked frame was on air by the deadline
+ * (rstx_nrf52_phy_rx_header_by_deadline), the conditions the header
+ * meets were met first - a header that refuses the frame concludes
+ * ERROR_FRAME_REJECTED, reporting no frame, and any other reports
+ * ERROR_FRAME_TIMEOUT with the length it stated, which the RAL measures
+ * against the declaration ahead of the deadline; where it was not, the
+ * deadline concludes ERROR_FRAME_TIMEOUT with RSTX_RAL_PORT_RX_LEN_NONE.
+ * Read once the radio has stopped, so the octets the header ended with
+ * have reached RAM.
+ *
+ * @param d The port's data block.
+ * @param len Set to `W`, RSTX_RAL_PORT_RX_LEN_NONE or 0.
+ * @return ERROR_FRAME_TIMEOUT or ERROR_FRAME_REJECTED.
+ */
+static enum rstx_ral_status nrf52_rx_timeout_report(
+	const struct nrf52_port_data *d, uint16_t *len)
+{
+	if (d->rx_packet == NULL || !d->addr_seen ||
+	    !rstx_nrf52_phy_rx_header_by_deadline(
+		    d->phy, &d->rx_window,
+		    rstx_nrf52_timer_cc_get(RSTX_NRF52_CC_ADDRESS),
+		    d->rx_frame_timeout, d->rx_rmarker_offset, 0U)) {
+		*len = RSTX_RAL_PORT_RX_LEN_NONE;
+		return RSTX_RAL_ERROR_FRAME_TIMEOUT;
+	}
+	/* A refusing header ends behind its CTEInfo field, so its refusal
+	 * is met only where that octet was on air by the deadline too. */
+	if (rstx_nrf52_phy_rx_header_refused(d->phy,
+					     d->rx_packet->buffer_data) &&
+	    rstx_nrf52_phy_rx_header_by_deadline(
+		    d->phy, &d->rx_window,
+		    rstx_nrf52_timer_cc_get(RSTX_NRF52_CC_ADDRESS),
+		    d->rx_frame_timeout, d->rx_rmarker_offset,
+		    rstx_nrf52_phy_rx_header_ext_octets(
+			    d->phy, d->rx_packet->buffer_data))) {
+		*len = 0U;
+		return RSTX_RAL_ERROR_FRAME_REJECTED;
+	}
+	*len = rstx_nrf52_phy_len_field(d->phy,
+					*nrf52_length_octet(d, d->rx_packet));
+	return RSTX_RAL_ERROR_FRAME_TIMEOUT;
+}
+
+/**
  * @brief Clear the RADIO events an operation uses.
  */
 static void nrf52_radio_clear_op_events(void)
@@ -1096,7 +1205,7 @@ static void nrf52_radio_configure(const struct nrf52_port_data *d)
 	nrf_radio_crc_configure(NRF_RADIO, d->phy->crc_len,
 				(nrf_radio_crc_addr_t)d->phy->crc_addr_mode,
 				d->phy->crc_poly);
-	nrf52_apply_ble_pair(d);
+	nrf52_apply_address_and_crc(d);
 
 	if (d->phy->balen > 0U) {
 		nrf_radio_txaddress_set(NRF_RADIO, 0);
@@ -1185,6 +1294,66 @@ static void nrf52_rx_bcc_program(struct nrf52_port_data *d, uint16_t len)
 }
 
 /**
+ * @brief The record a commit stop is reported from.
+ *
+ * The record in force when the commit-stop route stopped the armed
+ * transmission. A commit takes effect at the TIMER count the watch
+ * captures right after writing the compare (nrf52_tx_watch), which
+ * bounds the write from above, and a stop is ordered against it by the
+ * instant the radio met its deadline. A stop at a zero compare, which is
+ * met at the ADDRESS of a radio already started, is the start deadline's,
+ * ordered by the schedule compare whichever interrupt delivers it: the
+ * compare is zero whenever the record in force at the start holds an
+ * octet due by it, and that record is then the one the watch wrote last,
+ * no watch replacing it after the start (nrf52_tx_watch), so the path
+ * below gives it - its instant is before the start and the stop's after,
+ * and no compare lies below zero, so the bit count is not taken. At
+ * any other compare the instant is the stop's own capture - the route's
+ * fork captures the TIMER into the END capture at the stop, and a
+ * transmission stopped there raises no END - where the compare met is
+ * the one the watch wrote last, and a time before that write where it is
+ * the one the write replaced, which the stop's bit count names: the
+ * capture less the ADDRESS capture over the PHY's bit time, two compares
+ * the watch moves between lying one octet of air apart or more
+ * (rstx_nrf52_phy_tx_deadline_bcc), and the stop being the one whose
+ * count lies nearer. A stop at or before the last record's instant is
+ * the record before it; past it, a record that left the compare where it
+ * was is in force, and one that moved it is in force unless the bit
+ * count names the compare it replaced. Two records are enough wherever
+ * the stop's event latches within half an octet of air of its match - 4
+ * us on Bluetooth LE 1M, 16 us on IEEE 802.15.4 - and before the entry
+ * read of the next watch, which returns on a latched BCMATCH, so no
+ * record replaces the two after the event however many watches follow.
+ * Counts are ordered as offsets from the arm's
+ * (rstx_nrf52_raw_at_or_before). Runs in the RADIO interrupt.
+ *
+ * @param d The port's data block.
+ * @return The record of the deadline the radio was stopped at.
+ */
+static const struct nrf52_tx_mark *nrf52_tx_stopped_mark(
+	const struct nrf52_port_data *d)
+{
+	const struct nrf52_tx_mark *cur = &d->tx_watch;
+	const struct nrf52_tx_mark *prev = &d->tx_watch_prev;
+	uint32_t stop = rstx_nrf52_timer_raw_of(RSTX_NRF52_CC_END);
+	uint64_t ticks;
+
+	if (rstx_nrf52_raw_at_or_before(stop, cur->t, d->tx_raw_origin)) {
+		return prev;
+	}
+	if (prev->bcc >= cur->bcc) {
+		return cur;
+	}
+	ticks = (uint32_t)(stop - rstx_nrf52_timer_raw_of(
+					  RSTX_NRF52_CC_ADDRESS));
+	/* The stop's bit count, ticks * 8 / octet_ticks, below the midpoint
+	 * of the two compares. */
+	return ((ticks << 1U) * RSTX_NRF52_OCTET_BITS <
+		((uint64_t)prev->bcc + cur->bcc) * d->phy->octet_ticks) ?
+		       prev : cur;
+}
+
+/**
  * @brief Arm or park the commit deadline of the armed transmission.
  *
  * Arm the commit deadline of the armed transmission's first uncommitted
@@ -1193,37 +1362,82 @@ static void nrf52_rx_bcc_program(struct nrf52_port_data *d, uint16_t len)
  * deadline is hardware: BCC holds the bit count
  * (rstx_nrf52_phy_tx_deadline_bcc) and a PPI route from BCMATCH stops
  * the radio there, so no software latency stands between the deadline
- * and the abort, and the BCMATCH interrupt records what the route did. A
- * moved commit position only ever moves the compare later, and a compare
- * the counter has already met has stopped the radio whatever is written
- * afterwards, so a met deadline is left exactly as it stands. An octet
- * due by the instant the radio starts is judged at the start of ramp-up
- * as well (nrf52_timer_isr). A protected transmission airs the sealed
- * frame from this port's own storage, and the octet watched there is the
- * first this port does not hold final (`tx_staged`): the commits place
- * its clear octets and the cipher its ciphertext and tag as they make
- * them available, and a radio that reaches an octet not yet placed - not
- * committed, or committed and not yet produced - is stopped there,
- * before it reads it, the same way and by the same route. Where it
- * stopped, and the octets due with it there - every one sharing its
- * deadline, which past the first few is that octet alone
- * (rstx_nrf52_phy_tx_due_end) - is latched for the RAL, which names the
- * deadline missed. Interrupts locked.
+ * and the abort, and the BCMATCH interrupt records what the route did. An
+ * octet due by the instant the radio starts is judged at the start of
+ * ramp-up as well (nrf52_timer_isr).
+ *
+ * What a stop reports is the record in force at the stop's own instant.
+ * A commit takes effect at the TIMER count the watch captures right
+ * after writing the compare, which bounds the write from above, and each
+ * record - the compare, the octet, the octets due with it and the commit
+ * position - carries it. A stop is ordered against it by the instant
+ * the radio met its deadline: the schedule compare, at the radio's start
+ * and for a commit stop at a zero compare - met at the ADDRESS of a
+ * radio already started, and the compare in force whenever the record in
+ * force at the schedule compare holds an octet due at the start -
+ * whichever interrupt delivers it; at any other commit deadline, the
+ * stop's own capture where the compare met is the one the watch wrote
+ * last, and a time before that write where it is the one the write
+ * replaced, which the stop's bit count names. A start between a write
+ * and its capture is so judged late, and a deadline the write moved off
+ * is not met. While the record in force at the schedule compare holds
+ * an octet due at the start, no watch replaces it once the compare has
+ * fired: a watch entering after the compare returns, and one the
+ * compare's firing overtakes - its capture finding the compare at or
+ * before it - writes the zero compare back and replaces nothing, however
+ * many watches run before the TIMER interrupt, so that record stays the
+ * one written last,
+ * which both stopping interrupts report (nrf52_timer_isr,
+ * nrf52_tx_stopped_mark); where it holds a compare past the start, every
+ * later record does too, the compares only moving later. The record a
+ * write replaced is kept for a commit stop at the compare it replaced.
+ * Where nothing is left to watch the compare is parked beyond every
+ * frame, a record like any other, while the route and the interrupt stay
+ * enabled until the operation ends, so a match of the compare it
+ * replaced is recorded however late its event latches.
+ *
+ * A protected transmission airs the sealed frame from this port's own
+ * storage, and the octet watched there is the first this port does not
+ * hold final (`tx_staged`): the commits place its clear octets and the
+ * cipher its ciphertext and tag as they make them available, and a radio
+ * that reaches an octet not yet placed - not committed, or committed and
+ * not yet produced - is stopped there, before it reads it, the same way
+ * and by the same route. Where it stopped, and the octets due with it
+ * there - every one sharing its deadline, which past the first few is
+ * that octet alone (rstx_nrf52_phy_tx_due_end) - is latched for the RAL,
+ * which names the deadline missed. Interrupts locked.
  *
  * @param d The port's data block.
  */
 static void nrf52_tx_watch(struct nrf52_port_data *d)
 {
 	const struct rstx_ral_packet_buffer *pkt = d->tx_packet;
+	struct nrf52_tx_mark next;
 	uint16_t k = UINT16_MAX;
 	uint16_t limit = 0U;
-	uint32_t bcc;
 
+	/* A deadline met and not yet recorded: the route has stopped the
+	 * radio, and the interrupt pending on the lock this runs under
+	 * records it from the records as they stand. At the arm the event
+	 * is clear, nrf52_radio_program having cleared it on a radio
+	 * disabled, whose counter does not run. */
 	if (d->tx_late_seen ||
 	    nrf_radio_event_check(NRF_RADIO, NRF_RADIO_EVENT_BCMATCH)) {
 		return;
 	}
-	d->tx_due_at_start = false;
+	/* The schedule compare has fired while the record in force at it,
+	 * the one written last, holds an octet due at the start: the TIMER
+	 * interrupt pending on the lock stops the radio from that record,
+	 * and its zero compare stops it at ADDRESS should that interrupt not
+	 * run by then. A watch entering after the compare writes nothing:
+	 * one that wrote a compare past the start and then the zero back
+	 * could have the radio reach ADDRESS between the two writes, and the
+	 * zero compare then stops it only at the write back, which the part
+	 * showed landing within the first bit past ADDRESS, rather than at
+	 * ADDRESS. */
+	if (d->tx_watch.bcc == 0U && rstx_nrf52_timer_schedule_fired()) {
+		return;
+	}
 #ifdef CONFIG_READYSTX_SECURITY
 	if (pkt != NULL && rstx_ral_port_secured(pkt)) {
 		/* What the radio reads of the stage after the PHY header:
@@ -1244,20 +1458,66 @@ static void nrf52_tx_watch(struct nrf52_port_data *d)
 			k = UINT16_MAX;
 		}
 	}
+	next.committed = d->tx_committed;
 	if (k == UINT16_MAX) {
-		nrfx_gppi_channels_disable(nrf52_gppi_domain(),
-					   BIT(d->ch_tx_late));
-		nrf_radio_int_disable(NRF_RADIO, NRF_RADIO_INT_BCMATCH_MASK);
-		nrf_radio_bcc_set(NRF_RADIO, UINT32_MAX);
+		/* Nothing left to watch: the compare is parked at 2^32 bits,
+		 * which no frame reaches, and the route and the interrupt are
+		 * left as they stand - END masks the interrupt and
+		 * nrf52_op_finish disables the route. The counter runs while
+		 * this does, so the compare being replaced may already have
+		 * been met: the route has then stopped the radio, and its
+		 * event, however long after the match it latches, still
+		 * reaches an interrupt that records the deadline it met.
+		 * Tearing them down here would leave that radio stopped with
+		 * nothing to record it and no end. */
+		next.bcc = UINT32_MAX;
+		next.at = d->tx_watch.at;
+		next.end = d->tx_watch.end;
+	} else {
+		next.bcc = rstx_nrf52_phy_tx_deadline_bcc(d->phy, k);
+		next.at = k;
+		next.end = rstx_nrf52_phy_tx_due_end(d->phy, k, limit);
+	}
+	/* The compare, then the instant this record takes effect, a
+	 * commit's instant at the port: the capture right after the write,
+	 * so a stop at the compare it replaces, which can only have been met
+	 * before the write, is never later than it. */
+	nrf_radio_bcc_set(NRF_RADIO, next.bcc);
+	next.t = rstx_nrf52_timer_raw();
+	/* The schedule compare is at or before this capture - it has fired,
+	 * the counter being past it - while the record in force holds an
+	 * octet due at the start: the compare's firing overtook this watch,
+	 * which entered before it (the entry returns otherwise). That record
+	 * stays the one in force, and so does its zero compare, which stops
+	 * the radio at its ADDRESS should the TIMER interrupt not run by
+	 * then: the radio is still ramping up, ramp-up alone
+	 * (RSTX_NRF52_RAMPUP_FAST_TICKS) being longer than this watch's own
+	 * code under its lock since its entry, so ADDRESS cannot precede the
+	 * write back, as the part showed with a wait inside the watch.
+	 * Ordering the compare against the capture needs no read of its
+	 * event: one not yet fired lies past the capture, and a TIMER
+	 * interrupt that has taken it with such a record stopped the radio,
+	 * the entry returning on that. */
+	if (d->tx_watch.bcc == 0U &&
+	    rstx_nrf52_raw_at_or_before(
+		    rstx_nrf52_timer_raw_of(RSTX_NRF52_CC_SCHEDULE), next.t,
+		    d->tx_raw_origin)) {
+		nrf_radio_bcc_set(NRF_RADIO, 0U);
 		return;
 	}
-	bcc = rstx_nrf52_phy_tx_deadline_bcc(d->phy, k);
-	d->tx_watch_at = k;
-	d->tx_watch_end = rstx_nrf52_phy_tx_due_end(d->phy, k, limit);
-	d->tx_due_at_start = bcc == 0U;
-	nrf_radio_bcc_set(NRF_RADIO, bcc);
-	nrf_radio_int_enable(NRF_RADIO, NRF_RADIO_INT_BCMATCH_MASK);
-	nrfx_gppi_channels_enable(nrf52_gppi_domain(), BIT(d->ch_tx_late));
+	if (next.bcc != UINT32_MAX) {
+		nrf_radio_int_enable(NRF_RADIO, NRF_RADIO_INT_BCMATCH_MASK);
+		nrfx_gppi_channels_enable(nrf52_gppi_domain(),
+					  BIT(d->ch_tx_late));
+	}
+	/* A record that changes nothing replaces none, so the one before
+	 * it stays for a stop it may still be in force for. */
+	if (next.bcc != d->tx_watch.bcc || next.at != d->tx_watch.at ||
+	    next.end != d->tx_watch.end ||
+	    next.committed != d->tx_watch.committed) {
+		d->tx_watch_prev = d->tx_watch;
+		d->tx_watch = next;
+	}
 }
 
 /**
@@ -1672,11 +1932,9 @@ static void nrf52_op_finish(struct nrf52_port_data *d)
 
 	nrf52_deadline_stop(d);
 	d->tx_packet = NULL;
-	d->tx_due_at_start = false;
 	d->tx_late_seen = false;
-	d->tx_radio_started = false;
-	d->tx_watch_at = 0U;
-	d->tx_watch_end = 0U;
+	d->tx_watch = (struct nrf52_tx_mark){ .bcc = UINT32_MAX };
+	d->tx_watch_prev = d->tx_watch;
 	d->tx_late_at = 0U;
 	d->tx_late_end = 0U;
 	d->tx_late_committed = 0U;
@@ -1766,6 +2024,22 @@ static void nrf52_rx_certify_cut(struct nrf52_port_data *d, uint64_t t_cut)
 }
 
 /**
+ * @brief Stop a reception's radio from the RADIO ISR.
+ *
+ * The trigger chain stops with it, and what the frame latched on the way
+ * out is cleared, so this pass of the ISR consumes none of it.
+ *
+ * @param d The port's data block.
+ */
+static void nrf52_rx_cut(struct nrf52_port_data *d)
+{
+	nrf_radio_int_disable(NRF_RADIO, NRF_RADIO_INT_BCMATCH_MASK);
+	nrf_radio_bcc_set(NRF_RADIO, UINT32_MAX);
+	d->bcc_index = UINT16_MAX;
+	nrf52_radio_disable();
+}
+
+/**
  * @brief End the locked reception from the RADIO ISR with a status.
  *
  * End the reception the radio is locked on, from the RADIO ISR, with a
@@ -1792,10 +2066,7 @@ static uint32_t nrf52_rx_cutoff(struct nrf52_port_data *d,
 {
 	nrf52_deadline_stop(d);
 	d->rx_cutoff_status = status;
-	nrf_radio_int_disable(NRF_RADIO, NRF_RADIO_INT_BCMATCH_MASK);
-	nrf_radio_bcc_set(NRF_RADIO, UINT32_MAX);
-	d->bcc_index = UINT16_MAX;
-	nrf52_radio_disable();
+	nrf52_rx_cut(d);
 	return NRF52_EVT_RX_CUTOFF;
 }
 
@@ -1883,8 +2154,10 @@ static uint32_t nrf52_trigger_bcmatch(struct nrf52_port_data *d)
  * anchors at the end of the bound PHY's sync header, and the spec PTA
  * (start of the RSDU) is that PHY's header airtime later, with
  * phyRxRmarkerOffset subtracting the calibrated ADDRESS-anchored chain
- * latency. Radio time is 64 bits = tick_counter_width, so the uint64
- * sum is inherently masked to the counter width.
+ * latency. The sum is taken on the port's count, where the window it
+ * is judged against is measured, and reported to the RAL as its low 32
+ * bits, the counter's width: the RAL reduces `t_rx` to
+ * tick_counter_width before it reports it.
  *
  * Computed in one place because two things read it and they must
  * agree: what the RAL is told the reception arrived at, and the window
@@ -1928,6 +2201,13 @@ static void nrf52_rx_relisten(struct nrf52_port_data *d)
 	d->addr_seen = false;
 	d->trig_armed = rstx_ral_port_rx_trigger_next(d->ral, 0U);
 	nrf52_rx_bcc_program(d, d->rx_maxlen);
+	/* The disregarded frame's ADDRESS disarmed the detection stop
+	 * (ch_detect_disarm); the detection deadline still runs, so its
+	 * stop is armed again before the radio listens. */
+	if (d->dl_role == NRF52_DL_DETECT) {
+		nrfx_gppi_channels_enable(nrf52_gppi_domain(),
+					  BIT(d->ch_detect_stop));
+	}
 	nrf_radio_task_trigger(NRF_RADIO, NRF_RADIO_TASK_RXEN);
 }
 
@@ -1938,9 +2218,10 @@ static void nrf52_rx_relisten(struct nrf52_port_data *d)
  * detected a frame, and the PTA the capture locates is judged against
  * the window here, with scan set or not.
  *
- *  - A PTA ahead of rx_min_at is disregarded, and so is every frame
- *    once radio time is declared lost, whose PTA the capture cannot
- *    place.
+ *  - A PTA ahead of rx_min_at is disregarded.
+ *  - A PTA past a scan = FALSE reception's detection interval is of no
+ *    detected frame: the radio is stopped, and the detection deadline
+ *    concludes the reception.
  *  - Otherwise the capture judges what it can know, in the order every
  *    conclusion takes (rstx_nrf52_phy_end_status): a PTA past rx_max_at
  *    concludes ERROR_PTA_TIMEOUT here, ahead of a frame deadline that
@@ -1965,12 +2246,12 @@ static void nrf52_rx_relisten(struct nrf52_port_data *d)
  * Returns the flags the pass records.
  *
  * @param d The port's data block.
- * @return The flags the pass records: 0 for a disregarded PPDU, otherwise
- *         NRF52_EVT_ADDRESS and/or NRF52_EVT_RX_CUTOFF.
+ * @return The flags the pass records: 0 for a PPDU that is no detected
+ *         frame, otherwise NRF52_EVT_ADDRESS and/or NRF52_EVT_RX_CUTOFF.
  */
 static uint32_t nrf52_rx_lock(struct nrf52_port_data *d)
 {
-	uint64_t t_rx = nrf52_rx_pta(d);
+	uint64_t t_rx;
 	uint64_t now = 0U;
 	struct rstx_nrf52_ticks dt = { 0U, 0U };
 	enum rstx_ral_status status;
@@ -1978,21 +2259,28 @@ static uint32_t nrf52_rx_lock(struct nrf52_port_data *d)
 		.crc_ok = true,
 	};
 
-	if (d->time_lost ||
-	    rstx_nrf52_phy_lock_disregards(&d->rx_window, t_rx)) {
+	t_rx = nrf52_rx_pta(d);
+	if (rstx_nrf52_phy_lock_disregards(&d->rx_window, t_rx)) {
 		nrf52_rx_relisten(d);
 		return 0U;
 	}
 	/* A frame is detected at its PTA as the reception determines it.
 	 * Detected after a scan = FALSE reception's detection interval has
-	 * ended - between that end and the deadline's report - it is no
-	 * frame detected within the interval, and the reception ends
-	 * ERROR_DETECTION_TIMEOUT on its own capture rather than by its
-	 * PTA's place against the window. Nothing of the frame is
-	 * reported: it is not locked. */
+	 * ended - its ADDRESS within a PHY header's airtime ahead of the
+	 * deadline compare, which stops the radio at once past it - it is
+	 * no frame detected within the interval, and the reception ends
+	 * ERROR_DETECTION_TIMEOUT rather than by its PTA's place against
+	 * the window. Its ADDRESS disarmed the compare's stop
+	 * (ch_detect_disarm), so the cut below stops the radio, from this
+	 * interrupt and not from the work item. Nothing of the frame is
+	 * reported: it is not locked, and the detection deadline, which
+	 * still runs or has expired, concludes the reception as one that
+	 * detected nothing, so no end event precedes the instant it is
+	 * due at. */
 	if (!d->rx_scan &&
 	    rstx_nrf52_phy_lock_detected_late(d->phy, &d->rx_window, t_rx)) {
-		return nrf52_rx_cutoff(d, RSTX_RAL_ERROR_DETECTION_TIMEOUT);
+		nrf52_rx_cut(d);
+		return 0U;
 	}
 	d->addr_seen = true;
 	j.pta_late = rstx_nrf52_phy_pta_past_window(&d->rx_window, t_rx);
@@ -2054,14 +2342,18 @@ static uint32_t nrf52_isr_consume(struct nrf52_port_data *d,
 		nrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_BCMATCH);
 		if (d->op == NRF52_OP_TX) {
 			/* A transmit commit deadline met with its octet
-			 * uncommitted: the PPI route has already stopped the
-			 * radio (nrf52_tx_watch), and this records it. */
+			 * not final: the PPI route has already stopped the
+			 * radio (nrf52_tx_watch), and this records the
+			 * deadline its capture says it met. */
+			const struct nrf52_tx_mark *m =
+				nrf52_tx_stopped_mark(d);
+
 			nrf_radio_int_disable(NRF_RADIO,
 					      NRF_RADIO_INT_BCMATCH_MASK);
 			d->tx_late_seen = true;
-			d->tx_late_at = d->tx_watch_at;
-			d->tx_late_end = d->tx_watch_end;
-			d->tx_late_committed = d->tx_committed;
+			d->tx_late_at = m->at;
+			d->tx_late_end = m->end;
+			d->tx_late_committed = m->committed;
 			flags |= NRF52_EVT_TX_LATE;
 		} else {
 			flags |= nrf52_trigger_bcmatch(d);
@@ -2164,16 +2456,22 @@ static void nrf52_timer_isr(const void *arg)
 	 * Specification, RADIO, radio states). */
 	nrfx_gppi_channels_disable(nrf52_gppi_domain(),
 				   BIT(d->ch_txen) | BIT(d->ch_rxen));
-	if (d->op == NRF52_OP_TX) {
-		d->tx_radio_started = true;
-	}
-	if (d->op == NRF52_OP_TX && d->tx_due_at_start && !d->tx_late_seen) {
-		nrf52_radio_disable();
-		d->tx_late_seen = true;
-		d->tx_late_at = d->tx_watch_at;
-		d->tx_late_end = d->tx_watch_end;
-		d->tx_late_committed = d->tx_committed;
-		flags |= NRF52_EVT_TX_LATE;
+	if (d->op == NRF52_OP_TX && !d->tx_late_seen) {
+		/* The record in force at the start's own instant, the one
+		 * the watch wrote last: where that record holds an octet due
+		 * at the start no watch has replaced it since (nrf52_tx_watch),
+		 * and where it holds a compare past the start, every later
+		 * record does too. */
+		const struct nrf52_tx_mark *m = &d->tx_watch;
+
+		if (m->bcc == 0U) {
+			nrf52_radio_disable();
+			d->tx_late_seen = true;
+			d->tx_late_at = m->at;
+			d->tx_late_end = m->end;
+			d->tx_late_committed = m->committed;
+			flags |= NRF52_EVT_TX_LATE;
+		}
 	}
 	key = irq_lock();
 	d->evt_flags |= flags;
@@ -2181,84 +2479,9 @@ static void nrf52_timer_isr(const void *arg)
 	k_work_submit(&d->work);
 }
 
-/* The periodic reading wrote the armed operation's deferred target
- * (nrf52_timer.c): runs on the system work queue with interrupts
- * locked. Beneath a deferred target the arm leaves the start route and
- * the compare's interrupt off, so a park position the counter reached
- * while the target waited started nothing; both are enabled here,
- * behind the write, and the compare that starts the operation is its
- * target's. */
-bool rstx_nrf52_port_route_on(void)
-{
-	struct nrf52_port_data *d = &port_data;
-
-	if (d->op == NRF52_OP_NONE) {
-		return false;
-	}
-	rstx_nrf52_timer_schedule_irq(true);
-	nrfx_gppi_channels_enable(nrf52_gppi_domain(),
-				  d->op == NRF52_OP_TX ? BIT(d->ch_txen) :
-							 BIT(d->ch_rxen));
-	/*
-	 * The write held its target more than the margin ahead, so the
-	 * compare matches after this enable unless a halt stopped the core
-	 * inside the window between the write's checks and here: then its
-	 * event is latched with nothing routed, and the interrupt just
-	 * enabled would read a start the radio never made. Checked as an arm
-	 * checks a missed edge and undone the same way - the route disabled,
-	 * the event taken with the interrupt - and reported to the reading,
-	 * which parks the compare and concludes the operation unstarted with
-	 * nothing on air, as it does a target found due. The short settle
-	 * covers an edge that pulsed just after the enable.
-	 */
-	if (rstx_nrf52_timer_schedule_fired()) {
-		k_busy_wait(1);
-		if (nrf_radio_state_get(NRF_RADIO) ==
-		    NRF_RADIO_STATE_DISABLED) {
-			nrfx_gppi_channels_disable(nrf52_gppi_domain(),
-						   BIT(d->ch_txen) |
-						   BIT(d->ch_rxen));
-			(void)rstx_nrf52_timer_schedule_take();
-			return true;
-		}
-	}
-	return false;
-}
-
-/* The periodic reading found the armed operation's deferred target due
- * (nrf52_timer.c): runs on the system work queue. The radio was
- * programmed beneath it and its start route never enabled, so nothing
- * will trigger it, and the work item concludes the operation unstarted,
- * nothing of it on air. */
-void rstx_nrf52_port_unstarted(void)
-{
-	struct nrf52_port_data *d = &port_data;
-	unsigned int key = irq_lock();
-
-	if (d->op == NRF52_OP_NONE) {
-		irq_unlock(key);
-		return;
-	}
-	d->evt_flags |= NRF52_EVT_UNSTARTED;
-	irq_unlock(key);
-	k_work_submit(&d->work);
-}
-
-void rstx_nrf52_port_time_lost(void)
-{
-	struct nrf52_port_data *d = &port_data;
-	unsigned int key = irq_lock();
-
-	d->time_lost = true;
-	d->evt_flags |= NRF52_EVT_TIME_LOST;
-	irq_unlock(key);
-	k_work_submit(&d->work);
-}
-
 /* A receive deadline the timer reports expired off its compare
  * (nrf52_timer.c): the periodic reading wrote a deferred one and found it
- * reached, or the check that declared radio time lost found one deferred,
- * which can no longer be placed. */
+ * reached. */
 void rstx_nrf52_port_deadline(void)
 {
 	nrf52_deadline_expired(&port_data);
@@ -2346,6 +2569,7 @@ static bool nrf52_rx_conclude(struct nrf52_port_data *d, bool crc_ok,
 	uint16_t admitted = rstx_nrf52_phy_rx_admitted(d->phy, d->rx_maxlen,
 						       d->rx_capacity);
 	uint16_t air_len;
+	uint16_t heard;
 	uint16_t sweep;
 	bool len_ok;
 	bool whole;
@@ -2394,13 +2618,22 @@ static bool nrf52_rx_conclude(struct nrf52_port_data *d, bool crc_ok,
 
 	/* MAXLEN truncated any longer reception (and its CRC check
 	 * fails); the stored LENGTH octet may still hold the larger
-	 * on-air value, so never report beyond the buffer. */
+	 * on-air value, so the trigger sweep never reaches past the
+	 * buffer. The end report carries the on-air length (air_len),
+	 * which the RAL measures against the declaration. */
 	if (len > d->rx_maxlen) {
 		len = d->rx_maxlen;
 	}
 	j.crc_ok = crc_ok;
 	j.header_refused = rstx_nrf52_phy_rx_header_refused(
 		d->phy, d->rx_packet->buffer_data);
+	j.header_late = j.deadline_past &&
+		!rstx_nrf52_phy_rx_header_by_deadline(
+			d->phy, &d->rx_window,
+			rstx_nrf52_timer_cc_get(RSTX_NRF52_CC_ADDRESS),
+			d->rx_frame_timeout, d->rx_rmarker_offset,
+			rstx_nrf52_phy_rx_header_ext_octets(
+				d->phy, d->rx_packet->buffer_data));
 	/* Which of those concludes the reception is an order, and the
 	 * order is the rule: rstx_nrf52_phy_end_status, which the host
 	 * suite executes. */
@@ -2455,16 +2688,24 @@ static bool nrf52_rx_conclude(struct nrf52_port_data *d, bool crc_ok,
 		return false;
 	}
 
+	heard = 0U;
+	if (status == RSTX_RAL_ERROR_FRAME_TIMEOUT) {
+		status = nrf52_rx_timeout_report(d, &heard);
+	}
 	nrf52_op_finish(d);
 
 	/* A frame that ended reports the length its header stated, which
 	 * the RAL measures against the declaration ahead of the checksum's
-	 * verdict; a deadline, and a frame its header refuses, report no
-	 * frame. */
+	 * verdict; a deadline reports that length where the header was on
+	 * air by it (nrf52_rx_timeout_report), and a frame its header refuses
+	 * reports no frame. */
 	if (status == RSTX_RAL_SUCCESS) {
-		rstx_ral_port_on_rx_done(ral, status, t_rx, air_len);
+		rstx_ral_port_on_rx_done(ral, status,
+					 rstx_nrf52_radio_serve(t_rx), air_len);
 	} else if (status == RSTX_RAL_ERROR_FRAME_CORRUPTED) {
 		rstx_ral_port_on_rx_done(ral, status, 0, air_len);
+	} else if (status == RSTX_RAL_ERROR_FRAME_TIMEOUT) {
+		rstx_ral_port_on_rx_done(ral, status, 0, heard);
 	} else {
 		rstx_ral_port_on_rx_done(ral, status, 0, 0);
 	}
@@ -2512,22 +2753,6 @@ static void nrf52_work_replay(struct nrf52_port_data *d)
 		}
 	}
 
-	if ((flags & NRF52_EVT_UNSTARTED) != 0U) {
-		/* The deferred target was found due: the radio never began
-		 * its ramp-up and is not started late. A transmission ends
-		 * ERROR_TX_DATA_LATE through the RAL; a reception that
-		 * never listened ends ERROR_DETECTION_TIMEOUT, as one that
-		 * detected nothing. */
-		nrf52_op_finish(d);
-		if (op == NRF52_OP_TX) {
-			rstx_ral_port_on_tx_unstarted(ral);
-		} else {
-			rstx_ral_port_on_rx_done(
-				ral, RSTX_RAL_ERROR_DETECTION_TIMEOUT, 0, 0);
-		}
-		return;
-	}
-
 	if (op == NRF52_OP_TX && (flags & NRF52_EVT_TX_LATE) != 0U) {
 		/* An octet met its deadline uncommitted, or, on a protected
 		 * transmission, before the cipher had made it final, and the
@@ -2562,10 +2787,11 @@ static void nrf52_work_replay(struct nrf52_port_data *d)
 
 	if (op == NRF52_OP_RX && d->rx_cutoff_status != RSTX_RAL_SUCCESS) {
 		enum rstx_ral_status status = d->rx_cutoff_status;
+		uint16_t heard;
 
 		/* The ISR established the outcome: what the ADDRESS capture
-		 * found - a frame detected past the detection interval, a PTA
-		 * past the window or a deadline already spent at the lock.
+		 * found - a PTA past the window or a deadline already passed
+		 * at the lock.
 		 * Workqueue delay does not change it, and it outranks an END
 		 * or a detection deadline this record also carries. Read the
 		 * sticky result, since the ISR can establish it after this
@@ -2579,8 +2805,15 @@ static void nrf52_work_replay(struct nrf52_port_data *d)
 		if (!nrf52_trigger_drain(d, seq)) {
 			return;
 		}
+		/* A deadline already spent at the lock came before the
+		 * header, which nrf52_rx_timeout_report finds and reports as
+		 * the port contract asks (rstx_ral_port_on_rx_done). */
+		heard = 0U;
+		if (status == RSTX_RAL_ERROR_FRAME_TIMEOUT) {
+			status = nrf52_rx_timeout_report(d, &heard);
+		}
 		nrf52_op_finish(d);
-		rstx_ral_port_on_rx_done(ral, status, 0, 0);
+		rstx_ral_port_on_rx_done(ral, status, 0, heard);
 		return;
 	}
 
@@ -2616,6 +2849,7 @@ static void nrf52_work_replay(struct nrf52_port_data *d)
 
 	if (op == NRF52_OP_RX && (flags & NRF52_EVT_FRAME) != 0U) {
 		enum rstx_ral_status status;
+		uint16_t heard;
 
 		/*
 		 * The frame did not end within its deadline, the anchor
@@ -2653,58 +2887,20 @@ static void nrf52_work_replay(struct nrf52_port_data *d)
 		 * rstx_nrf52_phy_end_status orders the two. */
 		status = d->rx_cutoff_status != RSTX_RAL_SUCCESS ?
 			d->rx_cutoff_status : RSTX_RAL_ERROR_FRAME_TIMEOUT;
+		/* The deadline's own conclusion reports what the header met
+		 * where it was on air by the deadline, read from RAM now that
+		 * the radio has stopped (nrf52_rx_timeout_report). */
+		heard = 0U;
+		if (status == RSTX_RAL_ERROR_FRAME_TIMEOUT) {
+			status = nrf52_rx_timeout_report(d, &heard);
+		}
 		nrf52_op_finish(d);
-		rstx_ral_port_on_rx_done(ral, status, 0, 0);
+		rstx_ral_port_on_rx_done(ral, status, 0, heard);
 	}
-}
-
-/**
- * @brief Hold the operation in flight if it has not started.
- *
- * Disables both start routes and reads whether the operation has
- * started: a radio not
- * DISABLED, a ramp-up, access address or octet stop latched, or the
- * ISRs' records of the same. Not started, the compare's interrupt is
- * masked too, so the abort that follows meets no start.
- *
- * @param d The port's data block.
- * @return True where an operation is armed and has not started.
- */
-static bool nrf52_hold_unstarted(struct nrf52_port_data *d)
-{
-	unsigned int key = irq_lock();
-	bool started;
-
-	if (d->op == NRF52_OP_NONE) {
-		irq_unlock(key);
-		return false;
-	}
-	nrfx_gppi_channels_disable(nrf52_gppi_domain(),
-				   BIT(d->ch_txen) | BIT(d->ch_rxen));
-	__DMB();
-	k_busy_wait(1);
-	started = d->tx_radio_started || d->addr_seen || d->tx_late_seen ||
-		  nrf_radio_state_get(NRF_RADIO) != NRF_RADIO_STATE_DISABLED ||
-		  nrf_radio_event_check(NRF_RADIO, NRF_RADIO_EVENT_READY) ||
-		  nrf_radio_event_check(NRF_RADIO, NRF_RADIO_EVENT_ADDRESS) ||
-		  nrf_radio_event_check(NRF_RADIO, NRF_RADIO_EVENT_BCMATCH);
-	if (!started) {
-		rstx_nrf52_timer_schedule_irq(false);
-	}
-	irq_unlock(key);
-	return !started;
 }
 
 /**
  * @brief Work item that replays the ISR outcome record to the RAL.
- *
- * Where radio time was declared lost the record is replayed first, so
- * whatever the radio did is reported as it happened, and only then is an
- * operation that has not started ended through the RAL; one that has
- * started runs to its own end, but for a reception whose deadline the
- * TIMER can no longer place, which the check declaring the loss reports
- * expired (nrf52_timer.c), and a scan with no frame locked, which has no
- * end to wait for and is ended here through its detection path.
  *
  * @param work The work item embedded in the port's data block.
  */
@@ -2712,29 +2908,8 @@ static void nrf52_work_handler(struct k_work *work)
 {
 	struct nrf52_port_data *d =
 		CONTAINER_OF(work, struct nrf52_port_data, work);
-	unsigned int key = irq_lock();
-	bool lost = (d->evt_flags & NRF52_EVT_TIME_LOST) != 0U;
-	bool scan_ends;
 
-	d->evt_flags &= ~NRF52_EVT_TIME_LOST;
-	irq_unlock(key);
 	nrf52_work_replay(d);
-	if (!lost) {
-		return;
-	}
-	if (nrf52_hold_unstarted(d)) {
-		rstx_ral_port_on_time_lost(d->ral);
-		return;
-	}
-	key = irq_lock();
-	scan_ends = d->op == NRF52_OP_RX && d->rx_scan && !d->addr_seen;
-	if (scan_ends) {
-		d->dl_role = NRF52_DL_DETECT;
-	}
-	irq_unlock(key);
-	if (scan_ends) {
-		nrf52_deadline_expired(d);
-	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -2793,13 +2968,17 @@ static int nrf52_hw_init(struct nrf52_port_data *d)
 	}
 
 	/*
-	 * Six PPI channels: COMPARE[SCHEDULE] -> TASKS_TXEN and
+	 * Eight PPI channels: COMPARE[SCHEDULE] -> TASKS_TXEN and
 	 * COMPARE[SCHEDULE] -> TASKS_RXEN (exactly one enabled per
 	 * armed op), EVENTS_ADDRESS -> CAPTURE[2] and EVENTS_END ->
 	 * CAPTURE[3], and the always-on counter's COMPARE ->
 	 * CAPTURE[BRIDGE] (those three always enabled), and
-	 * EVENTS_BCMATCH -> TASKS_DISABLE, enabled while a transmission
-	 * holds an uncommitted octet (nrf52_tx_watch).
+	 * EVENTS_BCMATCH -> TASKS_DISABLE, its fork capturing the TIMER into
+	 * CAPTURE[3], enabled from a transmission's first watched octet until
+	 * it ends (nrf52_tx_watch, nrf52_tx_stopped_mark); COMPARE[DEADLINE]
+	 * -> TASKS_DISABLE, enabled while the compare holds a detection
+	 * deadline, in a PPI group of its own, and EVENTS_ADDRESS -> that
+	 * group's disable task, always enabled (nrf52_deadline_arm).
 	 *
 	 * Every channel this init can fail to take, and the debug pins'
 	 * allocations after them, are taken before anything is started or
@@ -2808,6 +2987,13 @@ static int nrf52_hw_init(struct nrf52_port_data *d)
 	 * radio clock nor the wake alarm, so a client may initialise again
 	 * once what made it fail is gone.
 	 */
+	if (nrfx_gppi_group_alloc(nrf52_gppi_domain(),
+				  &d->grp_detect_stop) != 0) {
+		z_nrf_rtc_timer_chan_free(alarm_chan);
+		z_nrf_rtc_timer_chan_free(d->rtc_chan);
+		d->rtc_chan = -1;
+		return -1;
+	}
 	{
 		const uint32_t compare_eep =
 			rstx_nrf52_timer_schedule_event_addr();
@@ -2839,6 +3025,14 @@ static int nrf52_hw_init(struct nrf52_port_data *d)
 			  nrf_radio_task_address_get(NRF_RADIO,
 						     NRF_RADIO_TASK_DISABLE),
 			  &d->ch_tx_late },
+			{ rstx_nrf52_timer_deadline_event_addr(),
+			  nrf_radio_task_address_get(NRF_RADIO,
+						     NRF_RADIO_TASK_DISABLE),
+			  &d->ch_detect_stop },
+			{ nrf_radio_event_address_get(NRF_RADIO,
+						      NRF_RADIO_EVENT_ADDRESS),
+			  nrfx_gppi_group_task_dis_addr(d->grp_detect_stop),
+			  &d->ch_detect_disarm },
 		};
 
 		for (taken = 0U; taken < ARRAY_SIZE(routes); taken++) {
@@ -2856,8 +3050,16 @@ static int nrf52_hw_init(struct nrf52_port_data *d)
 		 * Stub returns 0 when the option is off; a real allocation
 		 * failure fails the init, having given back what it took
 		 * itself, and the forks it attached go with the channels
-		 * below. */
+		 * below. The commit-stop route's fork captures the TIMER into
+		 * the END capture at the stop, the bit count a stopped
+		 * transmission is reported from (nrf52_tx_stopped_mark); it
+		 * is the port's, taken before the pins', and goes with its
+		 * channel too. */
 		if (taken < ARRAY_SIZE(routes) ||
+		    nrfx_gppi_ep_to_ch_attach(
+			    rstx_nrf52_timer_capture_task_addr(
+				    RSTX_NRF52_CC_END),
+			    d->ch_tx_late) != 0 ||
 		    rstx_nrf52_debug_pins_init(d->ch_txen, d->ch_rxen,
 					       d->ch_addr_capture,
 					       d->ch_end_capture) != 0) {
@@ -2867,6 +3069,7 @@ static int nrf52_hw_init(struct nrf52_port_data *d)
 					routes[taken].eep, routes[taken].tep,
 					(nrfx_gppi_handle_t)*routes[taken].ch);
 			}
+			nrfx_gppi_group_free(d->grp_detect_stop);
 			z_nrf_rtc_timer_chan_free(alarm_chan);
 			z_nrf_rtc_timer_chan_free(d->rtc_chan);
 			d->rtc_chan = -1;
@@ -2878,10 +3081,12 @@ static int nrf52_hw_init(struct nrf52_port_data *d)
 	rstx_nrf52_timer_start();
 	rstx_nrf52_timer_park_schedule();
 	rstx_nrf52_timer_park_deadline();
+	nrfx_gppi_group_ch_add(d->grp_detect_stop, d->ch_detect_stop);
 	nrfx_gppi_channels_enable(nrf52_gppi_domain(),
 				  BIT(d->ch_addr_capture) |
 				  BIT(d->ch_end_capture) |
-				  BIT(d->ch_bridge));
+				  BIT(d->ch_bridge) |
+				  BIT(d->ch_detect_disarm));
 
 	/* Nothing in the build claims the RADIO vector (no
 	 * BT / 802.15.4 driver); connect it directly at NVIC priority
@@ -2957,9 +3162,6 @@ static int nrf52_port_wakeup(const struct rstx_ral_port *port)
 		return err;
 	}
 
-	/* The RAL leaves SLEEP here, past the bridge's correction: the next
-	 * continuity check is measured from now, and a loss stands. */
-	rstx_nrf52_timer_check_base();
 	nrf_radio_power_set(NRF_RADIO, false);
 	nrf_radio_power_set(NRF_RADIO, true);
 	rstx_nrf52_debug_power_mark(true);
@@ -2980,25 +3182,15 @@ static int nrf52_port_init(const struct rstx_ral_port *port,
 {
 	const struct nrf52_port_ctx *ctx = port->ctx;
 	struct nrf52_port_data *d = ctx->data;
+	const struct rstx_nrf52_phy *phy = ctx->phy_get();
 
-	/* A receive calibration phyDetectionInterval cannot carry beside
-	 * this port's interval is refused before anything is touched, so
-	 * the refusal leaves the port as every failed init does: an
-	 * earlier instance still bound, the radio as it was. */
-	if ((uint64_t)port->rx_detect_ticks + nrf52_cal_rx_rmarker >
-	    (uint64_t)UINT32_MAX) {
-		return -EINVAL;
-	}
+	/* The binding's pair, or the one measured for this part and PHY. */
+	nrf52_cal_resolve(port);
 
 	/* Bind the PHY of THIS port. Every port descriptor names one,
 	 * so a re-init with the other getter re-programs the radio for
 	 * it rather than leaving the previous PHY's registers. */
-	d->phy = ctx->phy_get();
-	/* The writable pair starts at the profile's values, which is what
-	 * a client that never writes one gets. */
-	d->crc_init = d->phy->crc_init;
-	d->base0 = d->phy->base0;
-	d->prefix0 = d->phy->prefix0;
+	d->phy = phy;
 	__ASSERT_NO_MSG(d->phy != NULL);
 
 	if (d->hw_ready) {
@@ -3026,8 +3218,8 @@ static int nrf52_port_init(const struct rstx_ral_port *port,
 		nrf52_tx_power_table, ARRAY_SIZE(nrf52_tx_power_table), 0U,
 		&d->tx_power_dbm);
 	__ASSERT_NO_MSG(d->tx_level != NULL);
-	d->rx_rmarker_offset = nrf52_cal_rx_rmarker;
-	d->tx_rmarker_offset = nrf52_cal_tx_rmarker;
+	d->rx_rmarker_offset = nrf52_init_rx_rmarker;
+	d->tx_rmarker_offset = nrf52_init_tx_rmarker;
 	d->channel = d->phy->default_channel;
 	d->op_channel = d->channel;
 
@@ -3049,18 +3241,6 @@ static int nrf52_port_init(const struct rstx_ral_port *port,
 }
 
 /**
- * @brief The port's time_lost op.
- *
- * @param port The port descriptor the RAL calls through.
- * @return Whether radio time is lost (rstx_nrf52_timer_lost).
- */
-static bool nrf52_port_time_lost(const struct rstx_ral_port *port)
-{
-	ARG_UNUSED(port);
-	return rstx_nrf52_timer_lost();
-}
-
-/**
  * @brief The port's time_now op: the current radio time.
  *
  * @param port The port descriptor the RAL calls through.
@@ -3069,10 +3249,9 @@ static bool nrf52_port_time_lost(const struct rstx_ral_port *port)
 static rstx_ral_instant_t nrf52_port_time_now(const struct rstx_ral_port *port)
 {
 	ARG_UNUSED(port);
-	/* Radio time is the TIMER extended to the 64 bits of
-	 * tick_counter_width, so there is nothing above the width to
-	 * mask. */
-	return rstx_nrf52_timer_now();
+	/* The TIMER's 32 bits plus the bridge's offset, modulo 2^32: the
+	 * width tick_counter_width declares, read off the TIMER raw. */
+	return rstx_nrf52_radio_serve(rstx_nrf52_timer_now());
 }
 
 /**
@@ -3101,8 +3280,7 @@ static int nrf52_port_tx_arm(const struct rstx_ral_port *port,
 	 * spends none of it; the late check below answers only the
 	 * latency between intake and arm, and a failed arm rejects the
 	 * command at intake - never a shifted on-air PTA. */
-	uint64_t cc_target = tx_at - rstx_nrf52_phy_tx_lead(d->phy) -
-			     d->tx_rmarker_offset;
+	uint64_t cc_target;
 	unsigned int key;
 	int armed;
 
@@ -3111,6 +3289,12 @@ static int nrf52_port_tx_arm(const struct rstx_ral_port *port,
 	/* Entry-time sample: the late check must use a now from before
 	 * the prepare work below eats the margin. */
 	now = rstx_nrf52_timer_now();
+	/* tx_at is an instant of the 32-bit counter the port serves,
+	 * placed on the port's count by its signed difference from the
+	 * sample; the compare target is then a difference of 64-bit
+	 * placements, as every arm comparison below. */
+	cc_target = rstx_nrf52_radio_place(now, tx_at) -
+		    rstx_nrf52_phy_tx_lead(d->phy) - d->tx_rmarker_offset;
 
 	/*
 	 * A late TX is always dropped, never clamped: an out-of-phase
@@ -3182,18 +3366,15 @@ static int nrf52_port_tx_arm(const struct rstx_ral_port *port,
 	/* The first uncommitted octet's deadline, which every commit moves
 	 * (nrf52_port_tx_commit). */
 	d->tx_late_seen = false;
-	d->tx_radio_started = false;
 	d->tx_committed = rstx_ral_port_tx_commit_position(d->ral);
+	/* A schedule compare that has fired by this stamp started no
+	 * radio, ch_txen not yet enabled, and the arm refuses below. */
+	d->tx_raw_origin = rstx_nrf52_timer_raw();
+	d->tx_watch = (struct nrf52_tx_mark){ .t = d->tx_raw_origin,
+					      .bcc = UINT32_MAX,
+					      .committed = d->tx_committed };
+	d->tx_watch_prev = d->tx_watch;
 	nrf52_tx_watch(d);
-	if (armed == RSTX_NRF52_TIMER_DEFERRED) {
-		/* Beneath a deferred target the start route and the compare's
-		 * interrupt stay off until the periodic reading writes the
-		 * target (rstx_nrf52_port_route_on), so nothing starts from
-		 * the compare's park position; the radio stays programmed and
-		 * powered beneath it. */
-		irq_unlock(key);
-		return 0;
-	}
 	rstx_nrf52_timer_schedule_irq(true);
 
 	nrfx_gppi_channels_enable(nrf52_gppi_domain(), BIT(d->ch_txen));
@@ -3265,13 +3446,14 @@ static int nrf52_port_rx_arm(const struct rstx_ral_port *port,
 			     const struct rstx_ral_rx_params *params)
 {
 	struct nrf52_port_data *d = nrf52_data(port);
-	uint64_t rx_min = params->rx_min_at;
-	uint64_t rx_max = params->rx_max_at;
-	uint64_t cc_target = rx_min - rstx_nrf52_phy_lead(d->phy);
+	uint64_t rx_min;
+	uint64_t rx_max;
+	uint64_t cc_target;
 	uint64_t now;
 	/* The longest length field the buffer affords: what follows the
 	 * head reservation, every octet the field counts being one EasyDMA
-	 * may write (rstx_nrf52_phy_rx_capacity). */
+	 * may write (rstx_nrf52_phy_rx_capacity). Taken once, here, from
+	 * `buffer_size` as it stands at the arm. */
 	uint16_t capacity = rstx_nrf52_phy_rx_capacity(d->phy,
 						       packet->buffer_size,
 						       (uint16_t)(packet->rsdu - packet->buffer_data));
@@ -3279,6 +3461,13 @@ static int nrf52_port_rx_arm(const struct rstx_ral_port *port,
 	int armed;
 
 	now = rstx_nrf52_timer_now(); /* entry sample, detail 1 */
+	/* The window's instants are the 32-bit counter's: rx_min_at placed
+	 * on the port's count by its signed difference from the sample,
+	 * and the window's end the first instant at or after it carrying
+	 * rx_max_at's 32 bits. */
+	rx_min = rstx_nrf52_radio_place(now, params->rx_min_at);
+	rx_max = rx_min + (uint32_t)(params->rx_max_at - params->rx_min_at);
+	cc_target = rx_min - rstx_nrf52_phy_lead(d->phy);
 
 	__ASSERT_NO_MSG(d->awake && d->op == NRF52_OP_NONE);
 
@@ -3289,18 +3478,13 @@ static int nrf52_port_rx_arm(const struct rstx_ral_port *port,
 	d->arm_seq++;
 	d->op_channel = d->channel;
 	d->rx_packet = packet;
-	/* No more than the reception may store: the room behind the head
-	 * reservation, and the length the buffer declares with the MIC a
-	 * protected frame carries behind it (rstx_ral_port_rx_bound). A
-	 * longer frame is truncated there, its checksum fails over what
-	 * arrived, and the RAL refuses it for the length its header
-	 * states. MAXLEN is compared against the length field, which
-	 * counts the FCS, so the declared bound is raised by it; the
-	 * capacity already holds the octets the FCS occupies, which the
-	 * radio writes the link-quality octet or the check field into. */
-	d->rx_maxlen = MIN(MIN(nrf52_air_max(d), capacity),
-			   rstx_ral_port_rx_bound(d->ral, packet) +
-				   d->phy->psdu_fcs_octets);
+	/* No more than the room behind the head reservation, which ends
+	 * every write with the buffer. A longer frame is truncated there,
+	 * its checksum fails over what arrived, and the RAL refuses it for
+	 * the length its header states; the capacity holds the octets the
+	 * FCS occupies, which the radio writes the link-quality octet or
+	 * the check field into. */
+	d->rx_maxlen = MIN(nrf52_air_max(d), capacity);
 	d->rx_window = rstx_nrf52_phy_window(now, rx_min, rx_max);
 	d->rx_frame_timeout = params->frame_timeout;
 	d->rx_scan = params->scan;
@@ -3326,9 +3510,7 @@ static int nrf52_port_rx_arm(const struct rstx_ral_port *port,
 		irq_unlock(key);
 		return -1;
 	}
-	if (armed != RSTX_NRF52_TIMER_DEFERRED) {
-		rstx_nrf52_timer_schedule_irq(true);
-	}
+	rstx_nrf52_timer_schedule_irq(true);
 
 	/* The RAM MAXLEN is clamped to, which nrf52_radio_program
 	 * programs beside the length bound (rstx_nrf52_phy_maxlen). */
@@ -3377,13 +3559,6 @@ static int nrf52_port_rx_arm(const struct rstx_ral_port *port,
 						 d->rx_rmarker_offset);
 
 		nrf52_deadline_arm(d, NRF52_DL_DETECT, now, dt);
-	}
-	if (armed == RSTX_NRF52_TIMER_DEFERRED) {
-		/* As a deferred transmission's: the route and the interrupt
-		 * wait for the periodic reading's write
-		 * (rstx_nrf52_port_route_on). */
-		irq_unlock(key);
-		return 0;
 	}
 	nrfx_gppi_channels_enable(nrf52_gppi_domain(), BIT(d->ch_rxen));
 
@@ -3442,48 +3617,6 @@ static int nrf52_port_conf_apply(const struct rstx_ral_port *port,
 	struct nrf52_port_data *d = nrf52_data(port);
 
 	switch (attribute) {
-	case RSTX_RAL_ATTR_PHY_BLE_ACCESS_ADDRESS:
-		/* Any 32-bit value is valid: the Link Layer's rules about
-		 * an access address it GENERATES are not constraints on a
-		 * value a client supplies, and a RAL cannot apply them in
-		 * any case - two of them exclude the advertising channel's
-		 * own address, which a client receiving advertising PDUs
-		 * must be able to set. The split is this part's register
-		 * layout and not the client's
-		 * (rstx_nrf52_phy_ble_address_split). */
-		if (d->phy->balen == 0U) {
-			return -1;
-		}
-		rstx_nrf52_phy_ble_address_split((uint32_t)value, &d->base0,
-						 &d->prefix0);
-		if (d->awake) {
-			nrf52_apply_ble_pair(d);
-		}
-		return 0;
-	case RSTX_RAL_ATTR_PHY_BLE_CRC_INIT:
-		/* Any 24-bit value is valid; the polynomial is fixed by
-		 * the standard and is not an attribute.
-		 *
-		 * The two refusals are different answers and are returned
-		 * apart. A PHY with no access address does not serve the
-		 * Bluetooth pair at all, which is the unsupported
-		 * attribute; a value wider than the field is a permitted
-		 * write that fails its validation, and the snapshot
-		 * mandates `INVALID_VALUE` for exactly that. Folded into
-		 * one return the port answers `NOT_ALLOWED` for both,
-		 * which tells a client it may not write an attribute it
-		 * may, and disagrees with the simulator over one input. */
-		if (d->phy->balen == 0U) {
-			return -1;
-		}
-		if (!rstx_nrf52_phy_ble_crc_init_parse((uint32_t)value,
-						       &d->crc_init)) {
-			return RSTX_RAL_PORT_CONF_INVALID_VALUE;
-		}
-		if (d->awake) {
-			nrf52_apply_ble_pair(d);
-		}
-		return 0;
 	case RSTX_RAL_ATTR_PHY_TX_POWER: {
 		/* An upper bound in dBm, two's complement: any value
 		 * from the part's lowest level up to phyMaxTxPower is
@@ -3518,8 +3651,7 @@ static int nrf52_port_conf_apply(const struct rstx_ral_port *port,
 	}
 	case RSTX_RAL_ATTR_PHY_RX_RMARKER_OFFSET:
 		/* Unsigned tick count; every uint32 the RAL passes is
-		 * a valid offset, the RAL refusing one the detection
-		 * interval it serves cannot carry. The RAL only calls
+		 * a valid offset. The RAL only calls
 		 * conf_apply while no
 		 * operation is active, so the stored value takes
 		 * effect at the next conclude/arm, never
@@ -3568,15 +3700,6 @@ static int nrf52_port_conf_read(const struct rstx_ral_port *port,
 		return 0;
 	case RSTX_RAL_ATTR_PHY_TX_RMARKER_OFFSET:
 		*value = d->tx_rmarker_offset;
-		return 0;
-	case RSTX_RAL_ATTR_PHY_BLE_ACCESS_ADDRESS:
-		/* The register pair the radio correlates against, read
-		 * back as the link layer's own 32-bit value. */
-		*value = (rstx_ral_conf_value_t)
-			rstx_nrf52_phy_ble_address_join(d->base0, d->prefix0);
-		return 0;
-	case RSTX_RAL_ATTR_PHY_BLE_CRC_INIT:
-		*value = (rstx_ral_conf_value_t)d->crc_init;
 		return 0;
 	default:
 		return -1;
@@ -3628,21 +3751,6 @@ static int nrf52_crypto_set_key(const struct rstx_ral_port *port,
 }
 
 /**
- * @brief The cipher backend's self_test op.
- *
- * @param port The port descriptor the RAL calls through.
- * @return The result of rstx_sw_ccm_selftest().
- */
-static int nrf52_crypto_self_test(const struct rstx_ral_port *port)
-{
-	ARG_UNUSED(port);
-	/* The self-test the RAL runs under every key it installs, on
-	 * this part's own compiler and over whichever AES block the
-	 * image links. */
-	return rstx_sw_ccm_selftest(&nrf52_ccm);
-}
-
-/**
  * @brief The cipher backend's clear_key op.
  *
  * The key state, and the copy the ECB engine's data area holds where
@@ -3663,45 +3771,103 @@ static void nrf52_crypto_clear_key(const struct rstx_ral_port *port)
 #error "READYSTX_SECURITY on nRF52 needs an IV seed source: the RNG peripheral (a nordic,nrf-rng node) or READYSTX_NRF52_IV_SEED_CC310"
 #endif
 
+#if defined(CONFIG_READYSTX_NRF52_IV_SEED_RNG) || \
+	defined(CONFIG_READYSTX_NRF52_IV_SEED_CC310)
+/**
+ * @brief The fewest ticks past a read at which a sleep the reading thread
+ *        arms wakes at the tick it names.
+ *
+ * The system timer writes no compare closer than
+ * RSTX_NRF52_ALARM_MIN_AHEAD_TICKS counts past the counter, one count a
+ * tick at this port's tick rate, and one tick more covers the counter
+ * advancing between the read and the compare write.
+ */
+#define NRF52_SEED_WAKE_LEAD_TICKS (RSTX_NRF52_ALARM_MIN_AHEAD_TICKS + 1u)
+
+/**
+ * @brief The system tick at which a seed draw begun inside @p start is
+ *        decided: the first whose whole ticks since the draw began reach
+ *        CONFIG_READYSTX_NRF52_CSPRNG_BOUND_US.
+ *
+ * The draw began somewhere inside @p start, so whole ticks are counted
+ * from the next one, and the bound is rounded up to ticks: the deciding
+ * tick comes no earlier than the bound and before two ticks past it, and
+ * the check a sleep to it wakes for at the tick after it, a timed wake
+ * reaching the sleeping thread a tick past the tick it was armed for,
+ * before three ticks past the bound; a wake the kernel delivers two
+ * ticks late puts the check a tick later, before four ticks past the
+ * bound, which is the time the port states.
+ *
+ * @param start The uptime tick the draw began inside.
+ * @return The deciding tick.
+ */
+static inline int64_t nrf52_seed_deciding_tick(int64_t start)
+{
+	return start + 1 +
+	       (int64_t)k_us_to_ticks_ceil64(CONFIG_READYSTX_NRF52_CSPRNG_BOUND_US);
+}
+#endif
+
 #ifdef CONFIG_READYSTX_NRF52_IV_SEED_RNG
 /**
  * @brief Read the RNG peripheral without blocking, until the draw is in
  *        or the port's draw bound has elapsed.
  *
  * Each read takes what the driver's interrupt-side pool holds and
- * returns at once; between reads the calling thread sleeps one system
- * tick, so the work queue it runs on is held for the draw's length
- * while every other thread runs. The verdict after each read is the
- * port helper's (rstx_ral_port_draw_verdict), against
- * CONFIG_READYSTX_NRF52_CSPRNG_BOUND_US measured on the kernel's uptime.
+ * returns at once; between reads the calling thread sleeps, so the work
+ * queue it runs on is held for the draw's length while every other
+ * thread runs. The verdict after each read is
+ * the port helper's (rstx_ral_port_draw_verdict), against
+ * CONFIG_READYSTX_NRF52_CSPRNG_BOUND_US, given the time the kernel's
+ * uptime proves had elapsed when the read began: the uptime counts whole
+ * ticks and the draw began inside one, so that is one tick less than the
+ * ticks counted before the read.
+ * The first read whose proven time reaches the bound decides, octets in
+ * at it a draw and octets missing a failure; it comes at the deciding
+ * tick, the bound rounded up to ticks one tick past the tick the draw
+ * began inside, which the draw computes once. The system timer wakes a
+ * sleeping thread no closer than NRF52_SEED_WAKE_LEAD_TICKS past the
+ * read that arms it, and a wake reaches this thread a tick past the
+ * tick it was armed for, so the reads come at that cadence while one
+ * there, a tick late, still leaves the lead to the deciding tick, and
+ * the last sleep is to the deciding tick itself
+ * (rstx_ral_port_draw_wake). So the draw ends
+ * no earlier than the bound and before three ticks past it, or before
+ * four where the kernel delivers the wake two ticks late, which is the
+ * time the port states. Anything holding the CPU from the work queue's
+ * thread beyond that ends it later by as long as it holds it; that is
+ * the port's defect against the time it states, and the draw still
+ * fails cleanly.
  *
  * @param dev The RNG peripheral's entropy device.
  * @param staged Destination, at least @p len octets.
  * @param len Octets asked for.
- * @return 0 when every octet is in, -1 for a driver error or a bound
- *         that elapsed first.
+ * @return 0 when every octet is in at a read up to the deciding one, -1
+ *         for a driver error or octets still missing at the deciding
+ *         read.
  */
 static int nrf52_crypto_random_bounded(const struct device *dev,
 				       uint8_t *staged, uint8_t len)
 {
 	const int64_t start = k_uptime_ticks();
+	const int64_t deciding = nrf52_seed_deciding_tick(start);
 	uint8_t filled = 0;
 
 	for (;;) {
+		const int64_t now = k_uptime_ticks();
 		int got = entropy_get_entropy_isr(dev, staged + filled,
 						  (uint16_t)(len - filled), 0);
-		uint64_t elapsed;
+		const uint64_t proven = (now - start > 1) ?
+			k_ticks_to_us_floor64((uint64_t)(now - start - 1)) : 0u;
 		enum rstx_ral_port_draw verdict;
 
 		if (got < 0 || got > len - filled) {
 			return -1;
 		}
 		filled = (uint8_t)(filled + got);
-		elapsed = k_ticks_to_us_floor64((uint64_t)(k_uptime_ticks() -
-							   start));
 		verdict = rstx_ral_port_draw_verdict(
 			filled, len,
-			(elapsed > UINT32_MAX) ? UINT32_MAX : (uint32_t)elapsed,
+			(proven > UINT32_MAX) ? UINT32_MAX : (uint32_t)proven,
 			CONFIG_READYSTX_NRF52_CSPRNG_BOUND_US);
 		if (verdict == RSTX_RAL_PORT_DRAW_DONE) {
 			return 0;
@@ -3709,7 +3875,8 @@ static int nrf52_crypto_random_bounded(const struct device *dev,
 		if (verdict == RSTX_RAL_PORT_DRAW_FAILED) {
 			return -1;
 		}
-		k_sleep(K_TICKS(1));
+		k_sleep(K_TIMEOUT_ABS_TICKS(rstx_ral_port_draw_wake(
+			now, deciding, NRF52_SEED_WAKE_LEAD_TICKS)));
 	}
 }
 #endif /* CONFIG_READYSTX_NRF52_IV_SEED_RNG */
@@ -3728,13 +3895,21 @@ static int nrf52_crypto_random_bounded(const struct device *dev,
  * caller, on its timeout, moves PENDING to ABANDONED. Whichever loses
  * acts on what the other left: a helper that finds ABANDONED erases its
  * octets and moves the word back to IDLE, and a caller whose timeout
- * finds DONE erases the answer, which came too late to be the draw's,
- * and moves it back to IDLE. A draw that finds the word anything but
- * IDLE - the helper still inside a draw given up on - fails at once.
- * The caller takes an answer only through the DONE of its own
- * generation, so a wake-up the helper gave an earlier draw is never
- * read as a later one's, and octets leave the helper's buffer only from
- * a draw answered in time.
+ * finds DONE takes the answer, which was in by the check that decides
+ * the draw, as the command asks of a source that did not fail. A draw
+ * that finds the word anything but IDLE - the helper still inside a
+ * draw given up on - fails at once. The caller takes an answer only
+ * through the DONE of its own generation, so a wake-up the helper gave
+ * an earlier draw is never read as a later one's, and octets leave the
+ * helper's buffer only from a draw answered by its deciding check.
+ *
+ * The caller's wait ends at the deciding tick
+ * (nrf52_seed_deciding_tick), an absolute timeout armed far ahead of it,
+ * so the deciding check comes no earlier than the bound and before
+ * three ticks past it, or before four where the kernel delivers the
+ * wake two ticks late, which is the time the port states; a wake-up an earlier
+ * draw gave late waits on for the same tick, never
+ * deciding before it.
  */
 /** @brief No draw handed over. */
 #define NRF52_SEED_IDLE 0u
@@ -3759,14 +3934,36 @@ static atomic_t nrf52_seed_word = ATOMIC_INIT(0);
 static K_SEM_DEFINE(nrf52_seed_go, 0, 1);
 static K_SEM_DEFINE(nrf52_seed_done, 0, 1);
 
+/** @brief The helper's priority from the hand-over of a draw: two above
+ *  the lowest application priority, so an application's threads at the
+ *  lowest two, a deferred log thread and a work queue above it, wait
+ *  for a draw rather than holding it past its bound. A caller of a draw
+ *  runs above it, as the main thread and the system work queue do: one
+ *  at the lowest two would be preempted by a helper that spins, and its
+ *  timeout would not run. */
+#define NRF52_SEED_PRIO (K_LOWEST_APPLICATION_THREAD_PRIO - 2)
+/** @brief The helper's priority before the first draw and once its
+ *  caller gave a draw up: the lowest application priority, so a
+ *  CryptoCell still spinning holds no thread above it off past the
+ *  draw's bound and shares the CPU with one at it, the deferred log
+ *  thread's default, as the kernel's time slicing allows, for as long
+ *  as it spins. An answered draw leaves the helper at NRF52_SEED_PRIO
+ *  blocked on `nrf52_seed_go`, which holds no thread off, until the
+ *  next draw raises it there again. */
+#define NRF52_SEED_ABANDONED_PRIO K_LOWEST_APPLICATION_THREAD_PRIO
+
 /**
  * @brief The CryptoCell seed helper thread: one blocking draw per
  *        request, answered through `nrf52_seed_done`.
  *
- * Preemptible at the lowest application priority, below the system work
- * queue and the main thread: a CryptoCell that spins rather than blocks
- * keeps only this thread busy, every other thread preempts it, and the
- * caller's timeout runs.
+ * Preemptible, below the system work queue and the main thread, at
+ * NRF52_SEED_PRIO from the hand-over of a draw and at
+ * NRF52_SEED_ABANDONED_PRIO once its caller gave the draw up: a
+ * CryptoCell that spins rather than blocks keeps this thread busy, the
+ * work queue and the main thread - a draw's callers - preempt it, the
+ * caller's timeout runs, the threads below it and above the lowest
+ * application priority are held off at most the draw's bound per draw,
+ * and one at the lowest shares the CPU with it while it spins.
  *
  * @param p1 Unused.
  * @param p2 Unused.
@@ -3800,24 +3997,25 @@ static void nrf52_seed_helper(void *p1, void *p2, void *p3)
 
 K_THREAD_DEFINE(nrf52_seed_thread, CONFIG_READYSTX_NRF52_IV_SEED_STACK_SIZE,
 		nrf52_seed_helper, NULL, NULL, NULL,
-		K_LOWEST_APPLICATION_THREAD_PRIO, 0, 0);
+		NRF52_SEED_ABANDONED_PRIO, 0, 0);
 
 /**
- * @brief Hand a draw to the CryptoCell helper and wait for it at most the
- *        port's draw bound.
+ * @brief Hand a draw to the CryptoCell helper and wait for it until the
+ *        check that decides it, the first at or after the port's draw
+ *        bound.
  *
  * @param staged Destination, at least @p len octets.
  * @param len Octets asked for.
- * @return 0 when the helper answered with every octet in time, -1 for a
- *         driver error, a bound that elapsed first or a helper still
- *         inside an earlier draw.
+ * @return 0 when the helper answered with every octet by the check
+ *         that decides the draw, -1 for a driver error, a bound that
+ *         elapsed first or a helper still inside an earlier draw.
  */
 static int nrf52_crypto_random_helper(uint8_t *staged, uint8_t len)
 {
 	const atomic_val_t cur = atomic_get(&nrf52_seed_word);
 	const uint32_t gen = ((uint32_t)cur >> NRF52_SEED_GEN_SHIFT) + 1u;
-	const k_timepoint_t end =
-		sys_timepoint_calc(K_USEC(CONFIG_READYSTX_NRF52_CSPRNG_BOUND_US));
+	const int64_t deciding = nrf52_seed_deciding_tick(k_uptime_ticks());
+	bool answered = false;
 	int rc;
 
 	if (((uint32_t)cur & NRF52_SEED_STATE_MASK) != NRF52_SEED_IDLE ||
@@ -3828,32 +4026,36 @@ static int nrf52_crypto_random_helper(uint8_t *staged, uint8_t len)
 	k_sem_reset(&nrf52_seed_done);
 	nrf52_seed_len = len;
 	nrf52_seed_gen = gen;
+	k_thread_priority_set(nrf52_seed_thread, NRF52_SEED_PRIO);
 	k_sem_give(&nrf52_seed_go);
-	while (k_sem_take(&nrf52_seed_done, sys_timepoint_timeout(end)) == 0) {
+	while (k_sem_take(&nrf52_seed_done,
+			  K_TIMEOUT_ABS_TICKS(deciding)) == 0) {
 		if (atomic_get(&nrf52_seed_word) ==
 		    NRF52_SEED_WORD(gen, NRF52_SEED_DONE)) {
-			rc = nrf52_seed_rc;
-			if (rc == 0) {
-				memcpy(staged, nrf52_seed_buf, len);
-			}
-			memset(nrf52_seed_buf, 0, sizeof(nrf52_seed_buf));
-			atomic_set(&nrf52_seed_word,
-				   NRF52_SEED_WORD(gen, NRF52_SEED_IDLE));
-			return rc;
+			answered = true;
+			break;
 		}
 		/* A wake-up an earlier draw's helper gave late: not this
 		 * draw's answer, so wait on for what is left of the bound. */
 	}
-	if (!atomic_cas(&nrf52_seed_word,
-			NRF52_SEED_WORD(gen, NRF52_SEED_PENDING),
-			NRF52_SEED_WORD(gen, NRF52_SEED_ABANDONED))) {
-		/* The helper answered as the bound elapsed: too late to be
-		 * this draw's, so the answer is erased. */
-		memset(nrf52_seed_buf, 0, sizeof(nrf52_seed_buf));
-		atomic_set(&nrf52_seed_word,
-			   NRF52_SEED_WORD(gen, NRF52_SEED_IDLE));
+	if (!answered &&
+	    atomic_cas(&nrf52_seed_word,
+		       NRF52_SEED_WORD(gen, NRF52_SEED_PENDING),
+		       NRF52_SEED_WORD(gen, NRF52_SEED_ABANDONED))) {
+		k_thread_priority_set(nrf52_seed_thread,
+				      NRF52_SEED_ABANDONED_PRIO);
+		return -1;
 	}
-	return -1;
+	/* Answered by the check that decides the draw: the one that woke
+	 * it, or the compare and swap at the bound, which finds DONE only
+	 * where the helper answered first. */
+	rc = nrf52_seed_rc;
+	if (rc == 0) {
+		memcpy(staged, nrf52_seed_buf, len);
+	}
+	memset(nrf52_seed_buf, 0, sizeof(nrf52_seed_buf));
+	atomic_set(&nrf52_seed_word, NRF52_SEED_WORD(gen, NRF52_SEED_IDLE));
+	return rc;
 }
 #endif /* CONFIG_READYSTX_NRF52_IV_SEED_CC310 */
 
@@ -3962,10 +4164,9 @@ static void nrf52_tx_stage(struct nrf52_port_data *d, uint16_t staged)
  * The counter stage outruns the air on both PHYs, and the tag is due only
  * where the MIC airs, after the whole body.
  *
- * The one refusal this backend has of its own, a frame its storage
+ * The one bound this backend has of its own, a frame its storage
  * cannot hold, is one no frame the RAL's intake measured reaches, since
- * the storage holds the PHY's largest frame. The part's AES block has no
- * other once the key's self-test has passed.
+ * the storage holds the PHY's largest frame.
  *
  * @param port The port descriptor the RAL calls through.
  * @param nonce The CCM nonce.
@@ -3977,8 +4178,9 @@ static void nrf52_tx_stage(struct nrf52_port_data *d, uint16_t staged)
  * @param mic_len Octets of the MIC.
  * @param committed The commit position.
  * @param progress Where the previous run stopped, updated.
- * @return 0 on success, -1 where the engine failed, -2 for a frame the storage
- *         cannot hold.
+ * @return 0 on success; nonzero where the engine could not run: -1 where
+ *         the cipher failed, and RSTX_RAL_PORT_CIPHER_FAILED at the
+ *         storage's own bound, which no frame the intake admits reaches.
  */
 static int nrf52_crypto_seal(const struct rstx_ral_port *port,
 			     const uint8_t *nonce, const uint8_t *aad,
@@ -4143,7 +4345,6 @@ static int nrf52_crypto_decipher(const struct rstx_ral_port *port,
 /** @brief The cipher backend of a security image. */
 static const struct rstx_ral_crypto_backend nrf52_crypto = {
 	.set_key = nrf52_crypto_set_key,
-	.self_test = nrf52_crypto_self_test,
 	.clear_key = nrf52_crypto_clear_key,
 	.random = nrf52_crypto_random,
 	.seal = nrf52_crypto_seal,
@@ -4163,7 +4364,6 @@ static const struct rstx_ral_crypto_backend nrf52_crypto = {
 static const struct rstx_ral_port_ops nrf52_port_ops = {
 	.init = nrf52_port_init,
 	.time_now = nrf52_port_time_now,
-	.time_lost = nrf52_port_time_lost,
 	.tx_arm = nrf52_port_tx_arm,
 	.tx_commit = nrf52_port_tx_commit,
 	.rx_arm = nrf52_port_rx_arm,
@@ -4176,36 +4376,12 @@ static const struct rstx_ral_port_ops nrf52_port_ops = {
 
 /*
  * rx_detect_ticks below serves the WORST-case deadline, the nominal
- * PHY detection interval plus the handoff slack
- * (RSTX_NRF52_DETECT_SLACK_TICKS in nrf52_phy.h, host-executed, where
- * the derivation and the measurement behind it live). An upper
- * layer that bounds a slot by this deadline places the next action
- * after the worst case, not after the nominal one.
- *
- * The deadline itself runs on the radio TIMER, so the slack is the
- * handoff and nothing else; a recovery path for a failed re-arm would
- * demote an undersized slack from a correctness bug to a lost window.
- * The handoff is the part's own measurement, so an image for a part
- * nothing measured does not build.
+ * PHY detection interval plus the slack (RSTX_NRF52_DETECT_SLACK_TICKS
+ * in nrf52_phy.h, host-executed, where the derivation and the
+ * measurement behind it live). An upper layer that bounds a slot by
+ * this deadline places the next action after the worst case, not after
+ * the nominal one.
  */
-#if defined(CONFIG_SOC_NRF52840)
-/** @brief The detection handoff measured for the nRF52840, in radio ticks. */
-#define NRF52_DETECT_HANDOFF_TICKS RSTX_NRF52_DETECT_HANDOFF_TICKS_NRF52840
-#elif defined(CONFIG_SOC_NRF52832)
-/** @brief The detection handoff measured for the nRF52832, in radio ticks. */
-#define NRF52_DETECT_HANDOFF_TICKS RSTX_NRF52_DETECT_HANDOFF_TICKS_NRF52832
-#else
-#error "readystx: no detection handoff is measured for this part"
-#endif
-
-/* The part's figure is stated a second time, in the module's Kconfig,
- * keyed to the part there too, so a selection above that takes the
- * other part's handoff fails the build. */
-BUILD_ASSERT(NRF52_DETECT_HANDOFF_TICKS ==
-		     CONFIG_READYSTX_NRF52_DETECT_HANDOFF_TICKS,
-	     "readystx: the detection handoff selected is not the one "
-	     "CONFIG_READYSTX_NRF52_DETECT_HANDOFF_TICKS states for this "
-	     "part");
 
 /* One port descriptor per PHY: every constant here is a property of its
  * PHY, composed from the same shape constants as the PHY descriptor so
@@ -4226,7 +4402,7 @@ static const struct nrf52_port_ctx nrf52_ble_ctx = {
 /** @brief The port descriptor of the Bluetooth LE 1M PHY. */
 static const struct rstx_ral_port nrf52_ble_port = {
 	.ops = &nrf52_port_ops,
-	.tick_counter_width = 64,
+	.tick_counter_width = RSTX_NRF52_RADIO_BITS,
 	.tick_freq_hz = RSTX_NRF52_TICK_FREQ_HZ,
 	.buffer_space_margin = RSTX_NRF52_BLE_PSDU_OFFSET,
 	.rsdu_offset = RSTX_NRF52_BLE_PSDU_OFFSET,
@@ -4246,10 +4422,14 @@ static const struct rstx_ral_port nrf52_ble_port = {
 	.octet_air_ticks = RSTX_NRF52_OCTET_1M_TICKS,
 	.air_trailer_octets = RSTX_NRF52_BLE_CRC_OCTETS,
 	.rx_detect_ticks = RSTX_NRF52_BLE_DETECT_TICKS +
-			   RSTX_NRF52_DETECT_SLACK_TICKS(
-				   NRF52_DETECT_HANDOFF_TICKS),
+			   RSTX_NRF52_DETECT_SLACK_TICKS,
 	.tx_placement_accuracy = RSTX_NRF52_TX_PLACEMENT_ACCURACY_TICKS,
 	.rx_measurement_tolerance = RSTX_NRF52_RX_MEASUREMENT_TOLERANCE_TICKS,
+	/* The pair the two bounds are measured under, on this part. */
+	.bound_tx_rmarker_offset = RSTX_NRF52_BLE_RMARKER_TX(
+		IS_ENABLED(CONFIG_SOC_NRF52832)),
+	.bound_rx_rmarker_offset = RSTX_NRF52_BLE_RMARKER_RX(
+		IS_ENABLED(CONFIG_SOC_NRF52832)),
 	/* The cast is what the shared `void *ctx` field costs a port
 	 * whose context is immutable. The simulator keeps mutable node
 	 * state behind the same field, so the field cannot be
@@ -4277,7 +4457,7 @@ static const struct nrf52_port_ctx nrf52_ieee_ctx = {
 /** @brief The port descriptor of the IEEE 802.15.4 O-QPSK PHY. */
 static const struct rstx_ral_port nrf52_ieee_port = {
 	.ops = &nrf52_port_ops,
-	.tick_counter_width = 64,
+	.tick_counter_width = RSTX_NRF52_RADIO_BITS,
 	.tick_freq_hz = RSTX_NRF52_TICK_FREQ_HZ,
 	/* The PHR as the radio stores it, and the two octets the FCS
 	 * occupies behind a received RSDU and its MIC, which the radio
@@ -4301,10 +4481,13 @@ static const struct rstx_ral_port nrf52_ieee_port = {
 	.octet_air_ticks = RSTX_NRF52_OCTET_250K_TICKS,
 	.air_trailer_octets = 0U,
 	.rx_detect_ticks = RSTX_NRF52_IEEE_DETECT_TICKS +
-			   RSTX_NRF52_DETECT_SLACK_TICKS(
-				   NRF52_DETECT_HANDOFF_TICKS),
+			   RSTX_NRF52_DETECT_SLACK_TICKS,
 	.tx_placement_accuracy = RSTX_NRF52_TX_PLACEMENT_ACCURACY_TICKS,
 	.rx_measurement_tolerance = RSTX_NRF52_RX_MEASUREMENT_TOLERANCE_TICKS,
+	.bound_tx_rmarker_offset = RSTX_NRF52_IEEE_RMARKER_TX(
+		IS_ENABLED(CONFIG_SOC_NRF52832)),
+	.bound_rx_rmarker_offset = RSTX_NRF52_IEEE_RMARKER_RX(
+		IS_ENABLED(CONFIG_SOC_NRF52832)),
 	.ctx = (void *)&nrf52_ieee_ctx, /* see the Bluetooth port above */
 	.crypto = RSTX_NRF52_CRYPTO,
 };
@@ -4362,9 +4545,9 @@ nrf52_core_time_now(const struct rstx_core_port *port)
 }
 
 /* The wake the port declares, served as `wakeupDuration`, covers its
- * longest wakeup: the bound on the crystal's start and the path beyond
- * it, so no image serves a wake interval a failed or a slow wake
- * outlasts. */
+ * longest wakeup: the bound on the crystal's start, the path beyond it
+ * and the allowance for the interrupts taken meanwhile, so no image
+ * serves a wake interval a failed or a slow wake outlasts. */
 BUILD_ASSERT(RSTX_NRF52_WAKE_BOUND_TICKS(
 		     CONFIG_READYSTX_NRF52_HFXO_START_TIMEOUT_US) <=
 		     CONFIG_READYSTX_NRF52_WAKEUP_TICKS,
@@ -4444,9 +4627,9 @@ static const struct rstx_core_port nrf52_core_port = {
 	 * event before its request, which that layer bounds itself: the
 	 * radio ISR, the work item, the RAL's and Core's handling up to
 	 * the end event's delivery, and Core's intake and issue of the
-	 * next command down to the RAL's sample. One figure for the PHY
-	 * and the protection the image is built for, by the rule
-	 * nrf52_phy.h states. */
+	 * next command down to the RAL's sample. The budget of the
+	 * protection the image is built for, held to the derivation the
+	 * decision and the row the span below names state. */
 	.issue_path_ticks = RSTX_NRF52_ISSUE_PATH_TICKS(
 		IS_ENABLED(CONFIG_READYSTX_NRF52_PHY_IEEE),
 		IS_ENABLED(CONFIG_READYSTX_SECURITY)),

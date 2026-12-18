@@ -162,7 +162,8 @@ uint16_t rstx_core_rx_rsdu_bound(const struct rstx_core *core, uint32_t room)
  * While `coreSecurityEnabled` is FALSE it is the unsecured partition at
  * the largest RSDU the PacketBuffer accepts: what the buffer holds
  * behind the RAL's own `bufferSpaceMargin`, which the Buffer Manager's
- * fit admits and the create kept inside `rsduMaxLength`. While it is
+ * fit admits and the create kept inside `rsduMaxLength`, and which is
+ * `L + max_data_len`, the buffer being exactly the floor. While it is
  * TRUE the header of `hdr` octets that the reception's `frame_control`
  * describes is the authenticated and not encrypted region and the
  * payload the authenticated and encrypted one, at
@@ -281,6 +282,10 @@ int rstx_core_packet_create(struct rstx_core *core, uint16_t max_data_len)
 			      core->buffer_margin;
 	uint8_t i;
 
+	if (rstx_core_unprocessed(core)) {
+		return -EIO;
+	}
+
 	if (max_data_len == 0U || fixed >= core->rsdu_max_length ||
 	    max_data_len > core->rsdu_max_length - fixed) {
 		/* Outside the Valid Range: greater than 0 and at most
@@ -334,6 +339,10 @@ int rstx_core_packet_delete(struct rstx_core *core,
 {
 	struct rstx_core_event evt = { .id = RSTX_CORE_EVT_PACKET_DELETE_END };
 	enum rstx_core_status status;
+
+	if (rstx_core_unprocessed(core)) {
+		return -EIO;
+	}
 
 	if (!rstx_core_packet_of(core, core_packet) ||
 	    (core_packet->flags & RSTX_CORE_PACKET_F_LIVE) == 0) {

@@ -92,9 +92,13 @@ static void pair_record(struct rstx_core *core, rstx_system_instant_t sys_now,
  * and `dsys` system ticks, the difference between a new reference and
  * the one it supersedes: the new TREF takes effect immediately
  * (core-synchronization-service.md), so a slot queued against the
- * superseded reference runs on the new grid and keeps its TUC. The end
+ * superseded reference runs on the new grid and keeps its TUC; a slot
+ * that has run to completion stays where it ran, the caller having
+ * settled it (rstx_core_grid_settle). The end
  * of the latest skip accepted is a grid instant too, and the only one a
- * skip leaves behind, and so is the start of every timeframe scheduled,
+ * skip leaves behind - the remainder of a cancelled slot the RAL took is
+ * not, ending where that slot ends - and so is the start of every
+ * timeframe scheduled,
  * which is TREF once that timeframe begins. A slot already submitted to
  * the RAL keeps its target and the end of the interval it was
  * allocated, its operation being the radio's, and keeps that end once
@@ -122,6 +126,152 @@ static void move_grid(struct rstx_core *core, uint64_t dradio, int64_t dsys)
 	rstx_core_retarget_queued(core, dradio, dsys, true);
 }
 
+/**
+ * @brief Express one end of a sleep window in system time afresh.
+ *
+ * From the start of the timeframe the window lies in, as its skip's
+ * acceptance expressed it: that start's system time, and the window's
+ * distance from it in radio time converted at the nominal ratio and
+ * floored. The distance is taken in the period of the radio counter the
+ * two instants' system times named before the start was expressed afresh.
+ *
+ * @param core The Core instance.
+ * @param tf The start marker of the window's timeframe.
+ * @param was The start's system time before it was expressed afresh.
+ * @param frac The part of a system tick the start lies past its tick.
+ * @param radio The window's end in radio time.
+ * @param sys The same in system time, expressed afresh.
+ */
+static void window_express(const struct rstx_core *core,
+			   const struct rstx_core_entry *tf,
+			   rstx_system_instant_t was, uint64_t frac,
+			   rstx_ral_instant_t radio, rstx_system_instant_t *sys)
+{
+	int64_t span = rstx_core_radio_diff_near(core, tf->tf_tref_radio,
+						 radio, (int64_t)(*sys - was));
+
+	*sys = rstx_core_nominal_sys(core, tf->tf_tref_sys, frac,
+				     (uint64_t)span, NULL);
+}
+
+/**
+ * @brief Express in system time, after a new TREF, every timeframe
+ *        scheduled behind the current one and every sleep window ahead.
+ *
+ * A Set establishes the current timeframe's TREF and moves the grid, so
+ * every timeframe scheduled behind the current one has a new radio
+ * start, and its system time is expressed afresh from that start as an
+ * accept expresses the TREF it advances to: from the pair the Set read
+ * where it read one - the system time tick that contains the start
+ * where the binding declares an integer ratio, the nearest tick where
+ * it declares none - and otherwise from the TREF the Set established,
+ * each timeframe's span, taken in the period of the radio counter the
+ * two starts' system times name, converted at the nominal ratio and the
+ * part of a system time tick the conversion leaves carried to the next.
+ * The last of them is the TREF Core advances from, so `tref_sys` and the
+ * fraction it carries follow it. A synchronization establishes the TREF
+ * of the timeframe scheduled last, so it has none behind it. A sleep
+ * window in the current timeframe or one behind it is expressed from
+ * that timeframe's start as it now stands, whatever part of a tick the
+ * start lay past its tick when the window's skip was accepted, so the
+ * wake instant taken from the window's end is no later than the radio
+ * instant it is taken for (sleep_wake_instant).
+ *
+ * @param core The Core instance.
+ * @param current The start marker of the timeframe whose TREF the
+ *        command established, or NULL.
+ * @param fresh Whether the command read its pair now.
+ * @param sys_now The system instant of the command's pair.
+ * @param radio_now The radio instant of the command's pair.
+ */
+static void express_pending(struct rstx_core *core,
+			    const struct rstx_core_entry *current, bool fresh,
+			    rstx_system_instant_t sys_now,
+			    rstx_ral_instant_t radio_now)
+{
+	const struct rstx_core_entry *tf = NULL;
+	rstx_system_instant_t was = 0u;
+	uint64_t frac = 0u;
+
+	if (current == NULL) {
+		return;
+	}
+	for (uint8_t i = 0; i < core->up_count; i++) {
+		struct rstx_core_entry *marker = rstx_core_up_at(core, i);
+		rstx_system_instant_t moved;
+
+		if (marker == current) {
+			tf = marker;
+			was = marker->tf_tref_sys;
+			continue;
+		}
+		if (tf == NULL) {
+			continue;
+		}
+		/* A window a start carries lies in the timeframe before
+		 * it, and one a slot carries in its own. */
+		if (marker->has_sleep && !marker->off_grid) {
+			window_express(core, tf, was, frac,
+				       marker->sleep_s_radio,
+				       &marker->sleep_s_sys);
+			window_express(core, tf, was, frac,
+				       marker->sleep_e_radio,
+				       &marker->sleep_e_sys);
+		}
+		if (marker->kind != RSTX_CORE_ENTRY_TIMEFRAME) {
+			continue;
+		}
+		moved = marker->tf_tref_sys;
+		if (fresh) {
+			marker->tf_tref_sys = rstx_core_tref_sys_at(core,
+					sys_now, radio_now,
+					marker->tf_tref_radio,
+					marker->tf_tref_sys);
+		} else {
+			marker->tf_tref_sys = rstx_core_nominal_sys(core,
+					tf->tf_tref_sys, frac,
+					(uint64_t)rstx_core_radio_diff_near(
+						core, tf->tf_tref_radio,
+						marker->tf_tref_radio,
+						(int64_t)(moved - was)),
+					&frac);
+		}
+		tf = marker;
+		was = moved;
+	}
+	if (tf == NULL) {
+		return;
+	}
+	if (core->sleep_pending) {
+		window_express(core, tf, was, frac, core->sleep_s_radio,
+			       &core->sleep_s_sys);
+		window_express(core, tf, was, frac, core->sleep_e_radio,
+			       &core->sleep_e_sys);
+	}
+	core->tref_sys = tf->tf_tref_sys;
+	core->tref_sys_frac = frac;
+}
+
+/**
+ * @brief The start marker of the timeframe scheduled last.
+ *
+ * @param core The Core instance.
+ * @return The marker, or NULL where no timeframe is scheduled.
+ */
+static const struct rstx_core_entry *last_marker(struct rstx_core *core)
+{
+	const struct rstx_core_entry *last = NULL;
+
+	for (uint8_t i = 0; i < core->up_count; i++) {
+		const struct rstx_core_entry *entry = rstx_core_up_at(core, i);
+
+		if (entry->kind == RSTX_CORE_ENTRY_TIMEFRAME) {
+			last = entry;
+		}
+	}
+	return last;
+}
+
 int rstx_core_tref_set(struct rstx_core *core,
 		       rstx_system_instant_t system_time_instant)
 {
@@ -135,6 +285,11 @@ int rstx_core_tref_set(struct rstx_core *core,
 	uint64_t dsys_mag;
 	int64_t dradio;
 	bool fresh;
+	struct rstx_core_entry *current;
+
+	if (rstx_core_unprocessed(core)) {
+		return -EIO;
+	}
 
 	/* Core records the system time value whether or not it can capture
 	 * the radio time at the command; a capture it cannot make leaves
@@ -147,8 +302,18 @@ int rstx_core_tref_set(struct rstx_core *core,
 	 * is then the basis of both the grid and the new reference, so the
 	 * move below never places the grid back onto a correspondence
 	 * older than that pairing. */
-	(void)rstx_core_tref_current(core, &cur_radio, &cur_sys);
+	current = rstx_core_tref_current(core, &cur_radio, &cur_sys);
 	fresh = sample_time_pair(core, &sys_now, &radio_now);
+	/* Where no pairing holds, the Set's capture is the pairing after
+	 * the sleep: it is made for the TREF Core holds before the grid
+	 * moves, so every radio instant derived from that TREF - a
+	 * concluded slot's interval end the move below keeps included -
+	 * is derived from it first, and the move then starts from it. */
+	if (fresh && core->tref_valid && !core->tref_paired) {
+		cur_radio = rstx_core_mask_radio(core, cur_radio +
+				rstx_core_tref_correct(core, sys_now,
+						       radio_now));
+	}
 
 	/* Extrapolate the radio time of the given system instant from
 	 * the sampled pair, anchored at the current system tick
@@ -178,10 +343,17 @@ int rstx_core_tref_set(struct rstx_core *core,
 		 * 32-bit sum folds to zero at the top of that range. */
 		goto invalid;
 	}
-	dradio = rstx_core_sys_to_rad(core, dsys);
+	/* The later radio tick at a half, whichever side of the reading
+	 * the instant lies. */
+	dradio = rstx_core_sys_to_rad_later(core, dsys);
 	tref_radio = rstx_core_mask_radio(core,
 			rstx_core_sys_tick_anchor(core, sys_now, radio_now) +
 			(uint64_t)dradio);
+	/* Whether the timeframe has ended, and whether a slot has run to
+	 * completion, is the grid's question as it stands before the Set
+	 * moves it: what has stays where it ran, however the new TREF moves
+	 * the interval. */
+	rstx_core_grid_settle(core, sys_now, radio_now, fresh);
 	pair_record(core, sys_now, radio_now, fresh);
 	/*
 	 * A reference established under a standing grid moves it, as a
@@ -199,6 +371,14 @@ int rstx_core_tref_set(struct rstx_core *core,
 	 * the current one keeps its place behind it: its start, which every
 	 * slot of it is placed from, moves by the same difference.
 	 */
+	/* TREF's radio time is placed here, not carried by a capture, so
+	 * no capture's rounding is owed to it, and the current timeframe's
+	 * system time is the instant given, so no nominal advance's
+	 * fraction is either. A timeframe scheduled to begin after the
+	 * current one moves with the grid and is then expressed afresh
+	 * (express_pending). */
+	core->pairing_rem = 0;
+	core->tref_sys_frac = 0u;
 	if (core->tref_valid) {
 		uint64_t dmove = rstx_core_mask_radio(core,
 						      tref_radio - cur_radio);
@@ -208,6 +388,7 @@ int rstx_core_tref_set(struct rstx_core *core,
 		core->tref_radio = rstx_core_mask_radio(core,
 						core->tref_radio + dmove);
 		core->tref_sys += (rstx_system_instant_t)dmove_sys;
+		express_pending(core, current, fresh, sys_now, radio_now);
 	} else {
 		core->tref_radio = tref_radio;
 		core->tref_sys = system_time_instant;
@@ -232,6 +413,10 @@ int rstx_core_tref_get(struct rstx_core *core)
 {
 	struct rstx_core_event evt = { .id = RSTX_CORE_EVT_TREF_GET_END };
 	rstx_ral_instant_t radio;
+
+	if (rstx_core_unprocessed(core)) {
+		return -EIO;
+	}
 
 	/* A new intake reads radio time afresh for its grid instants. */
 	rstx_core_grid_now_drop(core);
@@ -265,6 +450,10 @@ int rstx_core_tref_sync(struct rstx_core *core,
 	rstx_ral_instant_t tref_radio;
 	enum rstx_core_status status;
 	bool fresh;
+
+	if (rstx_core_unprocessed(core)) {
+		return -EIO;
+	}
 
 	/* Only closed RX actions live in the retention ring. */
 	ex = rstx_core_expired_find(core, command_handle);
@@ -304,11 +493,27 @@ int rstx_core_tref_sync(struct rstx_core *core,
 		 * with radio time from the reception either way, so a read
 		 * that fails refuses nothing and leaves TREF paired. */
 		fresh = sample_time_pair(core, &sys_now, &radio_now);
+		/* The synchronization moves the grid as a Set does, so what
+		 * has run to completion is settled where it ran first, on
+		 * the grid as it stands before the move, at the pair read
+		 * just now: as at a Set, which drops it at its entry, an
+		 * instant an intake issuing the command took is not the
+		 * command's, and that intake reads radio time afresh. */
+		rstx_core_grid_now_drop(core);
+		rstx_core_grid_settle(core, sys_now, radio_now, fresh);
+		/* As at a Set: the reception places TREF's radio time, and
+		 * the pair expresses its system time. */
+		core->pairing_rem = 0;
+		core->tref_sys_frac = 0u;
 		tref_sys = rstx_core_tref_sys_at(core, sys_now, radio_now,
 				tref_radio, ex->t_rx_sys -
 				(rstx_system_instant_t)rstx_core_rad_to_sys(
 					core, (int64_t)((uint64_t)ex->tuc *
 							core->tu_size)));
+		/* Where no pair is read the pairing is the reception's
+		 * and the pair Core holds stays the one read before it,
+		 * which the accepts after it express TREF through and a
+		 * capture after a sleep takes, having no other. */
 		if (fresh) {
 			rstx_core_pairing_record(core, sys_now, radio_now);
 		}
@@ -319,6 +524,10 @@ int rstx_core_tref_sync(struct rstx_core *core,
 		core->tref_sys = tref_sys;
 		core->tref_radio = tref_radio;
 		core->tref_valid = true;
+		/* A sleep window the move carried along is expressed from
+		 * the new TREF. */
+		express_pending(core, last_marker(core), fresh,
+				sys_now, radio_now);
 		/*
 		 * The reference is CONFIRMED here and nowhere else: a
 		 * reception that Core did not synchronize from says
@@ -337,7 +546,7 @@ int rstx_core_tref_sync(struct rstx_core *core,
 		 * The frame placed this node inside its sender's
 		 * timeframe, so the number that timeframe carries is the
 		 * number of the timeframe this node is now in: the sync
-		 * adopts both, and the next transition advances both
+		 * adopts both, and the next timeframe accepted advances both
 		 * ends together. A frame carrying a TUC and no timeframe
 		 * counter synchronizes and adopts nothing, the format
 		 * making an absent field a legal frame - that is not the

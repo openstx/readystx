@@ -139,9 +139,8 @@ extern "C" {
  * the item's call - and from the end of a wait to the pin's reading,
  * which moves the pin's compare by no more than it lasts. The figure
  * is not derived from the code: it is five whole ticks, a margin over
- * the deepest share recorded on that path, at most 2.7 ticks with the
- * tick a waited-out instant's wait ends past it (79.8 us on the
- * nRF52840, 81.3 us on the nRF52832).
+ * the deepest share recorded on that path, 3.3 ticks (102.0 us, on the
+ * nRF52832).
  */
 #define RSTX_NRF52_ALARM_HOP_TICKS 5u
 

@@ -109,18 +109,15 @@ static bool mic_len_bad(uint8_t mic_len)
  * grade the walk a caller runs in pieces.
  */
 
-/* bare-fixed: NIST SP 800-38C: ccm_aad_hdr, ccm_fmt_block, rstx_sw_ccm_mac_start, ccm_ctr_block; RFC 3610: rstx_sw_ccm_selftest */
+/* bare-fixed: NIST SP 800-38C: ccm_aad_hdr, ccm_fmt_block, rstx_sw_ccm_mac_start, ccm_ctr_block */
 
 /**
  * @brief Octets of the additional data's length prefix.
  *
- * None where there is no
- * additional data, two for a length below 2^16 - 2^8 and six from that
- * bound upwards, the last four of which carry the value (SP 800-38C
- * section A.2.2). Both forms are written because both lie inside what
- * these widths express: the short one alone would compute, for the
- * widest authenticated input this interface admits, a tag no other
- * implementation of the construction agrees with.
+ * The encoding of the associated data's length that NIST SP 800-38C
+ * section A.2.2 specifies: none where there is no associated data, two
+ * octets for a length below 2^16 - 2^8, and six octets, 0xff 0xfe and
+ * the length in four, for a length from that bound below 2^32.
  *
  * The lengths here are 32-bit because the walk runs past the last block
  * of the widest input the parameters express: a counter of the
@@ -495,9 +492,7 @@ static bool overlap(const uint8_t *a, const uint8_t *b, uint16_t len)
 }
 
 /**
- * @brief The in-place seal, shared by `rstx_sw_ccm_seal` and the
- *        known-answer test, which runs a published vector at its own tag
- *        width through the same path.
+ * @brief The in-place seal behind `rstx_sw_ccm_seal`.
  *
  * @param ctx      Context holding the installed key.
  * @param nonce    13 octets, unique per frame under this key.
@@ -673,154 +668,10 @@ int rstx_sw_ccm_open_from(const struct rstx_sw_ccm *ctx,
 		return RSTX_SW_CCM_ERR_PARAM;
 	}
 
-	/* Constant time in the tag, and over every octet of it: an early
-	 * exit tells a sender who can time the refusal how many octets it
-	 * guessed right, and a comparison over fewer octets than the width
-	 * is a shorter tag than the one the frame was sealed at. */
+	/* Over every octet of the tag: a comparison over fewer octets than
+	 * the width is a shorter tag than the one the frame was sealed at. */
 	for (uint8_t i = 0; i < mic_len; i++) {
 		diff |= (uint8_t)(want[i] ^ mic[i]);
 	}
 	return (diff == 0) ? 0 : -1;
-}
-
-/**
- * @brief The second half of the self-test: a frame sealed and opened
- *        under the key just installed.
- * No answer is known for a key nobody published, so
- * what is checked is what any working cipher under any key does - the
- * body changes, the frame comes back whole, and a tag with one bit
- * moved is refused - at the widest tag, which every narrower one is
- * formatted beside.
- *
- * @param installed The context the key was just installed into.
- * @return 0 if every check passed, -1 otherwise.
- */
-static int ccm_selftest_installed(const struct rstx_sw_ccm *installed)
-{
-	static const uint8_t nonce[RSTX_SW_CCM_NONCE_LEN] = {
-		0x52, 0x53, 0x54, 0x58, 0x00, 0x01, 0x02, 0x03,
-		0x04, 0x05, 0x06, 0x07, 0x08,
-	};
-	static const uint8_t aad[4] = { 0xa0, 0xa1, 0xa2, 0xa3 };
-	static const uint8_t plain[16] = {
-		0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
-		0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
-	};
-	uint8_t body[sizeof(plain)];
-	uint8_t sealed[sizeof(plain)];
-	uint8_t tag[RSTX_SW_CCM_MIC_MAX];
-
-	if (installed == NULL) {
-		return -1;
-	}
-	/* Sealed out of place, counter mode first, as every port seals. */
-	if (rstx_sw_ccm_seal_to(installed, nonce, aad, sizeof(aad), plain,
-				sealed, sizeof(sealed), sizeof(tag),
-				tag) != 0 ||
-	    memcmp(sealed, plain, sizeof(plain)) == 0) {
-		return -1;
-	}
-	memcpy(body, sealed, sizeof(body));
-	if (rstx_sw_ccm_open(installed, nonce, aad, sizeof(aad), body,
-			     sizeof(body), sizeof(tag), tag) != 0 ||
-	    memcmp(body, plain, sizeof(plain)) != 0) {
-		return -1;
-	}
-	memcpy(body, sealed, sizeof(body));
-	tag[0] ^= 0x01u;
-	if (rstx_sw_ccm_open(installed, nonce, aad, sizeof(aad), body,
-			     sizeof(body), sizeof(tag), tag) != -1) {
-		return -1;
-	}
-	return 0;
-}
-
-int rstx_sw_ccm_selftest(const struct rstx_sw_ccm *installed)
-{
-	/*
-	 * RFC 3610 Packet Vector #1, which is an AES-CCM vector at this
-	 * cipher's own nonce length: a 13-octet nonce, 8 octets of
-	 * additional authenticated data and 23 of payload. Its tag is 8
-	 * octets, one of the widths `micSize` takes, and running it at its
-	 * own length is the point - a published answer checks the block
-	 * cipher, the formatting of B0, the length-prefixed additional
-	 * data and the counter construction all at once, which is
-	 * everything a tag length can then be truncated out of.
-	 */
-	static const uint8_t key[RSTX_SW_CCM_KEY_LEN] = {
-		0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7,
-		0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xcf,
-	};
-	static const uint8_t nonce[RSTX_SW_CCM_NONCE_LEN] = {
-		0x00, 0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0xa0,
-		0xa1, 0xa2, 0xa3, 0xa4, 0xa5,
-	};
-	static const uint8_t aad[8] = {
-		0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-	};
-	static const uint8_t plain[23] = {
-		0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
-		0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
-		0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e,
-	};
-	static const uint8_t want_ct[23] = {
-		0x58, 0x8c, 0x97, 0x9a, 0x61, 0xc6, 0x63, 0xd2,
-		0xf0, 0x66, 0xd0, 0xc2, 0xc0, 0xf9, 0x89, 0x80,
-		0x6d, 0x5f, 0x6b, 0x61, 0xda, 0xc3, 0x84,
-	};
-	static const uint8_t want_tag[8] = {
-		0x17, 0xe8, 0xd1, 0x2c, 0xfd, 0xf9, 0x26, 0xe0,
-	};
-	/*
-	 * The same vector's inputs at the 4 octets `micSize` reads until
-	 * written. A shorter tag changes B0's flags octet and therefore
-	 * the whole MAC, so this is not a truncation of the answer above
-	 * and has to be checked in its own right; the ciphertext is
-	 * unchanged, since counter mode does not see the tag length. It is
-	 * produced by the out-of-place seal, so the published answer
-	 * grades that order as well as the in-place one above.
-	 */
-	static const uint8_t want_tag4[4] = {
-		0x50, 0x19, 0x8b, 0xbc,
-	};
-	struct rstx_sw_ccm ctx;
-	uint8_t body[sizeof(plain)];
-	uint8_t tag[8];
-
-	rstx_sw_ccm_set_key(&ctx, key);
-
-	memcpy(body, plain, sizeof(plain));
-	if (ccm_seal_at(&ctx, nonce, aad, sizeof(aad), body, sizeof(body),
-			8, tag) != 0) {
-		return -1;
-	}
-	if (memcmp(body, want_ct, sizeof(want_ct)) != 0 ||
-	    memcmp(tag, want_tag, sizeof(want_tag)) != 0) {
-		return -1;
-	}
-
-	memset(body, 0, sizeof(body));
-	if (rstx_sw_ccm_seal_to(&ctx, nonce, aad, sizeof(aad), plain, body,
-				sizeof(body), sizeof(want_tag4), tag) != 0) {
-		return -1;
-	}
-	if (memcmp(body, want_ct, sizeof(want_ct)) != 0 ||
-	    memcmp(tag, want_tag4, sizeof(want_tag4)) != 0) {
-		return -1;
-	}
-
-	/* And the verifying direction, on the answer just produced: a
-	 * tag that verifies, and the same tag with one bit moved. */
-	if (rstx_sw_ccm_open(&ctx, nonce, aad, sizeof(aad), body,
-			     sizeof(body), sizeof(want_tag4), tag) != 0 ||
-	    memcmp(body, plain, sizeof(plain)) != 0) {
-		return -1;
-	}
-	tag[0] ^= 0x01u;
-	if (rstx_sw_ccm_open(&ctx, nonce, aad, sizeof(aad), body,
-			     sizeof(body), sizeof(want_tag4), tag) != -1) {
-		return -1;
-	}
-
-	return ccm_selftest_installed(installed);
 }

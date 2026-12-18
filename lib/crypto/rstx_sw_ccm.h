@@ -225,8 +225,8 @@ int rstx_sw_ccm_seal_to(const struct rstx_sw_ccm *ctx,
  * the next, as `rstx_sw_ccm_decipher`'s do: a run starting inside the
  * block they hold uses it rather than computing it again, and leaves in
  * them the last block it computed, so a body committed a few octets at a
- * time costs each block once. The block is keystream and so secret
- * material; the caller zeroes both when the frame is done. Both NULL
+ * time costs each block once; the caller sets the counter to 0 when the
+ * frame is done, so the next frame computes its own. Both NULL
  * runs without a carry.
  *
  * @param ctx           Context holding the installed key.
@@ -443,8 +443,8 @@ int rstx_sw_ccm_open_from(const struct rstx_sw_ccm *ctx,
  * computing it again, and leaves in them the last block it computed, so
  * any number of calls through one block cost that block once.
  * `*carry_counter` 0 holds no block, the body's
- * keystream counting from 1. The block is keystream and so secret
- * material; the caller zeroes both when the reception ends. Both NULL
+ * keystream counting from 1; the caller sets it to 0 when the reception
+ * ends, so the next reception computes its own. Both NULL
  * runs without a carry.
  *
  * @param ctx           Context holding the installed key.
@@ -466,33 +466,6 @@ int rstx_sw_ccm_decipher(const struct rstx_sw_ccm *ctx,
 			 uint8_t *body, uint16_t from, uint16_t to,
 			 uint8_t carry[RSTX_SW_CCM_BLOCK_LEN],
 			 uint16_t *carry_counter);
-
-/**
- * @brief Prove the cipher under a key just installed.
- *
- * Implementation-level, not an OpenSTX primitive: the check
- * `RAL_Crypto_ConfigureKey_Command` runs before it reports a key
- * installed, so a cipher that computes the wrong ciphertext, or cannot
- * compute under the key it was given, is caught before a frame is built
- * from it rather than after. Two halves:
- * - a known-answer test of the construction against a published vector
- *   (RFC 3610), under the vector's own key, at the vector's tag width
- *   and at the 4 octets `micSize` reads until written, in both
- *   directions;
- * - a frame sealed under `installed` and opened under it again, which
- *   must change the body, come back whole and refuse a tag with one bit
- *   moved, at the widest tag.
- *
- * It grades whichever block provider the image links, which is what
- * makes it a hardware engine's acceptance test as well as the portable
- * cipher's. The vector's key is a published one and the probe frame
- * holds no key material, so the test leaves no copy of a network key
- * behind.
- *
- * @param installed The context the key was just installed into.
- * @return 0 if every check passed, -1 otherwise.
- */
-int rstx_sw_ccm_selftest(const struct rstx_sw_ccm *installed);
 
 #ifdef __cplusplus
 }

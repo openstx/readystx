@@ -18,16 +18,19 @@ description: |
   toggle, and its idle level - is fixed by the event it carries.
 
   Two events share the txen pin. The schedule compare drives
-  TASKS_TXEN only on a transmit, and the bit counter matches only
-  during a receive with PSDU trigger indexes, so no operation
-  produces both; a board with a spare channel can give BCMATCH its own
-  pin instead (bcmatch-gpios).
+  TASKS_TXEN only on a transmit, and the bit counter matches during a
+  receive with RSDU trigger indexes and during a transmit that reaches
+  an octet not yet committed by its deadline, where it stops the radio:
+  such a transmit toggles the pin twice, at its arm and at the missed
+  deadline. A board with a spare channel can give BCMATCH its own pin
+  instead (bcmatch-gpios).
 
   Only half of that is the hardware's. The bit counter RUNS on every
   operation, transmit included, because the short that starts it is
   part of the static configuration; what keeps it from matching is the
   port parking its compare out of reach whenever no trigger index is
-  armed, including in the configuration replayed after a power cycle.
+  armed and no transmit deadline is watched, including in the
+  configuration replayed after a power cycle.
   A port that dropped the parking would put a BCMATCH edge on the
   ADDRESS edge of every transmit, and this pin would carry it.
 
@@ -79,7 +82,8 @@ properties:
   bcmatch-gpios:
     type: phandle-array
     description: |
-      Optional pin for RADIO EVENTS_BCMATCH, the PSDU trigger edge.
+      Optional pin for RADIO EVENTS_BCMATCH, the RSDU trigger edge of a
+      receive and the missed commit deadline of a transmit.
       Omit it with an analyzer of four channels per board, where the event
       shares txen-gpios; name it where a fifth channel exists and the
       two events should be told apart without reading rxen.

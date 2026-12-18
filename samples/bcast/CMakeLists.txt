@@ -89,7 +89,7 @@ endif()
 # The hop list, judged here against the bound PHY's channel plan and
 # handed to the source as numbers. A member the PHY does not have is
 # refused by the radio at each action Core selects it for, and a run of
-# those refusals ahead of the clock can stall the node at its start, so
+# those refusals ahead of the clock can end the node's run at its start, so
 # a list naming one is a build that must not fly. The plan is the
 # port's own definition, read rather than restated, so the two cannot
 # disagree; the list is parsed once, here, and the source builds its

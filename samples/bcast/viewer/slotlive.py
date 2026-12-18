@@ -27,7 +27,7 @@ the page. Without one the row is named by the serial or the port.
 What the page says about a console beside its slots:
   * a console is listed as silent until it speaks, and its row fills
     once its node has received - one reception places its records on
-    the network's clock, as in slotview.py (Node.epochs);
+    the network's clock, as in slotview.py (Node.timeframes);
   * a console that has said nothing for `--quiet` seconds is shown as
     quiet, and one whose port has gone (unplugged, re-enumerated) as
     lost; the reader reopens it, re-asking nrfutil for a serial, and a
@@ -112,6 +112,9 @@ class Console:
         self.last = None             # time.monotonic() of the last byte
         self.lost = None             # why the port is not open, or None
         self.pending = b""
+        # The console is of an image built without the protocol's
+        # diagnostics, which never prints a `trc` line.
+        self.nodiag = False
 
     def fresh(self, old=None):
         n = sv.Node(self.label)
@@ -141,6 +144,8 @@ class Console:
 
     def line(self, text):
         text = sv.RE_ANSI.sub("", text).rstrip("\r")
+        if sv.NO_DIAG in text:
+            self.nodiag = True
         n = self.node
         if sv.RE_ROLE.search(text) and (n.role or n.by_index):
             self.node = n = self.fresh(n)
@@ -239,18 +244,18 @@ def payload(consoles, lock, count, quiet_s, now=None):
     now = time.monotonic() if now is None else now
     with lock:
         nodes = [c.node for c in consoles]
-        rows = {n.node: n.epochs() for n in nodes}
-        allepochs = sorted({e for r in rows.values() for e in r})
+        rows = {n.node: n.timeframes() for n in nodes}
+        alltimeframes = sorted({e for r in rows.values() for e in r})
         heard = [max(rows[c.node.node]) for c in consoles
                  if rows[c.node.node] and c.last is not None
                  and now - c.last <= quiet_s]
         horizon = min(heard) if heard else None
-        shown = [e for e in allepochs if horizon is None or e <= horizon]
-        epochs = shown[-count:] if count else []
+        shown = [e for e in alltimeframes if horizon is None or e <= horizon]
+        timeframes = shown[-count:] if count else []
         slots = max((len(s) for n in nodes for _, _, s in n.by_index),
                     default=0) or max((n.trace_slots or 0 for n in nodes),
                                       default=0)
-        d = sv.page_payload(nodes, rows, epochs, len(allepochs), slots)
+        d = sv.page_payload(nodes, rows, timeframes, len(alltimeframes), slots)
         by_label = {c.label: c for c in consoles}
         for entry in d["nodes"]:
             c = by_label[entry["id"]]
@@ -260,6 +265,7 @@ def payload(consoles, lock, count, quiet_s, now=None):
                 "bytes": c.bytes,
                 "restarts": c.restarts,
                 "lost": c.lost,
+                "nodiag": c.nodiag,
                 "silent_s": silent,
                 "quiet": silent is None or silent > quiet_s,
             }
@@ -284,13 +290,14 @@ LIVE_JS = r"""
     .addEventListener("click", () => { follow.checked = false; }));
   slider.addEventListener("input", () => { follow.checked = false; });
   const spanOf = () => +document.getElementById("span").value;
-  const toEnd = () => setEpoch(Math.max(0, DATA.epochs.length - spanOf()));
+  const toEnd = () => setTimeframe(Math.max(0, DATA.timeframes.length - spanOf()));
   follow.onchange = () => { if (follow.checked) toEnd(); };
   document.getElementById("span")
     .addEventListener("change", () => { if (follow.checked) toEnd(); });
   function heard(n) {
     const l = n.live;
     const s = l.lost ? '<span class="warn">port lost</span>'
+      : l.nodiag ? '<span class="warn">no trace: built without CONFIG_READYSTX_BCAST_DIAG</span>'
       : l.silent_s === null ? '<span class="warn">silent</span>'
       : l.quiet ? '<span class="warn">quiet ' + l.silent_s + " s</span>"
       : n.frames ? "live" : "no trace yet";
@@ -299,19 +306,19 @@ LIVE_JS = r"""
   }
   let shape = "";
   function refresh(fresh) {
-    const first = DATA.epochs[epochIdx];
+    const first = DATA.timeframes[timeframeIdx];
     DATA = fresh;
     document.getElementById("cfg").innerHTML = fmtCfg();
     document.getElementById("live").innerHTML =
       DATA.nodes.map(heard).join(" &middot; ");
     const s = JSON.stringify(DATA.nodes.map(n =>
-      [n.id, n.role, n.hop, n.stalled]));
+      [n.id, n.role, n.hop, n.ended_early]));
     if (s !== shape) { shape = s; drawFilter(); }
-    slider.max = Math.max(0, DATA.epochs.length - 1);
+    slider.max = Math.max(0, DATA.timeframes.length - 1);
     if (follow.checked) toEnd();
-    else { const i = DATA.epochs.indexOf(first); setEpoch(i < 0 ? 0 : i); }
-    if (!DATA.epochs.length)
-      document.getElementById("epochlabel").textContent =
+    else { const i = DATA.timeframes.indexOf(first); setTimeframe(i < 0 ? 0 : i); }
+    if (!DATA.timeframes.length)
+      document.getElementById("timeframelabel").textContent =
         "no timeframe placed yet";
   }
   async function poll() {
@@ -446,7 +453,7 @@ def selftest():
     import subprocess
     import tempfile
     sv.selftest()
-    sv.epochs_selftest()
+    sv.timeframes_selftest()
     cp.selftest()
     logs = [os.path.join(HERE, p) for p in FIXTURES]
     for p in logs:
@@ -522,7 +529,7 @@ def selftest():
                         ln.trace_slots) == (n.role, n.channel, n.power,
                                             n.flood, n.trace_slots)
                 assert ln.by_index == n.by_index, c.label
-                assert ln.epochs() == n.epochs() and ln.hop() == n.hop()
+                assert ln.timeframes() == n.timeframes() and ln.hop() == n.hop()
             assert plain.restarts == 0 and plain.node.bad_blocks == 0
             assert reset.restarts == 1, reset.restarts
             assert reset.node.bad_blocks == 1, reset.node.bad_blocks
@@ -530,12 +537,12 @@ def selftest():
 
         # The payload is slotview's for the same records, up to the
         # newest timeframe both consoles have reported.
-        rows = {n.node: n.epochs() for n in static}
-        allepochs = sorted({e for r in rows.values() for e in r})
+        rows = {n.node: n.timeframes() for n in static}
+        alltimeframes = sorted({e for r in rows.values() for e in r})
         horizon = min(max(r) for r in rows.values())
-        shown = [e for e in allepochs if e <= horizon]
-        assert shown != allepochs, "the fixtures end on different timeframes"
-        want = sv.page_payload(static, rows, shown, len(allepochs), 12)
+        shown = [e for e in alltimeframes if e <= horizon]
+        assert shown != alltimeframes, "the fixtures end on different timeframes"
+        want = sv.page_payload(static, rows, shown, len(alltimeframes), 12)
         got = payload(consoles, lock, len(shown), 5.0)
         for e in got["nodes"]:
             assert not e.pop("live")["quiet"]
@@ -544,15 +551,15 @@ def selftest():
         assert got == want
 
         # The window is the newest timeframes under that horizon only.
-        assert payload(consoles, lock, 5, 5.0)["epochs"] == shown[-5:]
+        assert payload(consoles, lock, 5, 5.0)["timeframes"] == shown[-5:]
 
         # A console gone quiet leaves the horizon: the window runs on to
         # what the one still heard has reported.
         with lock:
-            lagging = min(consoles, key=lambda c: max(c.node.epochs()))
+            lagging = min(consoles, key=lambda c: max(c.node.timeframes()))
             saved = lagging.last
             lagging.last = time.monotonic() - 10.0
-        assert payload(consoles, lock, 5, 5.0)["epochs"] == allepochs[-5:]
+        assert payload(consoles, lock, 5, 5.0)["timeframes"] == alltimeframes[-5:]
         with lock:
             lagging.last = saved
 
@@ -603,7 +610,7 @@ def selftest():
             d = json.loads(urllib.request.urlopen(base + "data.json",
                                                   timeout=5).read())
             assert [e["id"] for e in d["nodes"]] == ["101", "200"]
-            assert len(d["epochs"]) == 10
+            assert len(d["timeframes"]) == 10
             try:
                 urllib.request.urlopen(base + "x", timeout=5)
                 raise AssertionError("served a path it has no page for")

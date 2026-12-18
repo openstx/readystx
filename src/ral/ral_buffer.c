@@ -80,7 +80,8 @@ static bool pool_member_live(const struct rstx_ral *ral,
 
 /*
  * A schedule command's `packet` is held to the same membership the
- * Buffer Manager's commands are: a live instance of THIS RAL's pool.
+ * Buffer Manager's commands are: a live instance of THIS RAL's pool,
+ * since a PacketBuffer belongs to the instance that created it.
  */
 bool rstx_ral_buffer_live(const struct rstx_ral *ral,
 			  const struct rstx_ral_packet_buffer *packet_buffer)
@@ -106,11 +107,7 @@ bool rstx_ral_buffer_live(const struct rstx_ral *ral,
  *    delivered into. A region-relative range past
  *    its region is refused rather than truncated or spilled into the
  *    next one, and `from = to = S` lies inside both ranges and is well
- *    formed. Under the same condition and status, a range whose end, as
- *    an offset into the RSDU, lies past the octets `buffer_data` holds
- *    from the `rsdu` reference on, whatever `rsdu_length` a client has
- *    written: no octet it names exists, as the transmit intake refuses
- *    a `rsdu_length` that room cannot hold;
+ *    formed;
  * 3. any octet of the range the RAL's. `reading` carries the
  *    exception a read of an early-reported prefix takes, which a
  *    report of a write does not.
@@ -140,7 +137,6 @@ static enum rstx_ral_status range_status(const struct rstx_ral *ral,
 {
 	uint16_t base = 0U;
 	uint16_t bound = 0U;
-	uint32_t origin;
 	/*
 	 * The length the range is judged against. While a reception into the
 	 * buffer is active it is the length the partition that reception is
@@ -176,14 +172,10 @@ static enum rstx_ral_status range_status(const struct rstx_ral *ral,
 	/* An absolute offset is measured from the `rsdu` reference, a
 	 * region-relative one from where the partition puts the region,
 	 * and ownership is asked of the offsets into the RSDU that
-	 * result, which lie inside `buffer_data`: a range ending past the
-	 * room behind the reference names octets that do not exist. */
-	origin = base;
-	if (origin + to > rstx_ral_rsdu_room(pb)) {
-		return RSTX_RAL_ERROR_INVALID_BUFFER_RANGE;
-	}
-	if (rstx_ral_buffer_owned(ral, pb, (uint16_t)(origin + from),
-				  (uint16_t)(origin + to), reading)) {
+	 * result. A region lies inside the declared length, so the sum
+	 * stays within `rsdu_length`. */
+	if (rstx_ral_buffer_owned(ral, pb, (uint16_t)(base + from),
+				  (uint16_t)(base + to), reading)) {
 		return RSTX_RAL_ERROR_DATA_NOT_READY;
 	}
 	return RSTX_RAL_SUCCESS;
@@ -234,8 +226,11 @@ int rstx_ral_buffer_create(struct rstx_ral *ral,
 				(uint8_t)RSTX_RAL_BUFFER_TYPE_GENERAL_PURPOSE;
 			pb->buffer_data = buffer_data;
 			pb->buffer_size = buffer_size;
+			pb->buffer_data_octets = buffer_size;
 			/* Where the port places the RSDU, fixed for the
-			 * PacketBuffer's lifetime. */
+			 * PacketBuffer's lifetime: within the headroom the
+			 * margin includes, so a declaration condition 4
+			 * admits ends inside `buffer_data`. */
 			pb->rsdu = buffer_data + ral->port->rsdu_offset;
 			pb->rsdu_length = 0;
 			/*
@@ -268,16 +263,21 @@ int rstx_ral_buffer_create(struct rstx_ral *ral,
 void rstx_ral_buffer_release(struct rstx_ral *ral,
 			     struct rstx_ral_packet_buffer *packet_buffer)
 {
+	uint16_t octets = packet_buffer->buffer_data_octets;
+
 	/*
 	 * The octets first, while the buffer still says where they
 	 * are: a RAL that has a cipher sets every octet of
 	 * `buffer_data` to zero before releasing it, because a
 	 * reception that verified its frame leaves the plaintext
-	 * it recovered in `buffer_data`. The region is the
-	 * caller's, and a Core hands the same pool slot to the
-	 * next CorePacket it creates. Where no cipher is bound
-	 * nothing was ever decrypted and the octets are left as
-	 * they are.
+	 * it recovered in `buffer_data`. The caller is free to write
+	 * `buffer_size`, the size of `buffer_data`, so those octets
+	 * are the most of what the buffer was created with, what any
+	 * reception since was accepted into and what the field holds
+	 * now. The region is the caller's, and a Core hands the same
+	 * pool slot to the next CorePacket it creates. Where no cipher
+	 * is bound nothing was ever decrypted and the octets are left
+	 * as they are.
 	 *
 	 * "Has a cipher" is read off the IMAGE - a cipher backend
 	 * is linked or it is not - and deliberately not off the
@@ -289,8 +289,10 @@ void rstx_ral_buffer_release(struct rstx_ral *ral,
 	 */
 	if (ral->port->crypto != NULL &&
 	    packet_buffer->buffer_data != NULL) {
-		memset(packet_buffer->buffer_data, 0,
-		       packet_buffer->buffer_size);
+		if (packet_buffer->buffer_size > octets) {
+			octets = packet_buffer->buffer_size;
+		}
+		memset(packet_buffer->buffer_data, 0, octets);
 	}
 	/* Clears the region partition with everything else, which
 	 * is what the pool slot's next holder needs: a re-created
@@ -305,7 +307,7 @@ void rstx_ral_buffer_release(struct rstx_ral *ral,
  * reception is measured against whatever the field holds, the regions
  * being the declared partition's in every record. Taken at the
  * acceptance; no declaration reaches the buffer while the reception
- * owns it, so it stays the partition in effect until the reception's
+ * owns it, whatever the caller writes into `buffer_size`, so it stays the partition in effect until the reception's
  * terminal event, from which the field as it stands - the delivered
  * frame's, after a SUCCESS - is read again.
  */
@@ -413,17 +415,19 @@ int rstx_ral_buffer_configure_regions(struct rstx_ral *ral,
 
 	if (!pool_member_live(ral, packet_buffer)) {
 		status = RSTX_RAL_ERROR_BUFFER_NOT_FOUND;
-	} else if (rstx_ral_buffer_owned(ral, packet_buffer, 0,
-					 packet_buffer->buffer_size, false)) {
+	} else if (rstx_ral_buffer_owned(ral, packet_buffer, 0, UINT16_MAX,
+					 false)) {
 		/*
 		 * A partition declared over octets an accepted operation owns
 		 * would reinterpret a frame the RAL is in the middle of
 		 * writing, so it is refused and the partition standing at the
 		 * time keeps working (ral-buffer-manager-service.md
 		 * "Ownership of Buffer Data"). The extent asked is every
-		 * offset into the RSDU the buffer could hold, which reaches
-		 * whatever a transmission has committed and is non-empty for
-		 * the reception that owns all of it. A transmission that has
+		 * offset into an RSDU there is, whatever the caller has
+		 * written into `buffer_size` since the operation's
+		 * acceptance: it reaches whatever a transmission has
+		 * committed and is non-empty for the reception that owns all
+		 * of the buffer from its acceptance. A transmission that has
 		 * committed nothing owns nothing, so a declaration for its
 		 * buffer is accepted below; it applies to the operations
 		 * scheduled after it, the transmission running from the
@@ -498,11 +502,9 @@ int rstx_ral_buffer_configure_regions(struct rstx_ral *ral,
 		 * whatever it was, and a length written ahead of the
 		 * refusal would describe a partition that is not there.
 		 * The two sizes above fix the boundaries and the field
-		 * fixes the end of the third region; a length the client
-		 * writes into it afterwards ends the regions earlier where
-		 * it is shorter and reaches no region where it is longer,
-		 * and a reception is measured against the length declared
-		 * here.
+		 * fixes the end of the third region, wherever the client
+		 * writes it afterwards, while a reception is measured
+		 * against the length declared here.
 		 */
 		packet_buffer->rsdu_length = rsdu_length;
 		packet_buffer->region_configured = true;

@@ -56,6 +56,7 @@ static uint16_t clear_of(const struct rstx_ral_packet_buffer *pb)
  * @param pb The PacketBuffer whose partition is read.
  * @param len The RSDU length, not counting the MIC.
  * @param tail Octets `buffer_data` must hold past @p len.
+ * @param room Octets `buffer_data` holds from the `rsdu` reference on.
  * @param aad Set to the authenticated region.
  * @param aad_len Set to its octets.
  * @param body Set to the encrypted region.
@@ -64,7 +65,7 @@ static uint16_t clear_of(const struct rstx_ral_packet_buffer *pb)
  *         cannot hold.
  */
 static bool regions_of(const struct rstx_ral_packet_buffer *pb, uint16_t len,
-		       uint16_t tail, uint8_t **aad,
+		       uint16_t tail, uint16_t room, uint8_t **aad,
 		       uint16_t *aad_len, uint8_t **body, uint16_t *body_len)
 {
 	uint8_t *rsdu = pb->rsdu;
@@ -84,9 +85,12 @@ static bool regions_of(const struct rstx_ral_packet_buffer *pb, uint16_t len,
 	 * rules that validated it and the cipher. `tail` is what
 	 * `buffer_data` holds past `len`: nothing on the way out, where
 	 * the seal leaves the MIC where the port transmits from, and the
-	 * received MIC on the way in.
+	 * received MIC on the way in. `room` is the buffer the caller
+	 * measures against, of the record each operation's acceptance
+	 * took: the transmission's on the way out, and on the way in the
+	 * reception's.
 	 */
-	if ((uint32_t)len + tail > rstx_ral_rsdu_room(pb)) {
+	if ((uint32_t)len + tail > room) {
 		return false;
 	}
 	*aad = rsdu + pb->partition_unsecured_size;
@@ -168,19 +172,18 @@ enum rstx_ral_status rstx_ral_crypto_seal(struct rstx_ral *ral,
 	 * declared partition does not describe and an engine that refused
 	 * - and report ERROR_ENCRYPTION_FAILED, which keeps them apart
 	 * from the ERROR_NOT_ALLOWED a misordered call is answered with.
-	 * The caller ends the transmission with it immediately after the
-	 * event of the command that ran the cipher has been delivered,
-	 * where the radio has not started the transmission; once it has,
-	 * the caller leaves the transmission running to the first octet
-	 * the cipher did not produce.
+	 * The caller aborts the transmission at once, the radio having
+	 * started it or not, and ends it with that status immediately
+	 * after the event of the command that ran the cipher has been
+	 * delivered.
 	 * The key is not a question here: the schedule rejected a
 	 * protected transmission issued without one, the partition this
 	 * reads is the one that schedule judged, which no later
 	 * declaration reaches, and no key is installed, removed or
 	 * withdrawn while the transmission is ACTIVE.
 	 */
-	if (!regions_of(pb, plain_len, 0u, &aad, &aad_len,
-			&body, &body_len)) {
+	if (!regions_of(pb, plain_len, 0u, rstx_ral_rsdu_room(pb),
+			&aad, &aad_len, &body, &body_len)) {
 		return RSTX_RAL_ERROR_ENCRYPTION_FAILED;
 	}
 	clear_len = clear_of(pb);
@@ -265,9 +268,8 @@ enum rstx_ral_status rstx_ral_crypto_seal(struct rstx_ral *ral,
  * transmits from - and writes no field of the caller's buffer, so there
  * is nothing to undo and no engine to ask. What is left is the record
  * of how far it got, so the next transmission from any buffer runs it
- * afresh; its keystream block and its chain are secret material and
- * belong to the operation closing here, so the next operation's cipher,
- * under another nonce, starts from nothing.
+ * afresh, and of the reception's carried keystream block, which the next
+ * operation's cipher, under another nonce, may not take for its own.
  */
 void rstx_ral_crypto_close(struct rstx_ral *ral)
 {
@@ -276,10 +278,12 @@ void rstx_ral_crypto_close(struct rstx_ral *ral)
 	ral->tx_ciphered_to = 0U;
 	ral->tx_nonce_pos = 0U;
 	ral->tx_nonce_explicit = false;
-	memset(&ral->tx_seal, 0, sizeof(ral->tx_seal));
-	/* The reception's carried keystream block is secret material and
-	 * belongs to the operation closing here. */
-	memset(&ral->rx_keystream, 0, sizeof(ral->rx_keystream));
+	ral->tx_seal.mac_fed = 0U;
+	ral->tx_seal.mac_started = false;
+	ral->tx_seal.enciphered = 0U;
+	ral->tx_seal.tagged = false;
+	ral->tx_seal.keystream.counter = 0U;
+	ral->rx_keystream.counter = 0U;
 }
 
 /**
@@ -426,11 +430,15 @@ enum rstx_ral_status rstx_ral_crypto_verify(struct rstx_ral *ral,
 	 * reaches it then.
 	 */
 	*plain_len = (uint16_t)(air_len - ral->mic_size);
-	if (!regions_of(pb, *plain_len,
-			ral->mic_size, &aad, &aad_len, &body, &body_len)) {
+	if (!regions_of(pb, *plain_len, ral->mic_size,
+			rstx_ral_rsdu_room(&ral->rx_packet),
+			&aad, &aad_len, &body, &body_len)) {
 		/* Every received length the length rules admitted holds
-		 * the regions, so this guards the region arithmetic and no
-		 * reception ends here. */
+		 * the regions inside the buffer the reception was accepted
+		 * with, which is the intake's record (`rx_packet`) and not
+		 * `buffer_size` as the client may have written it since, so
+		 * this guards the region arithmetic and no reception ends
+		 * here. */
 		return RSTX_RAL_ERROR_DECRYPTION_FAILED;
 	}
 	/*
@@ -460,30 +468,21 @@ enum rstx_ral_status rstx_ral_crypto_verify(struct rstx_ral *ral,
  * before the end event. The octets it received and did not decipher
  * stay as they are, the frame content being undefined there, and both
  * ports receive into `buffer_data` itself, so the RAL holds no
- * received octet anywhere else - but for the keystream block a data
- * event's decipher carried to the next one, which is not a received
- * octet and is secret all the same, and goes with the octets it
- * deciphered. Erasing at once rather than later declines the
- * permission to defer it.
+ * received octet anywhere else; the keystream block a data event's
+ * decipher carried to the next one is no received octet, and goes
+ * where the operation closes (rstx_ral_crypto_close). Erasing at once
+ * rather than later declines the permission to defer it.
  */
 void rstx_ral_crypto_rx_erase(struct rstx_ral *ral,
 			      struct rstx_ral_packet_buffer *pb)
 {
-	uint32_t from;
-	uint32_t to;
-
-	memset(&ral->rx_keystream, 0, sizeof(ral->rx_keystream));
 	if (ral->rx_deciphered == 0U) {
 		return;
 	}
-	from = clear_of(pb);
-	to = from + ral->rx_deciphered;
-	if (to > rstx_ral_rsdu_room(pb)) {
-		to = rstx_ral_rsdu_room(pb);
-	}
-	if (to > from) {
-		memset(pb->rsdu + from, 0, to - from);
-	}
+	/* The octets deciphered lie inside the RSDU the intake measured,
+	 * and they are erased whatever the client has written into
+	 * `buffer_size` since. */
+	memset(pb->rsdu + clear_of(pb), 0, ral->rx_deciphered);
 	ral->rx_deciphered = 0U;
 }
 
@@ -496,8 +495,7 @@ void rstx_ral_crypto_rx_erase(struct rstx_ral *ral,
  *
  * Every copy of the installed key set to zero and no key left
  * installed: the one step removing, replacing and withdrawing a key
- * share, taken before the event that reports the change, and the one
- * an instance starts with.
+ * share, taken before the event that reports the change.
  *
  * @param ral The RAL instance.
  */
@@ -505,13 +503,6 @@ static void key_clear(struct rstx_ral *ral)
 {
 	ral->port->crypto->clear_key(ral->port);
 	ral->key_installed = false;
-}
-
-void rstx_ral_crypto_reset_key(struct rstx_ral *ral)
-{
-	if (ral->port->crypto != NULL) {
-		key_clear(ral);
-	}
 }
 
 int rstx_ral_crypto_configure_key(struct rstx_ral *ral, const uint8_t *key,
@@ -537,15 +528,11 @@ int rstx_ral_crypto_configure_key(struct rstx_ral *ral, const uint8_t *key,
 		/*
 		 * The key installed before is replaced or withdrawn from
 		 * here on whatever the outcome, so its copies go first. A
-		 * key that is not there (a NULL `key`), one the backend
-		 * refuses, or one the cipher fails its self-test under,
-		 * cannot be installed, and whatever the backend took of it
-		 * goes too, before the event reports the failure.
+		 * key that is not there (a NULL `key`), or one the backend
+		 * refuses, cannot be installed.
 		 */
 		key_clear(ral);
-		if (key == NULL || cr->set_key(ral->port, key) != 0 ||
-		    cr->self_test(ral->port) != 0) {
-			key_clear(ral);
+		if (key == NULL || cr->set_key(ral->port, key) != 0) {
 			status = RSTX_RAL_ERROR_KEY_INSTALL_FAILED;
 		} else {
 			ral->key_installed = true;

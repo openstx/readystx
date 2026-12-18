@@ -21,7 +21,7 @@
  *
  * Everything here is plain arithmetic over the descriptor - no MDK or
  * HAL header is included - so the rules below (the channel value, the
- * transmit power level, the Bluetooth pair's register layout, PHY header
+ * transmit power level, PHY header
  * conversion, arm lead) can be exercised
  * by a host test on native_sim, where the RADIO does not exist.
  */
@@ -90,8 +90,8 @@ extern "C" {
 /** The rest of the wakeup's path past the crystal and the closing pin,
  * in microseconds: the one poll step the crystal wait can overrun its
  * bound by, 10 us (RSTX_NRF52_HFXO_POLL_STEP_US); the radio's power
- * cycle and configuration, measured at 12 to 13 us on each of three
- * nRF52840 DKs and an nRF52 DK;
+ * cycle and configuration, measured at 9 to 13 us across three
+ * nRF52840 DKs, an nRF52 DK and two builds of the port, 13 us at most;
  * and the software capture a closing pin past its allowance falls back
  * to, a few attempts of a few microseconds each, given the 7 us the
  * poll step and the longest configuration leave of 30 us. A
@@ -105,11 +105,20 @@ extern "C" {
 #define RSTX_NRF52_WAKE_PATH_US \
 	(RSTX_NRF52_BRIDGE_CLOSE_PIN_US + RSTX_NRF52_WAKE_REST_US)
 
+/** What a wakeup is allowed for the interrupts taken while it runs, in
+ * microseconds. The most read inside one wake of a timesync node on
+ * Bluetooth LE 1M is 49.72 us, on an nRF52 DK, 53.70 us raised by the
+ * tolerance of the clock it was read on; it is the largest of the wakes
+ * sampled, and a follower, IEEE 802.15.4 and the random source's
+ * interrupts were not. An image whose interrupts take longer raises
+ * READYSTX_NRF52_WAKEUP_TICKS. */
+#define RSTX_NRF52_WAKE_IRQ_US 80U
+
 /** What the crystal wait's bound is divided by for the time the wait
  * runs past it. The bound counts the busy-waits alone, and each step's
  * fetch of the request's result and its loop come on top: a crystal
- * that never started was waited on up to 2242 us for a counted 2000 us
- * on the nRF52840 and 2209 us on the nRF52832, 12.1 percent over at
+ * that never started was waited on up to 2214 us for a counted 2000 us
+ * on the nRF52840 and 2205 us on the nRF52832, 10.7 percent over at
  * most, so an eighth of the bound is allowed for it; at 530 us the
  * fixed part of that time is more than the eighth, and the eighth and
  * the rest of the wakeup's path together hold it. */
@@ -118,7 +127,8 @@ extern "C" {
 /**
  * @brief The longest the port's wakeup takes, in radio ticks, for a
  *        bound on the crystal's start: the bound, the time the counted
- *        wait runs past it, and the rest of the wakeup's path.
+ *        wait runs past it, the rest of the wakeup's path, and the
+ *        allowance for interrupts.
  *
  * The RAL emits the wake's end event once the wakeup returns, so this
  * bounds the interval `wakeupDuration` states, for a wake that succeeds
@@ -130,7 +140,7 @@ extern "C" {
 #define RSTX_NRF52_WAKE_BOUND_TICKS(timeout_us) \
 	RSTX_NRF52_US_TICKS((timeout_us) + \
 			    (timeout_us) / RSTX_NRF52_HFXO_WAIT_OVERRUN_DIV + \
-			    RSTX_NRF52_WAKE_PATH_US)
+			    RSTX_NRF52_WAKE_PATH_US + RSTX_NRF52_WAKE_IRQ_US)
 
 /** Airtime of one octet at 1 Mbps (8 us). */
 #define RSTX_NRF52_OCTET_1M_TICKS RSTX_NRF52_US_TICKS(8U)
@@ -149,9 +159,7 @@ extern "C" {
  * arm's room between the intake and its compare is a quantity of its
  * own, each PHY's transmit path below, because what that arm has to
  * finish before its compare fires is more than this, and it is the
- * transmit need that sizes each lead. The same 20 us is one term of the
- * detection path below, whose sum a measurement brackets; the term
- * alone is not measured.
+ * transmit need that sizes each lead.
  */
 #define RSTX_NRF52_ARM_MARGIN_TICKS RSTX_NRF52_US_TICKS(20U)
 
@@ -247,8 +255,8 @@ extern "C" {
 				    RSTX_NRF52_BLE_TX_PATH_TICKS)
 
 /** Port pta_air_lead for this PHY: the part of the span above that is
- * ON AIR ahead of the PTA - the access address and the two-octet LL
- * header, 56 us - and neither the ramp-up nor the arm margin, which
+ * ON AIR ahead of the PTA - the preamble, the access address and the
+ * two-octet LL header, 56 us - and neither the ramp-up nor the arm margin, which
  * are radio readiness and not a transmission. */
 #define RSTX_NRF52_BLE_PTA_AIR_LEAD                                      \
 	((RSTX_NRF52_BLE_SYNC_OCTETS + RSTX_NRF52_BLE_HDR_OCTETS) *      \
@@ -340,6 +348,10 @@ extern "C" {
  * (rstx_nrf52_phy_rx_header_refused).
  */
 #define RSTX_NRF52_BLE_HDR_CP 0x20U
+/** @brief Octets the CTEInfo field adds to a Bluetooth Header field
+ *  whose CP field is set, on air behind the LENGTH octet; the port's S1
+ *  field is empty, so the RADIO receives it as the PSDU's first octet. */
+#define RSTX_NRF52_BLE_CTEINFO_OCTETS 1U
 /** The first Length the profile airs under RSTX_NRF52_BLE_PROFILE_S0. */
 #define RSTX_NRF52_BLE_PROFILE_S0_MIN_LENGTH 4U
 
@@ -378,11 +390,67 @@ extern "C" {
  * shared by the two PHYs because the populations bound them together; a
  * PHY measured apart would get its own pair here. Both hold under the
  * calibrated `phyTxRmarkerOffset` and `phyRxRmarkerOffset` measured for
- * each part, which the bcast sample's board fragments write. */
+ * each part and PHY (RSTX_NRF52_RMARKER_*), which the port's descriptors
+ * declare them under and starts every RAL instance at unless its binding
+ * gives a pair of its own; under another pair the RAL serves them wider
+ * by its distance from the measured one. */
 #define RSTX_NRF52_TX_PLACEMENT_ACCURACY_TICKS  RSTX_NRF52_US_TICKS(2U)
 /** @brief The radioRxMeasurementTolerance bound this port declares, in radio
  *  ticks. */
 #define RSTX_NRF52_RX_MEASUREMENT_TOLERANCE_TICKS RSTX_NRF52_US_TICKS(1U)
+
+/* The rmarker calibration measured per part and PHY, in whole radio
+ * ticks: the receive value the ADDRESS-anchored chain latency t_rx is
+ * reported less, the transmit value what the port's transmit lead
+ * leaves of the compare-to-PTA span. The port declares the placement
+ * and measurement bounds above under its part's pair for the bound PHY,
+ * and starts each RAL instance at that pair where its binding gives no
+ * calibration of its own. The bcast sample's calibrated pair is held to
+ * these at build time. */
+/** @brief Measured phyRxRmarkerOffset, nRF52840, Bluetooth LE 1M. */
+#define RSTX_NRF52_RMARKER_RX_NRF52840_BLE  169U
+/** @brief Measured phyTxRmarkerOffset, nRF52840, Bluetooth LE 1M. */
+#define RSTX_NRF52_RMARKER_TX_NRF52840_BLE  10U
+/** @brief Measured phyRxRmarkerOffset, nRF52840, IEEE 802.15.4 250K. */
+#define RSTX_NRF52_RMARKER_RX_NRF52840_IEEE 693U
+/** @brief Measured phyTxRmarkerOffset, nRF52840, IEEE 802.15.4 250K. */
+#define RSTX_NRF52_RMARKER_TX_NRF52840_IEEE 8U
+/** @brief Measured phyRxRmarkerOffset, nRF52832, Bluetooth LE 1M. */
+#define RSTX_NRF52_RMARKER_RX_NRF52832_BLE  170U
+/** @brief Measured phyTxRmarkerOffset, nRF52832, Bluetooth LE 1M. */
+#define RSTX_NRF52_RMARKER_TX_NRF52832_BLE  8U
+
+/** @brief The measured phyRxRmarkerOffset of a part and PHY, as a
+ *  constant expression: @p nrf52832 true on an nRF52832, which has the
+ *  Bluetooth PHY alone, @p ieee true for IEEE 802.15.4. */
+#define RSTX_NRF52_RMARKER_RX_MEASURED(ieee, nrf52832)                     \
+	((nrf52832) ? RSTX_NRF52_RMARKER_RX_NRF52832_BLE                   \
+	 : (ieee)   ? RSTX_NRF52_RMARKER_RX_NRF52840_IEEE                  \
+		    : RSTX_NRF52_RMARKER_RX_NRF52840_BLE)
+/** @brief The measured phyTxRmarkerOffset of a part and PHY, on the
+ *  terms of RSTX_NRF52_RMARKER_RX_MEASURED. */
+#define RSTX_NRF52_RMARKER_TX_MEASURED(ieee, nrf52832)                     \
+	((nrf52832) ? RSTX_NRF52_RMARKER_TX_NRF52832_BLE                   \
+	 : (ieee)   ? RSTX_NRF52_RMARKER_TX_NRF52840_IEEE                  \
+		    : RSTX_NRF52_RMARKER_TX_NRF52840_BLE)
+/** @brief The measured phyRxRmarkerOffset of the Bluetooth LE 1M PHY on
+ *  a part, @p nrf52832 true on an nRF52832: what the Bluetooth port
+ *  descriptor declares and rstx_nrf52_phy_rmarker_measured() answers for
+ *  that PHY, so a host test of the one holds the other. */
+#define RSTX_NRF52_BLE_RMARKER_RX(nrf52832)                                \
+	RSTX_NRF52_RMARKER_RX_MEASURED(false, nrf52832)
+/** @brief The measured phyTxRmarkerOffset of the Bluetooth LE 1M PHY, on
+ *  the terms of RSTX_NRF52_BLE_RMARKER_RX. */
+#define RSTX_NRF52_BLE_RMARKER_TX(nrf52832)                                \
+	RSTX_NRF52_RMARKER_TX_MEASURED(false, nrf52832)
+/** @brief The measured phyRxRmarkerOffset of the IEEE 802.15.4 PHY, on
+ *  the terms of RSTX_NRF52_BLE_RMARKER_RX for the IEEE port descriptor. */
+#define RSTX_NRF52_IEEE_RMARKER_RX(nrf52832)                               \
+	RSTX_NRF52_RMARKER_RX_MEASURED(true, nrf52832)
+/** @brief The measured phyTxRmarkerOffset of the IEEE 802.15.4 PHY, on
+ *  the terms of RSTX_NRF52_IEEE_RMARKER_RX. */
+#define RSTX_NRF52_IEEE_RMARKER_TX(nrf52832)                               \
+	RSTX_NRF52_RMARKER_TX_MEASURED(true, nrf52832)
 
 /* ------------------------------------------------------------------ */
 /* IEEE 802.15.4 250K (2450 MHz O-QPSK)                                */
@@ -477,9 +545,9 @@ extern "C" {
  *  this port binds. */
 #define RSTX_NRF52_TX_HDR_MAX  RSTX_NRF52_BLE_PSDU_OFFSET
 
-/** The standard that defines each PHY: what the Configuration Service
- * consults before serving an attribute whose definition
- * ral-config-service.md imports from IEEE 802.15.4-2024. One constant
+/** The standard that defines each PHY, which the rules of a Bluetooth LE
+ * binding are conditioned on and this port selects a PHY's measured
+ * receive and transmit offsets by. One constant
  * per PHY, named by the PHY descriptor's `standard` and by the port
  * descriptor's `phy_standard`, so the descriptor a host suite can read
  * and the one the RAL reads cannot disagree. */
@@ -695,10 +763,9 @@ struct rstx_nrf52_phy {
 	uint16_t channel_max;
 	/** Channel the PHY starts on. */
 	uint16_t default_channel;
-	/** The standard that defines this PHY, which is what the
-	 *  Configuration Service reads before serving an attribute group
-	 *  only the PHYs of one standard belong to (the Bluetooth pair);
-	 *  `phyCurrentCode`'s zero does not depend on it. The port
+	/** The standard that defines this PHY, which the rules of a
+	 *  Bluetooth LE binding are conditioned on; `phyCurrentCode`'s
+	 *  zero does not depend on it. The port
 	 *  descriptor beside this one publishes the same value as
 	 *  `phy_standard`, both from the per-PHY constant below, so the
 	 *  two cannot drift; this copy is the one a host suite can read. */
@@ -1067,33 +1134,37 @@ rstx_nrf52_phy_end_past_deadline(const struct rstx_nrf52_phy_window *w,
  * and no compare the kernel's RTC driver moves. A deadline the counter
  * reaches before its write holds is reported once the counter is there
  * and not before (rstx_nrf52_timer_reached in nrf52_bridge.h), so it is
- * never early either, except a deadline the port can no longer place
- * once radio time is lost, which is reported at once. What follows the compare is the handoff - the
- * TIMER interrupt, at the RADIO's priority, to the k_work item that
- * stops the radio and concludes the reception with its end event - and
- * the served interval bounds that end event: a reception that detects
- * nothing ends within phyDetectionInterval after rx_max_at, for every
- * client of the RAL, Core or not. No constant bounds a software path, so
- * the slack is that handoff as measured on each part, from
- * each deadline's compare target to the RAL's RX end event, and the 20
- * us arm margin: the worst handoff read on the part is
- * RSTX_NRF52_DETECT_HANDOFF_TICKS_NRF52840 or
- * RSTX_NRF52_DETECT_HANDOFF_TICKS_NRF52832 below, and the port takes the
- * one of the part its image is built for, a measured figure. An
- * application that keeps the system workqueue busy can exceed it.
+ * never early either. The compare stops the radio through PPI at its
+ * own radio tick (nrf52_deadline_arm in nrf52_port.c), so detection and
+ * listening both end there whatever the system work queue holds; a
+ * frame the radio captures disarms that stop in hardware, and one
+ * captured within a PHY header's airtime ahead of the compare, detected
+ * after the interval, is cut by the RADIO interrupt that judges it.
+ * What follows the compare is the handoff - the TIMER interrupt, at the
+ * RADIO's priority, to the k_work item that concludes the reception
+ * with its end event - which phyDetectionInterval does not bound and the
+ * served interval does not carry. The served interval exceeds the
+ * compare by the slack, RSTX_NRF52_DETECT_SLACK_TICKS, the time the
+ * RADIO interrupt is allowed for cutting a frame captured within a PHY
+ * header's airtime ahead of the compare: 25 us, the longest cut measured
+ * after the capture that raised it, 21.375 us on either part and PHY,
+ * with 3.625 us of margin, and the slack is widened if a part exceeds
+ * it. An application
+ * that keeps the system workqueue busy delays the end event, and not
+ * the radio's stop.
  *
  * What follows the end event - Core's handling, the layer above's
  * request, Core's issue and the RAL's intake up to its sample - is the
- * issue path the port's Core binding declares on its own
+ * issue path the port's Core binding budgets on its own
  * (RSTX_NRF52_ISSUE_PATH_TICKS below), which Core counts after the
  * conclusion this interval bounds. Both are owed, since each is read
- * alone: this interval is the RAL's bound on its own end event, and the
- * issue path is Core's from any conclusion, measured from a frame's
- * RADIO END and so carrying a frame conclusion's handoff to its end
- * event as well. After an empty window Core therefore reserves a handoff
- * twice, once here and once in the issue path, which lengthens a
- * discovery window's tail, and an action slot only where the detection
- * interval outlasts the frame, which no shipped payload's does.
+ * alone: this interval bounds the moment the radio stops listening, and
+ * the issue path is Core's from any conclusion, measured from a frame's
+ * RADIO END and so carrying a frame's handoff to its end event. Core
+ * reserves the handoff after an empty window in the same budget, and
+ * the derivation the budget is held to reads that path too, from the
+ * radio's stop at the deadline compare through to the next command's
+ * sample.
  *
  * The slack is served as part of rx_detect_ticks rather than hidden in
  * the port, because an upper layer that bounds a slot by this deadline
@@ -1102,119 +1173,70 @@ rstx_nrf52_phy_end_past_deadline(const struct rstx_nrf52_phy_window *w,
  * exactly one lead too tight, and shows as a follower that scans every
  * SECOND timeframe because its next window loses the race at RAL
  * intake.
- *
- * Parameterized by the handoff, so a host test can execute the
- * composition for both parts; the port instantiates it with its part's
- * (nrf52_port.c).
  */
 
-/** The worst handoff measured from a receive deadline's compare
- * target to the RAL's RX end event, in radio ticks: 105.19 us over
- * 329506 deadlines on the nRF52840 and 105.12 us over 154566 on the
- * nRF52832. */
-#define RSTX_NRF52_DETECT_HANDOFF_TICKS_NRF52840 1683U
-/** @brief The worst handoff measured on the nRF52832, in radio ticks. */
-#define RSTX_NRF52_DETECT_HANDOFF_TICKS_NRF52832 1682U
-
 /**
- * @brief The detection deadline's slack on a part: its handoff plus the arm
- *        margin.
- *
- * @param handoff The part's worst handoff, in radio ticks.
+ * @brief The detection deadline's slack, in radio ticks: the RADIO
+ * interrupt's allowance for cutting a late-band frame (25 us).
  */
-#define RSTX_NRF52_DETECT_SLACK_TICKS(handoff) \
-	((handoff) + RSTX_NRF52_ARM_MARGIN_TICKS)
+#define RSTX_NRF52_DETECT_SLACK_TICKS RSTX_NRF52_US_TICKS(25U)
 
 /**
- * The issue path the port's Core binding declares: the longest interval
- * from the conclusion of an action to the RAL's sample of radio time at
- * the intake of the command Core issues for the action after it, apart
- * from what the layer above takes between the end event's delivery and
- * its request - the radio ISR, the work item, the RAL's conclusion and
- * Core's end handling up to that delivery, and Core's intake of the
- * request, its issue and the RAL's intake up to its sample. Per PHY and
- * protection: the deepest clean share measured on every image, hopping
- * and log images measured as images, at each head the shares have been
- * read at, so a re-read raises a figure and never lowers it; plus the
- * placement term, the worst-minus-best spread of the open follower's
- * binding share over one full 16-octet period of the pad sweep, the
- * larger part's; plus one system-clock interrupt, the longest cost one
- * interrupt put on an issue path; every term rounded up to the tenth of
- * a microsecond; the sum raised by 15 per cent and rounded up to a
- * radio tick. A clean share excludes the records an interrupt hit, located by fitting each
- * interrupt's train. The 15 per cent is the margin one rebuild's shift
- * of a segment reached.
+ * The issue path the port's Core binding declares: a budget no shorter
+ * than the longest interval from the conclusion of an action - for a
+ * reception that detects no frame, the moment its radio stops listening
+ * - to the RAL's sample of radio time at the intake of the command Core
+ * issues for the action after it, apart from what the layer above takes
+ * between the end event's delivery and its request - the radio ISR, the
+ * work item, the RAL's conclusion and Core's end handling up to that
+ * delivery, and Core's intake of the request, its issue and the RAL's
+ * intake up to its sample. One budget per protection, the same on
+ * Bluetooth LE 1M and IEEE 802.15.4 and on both parts; the values stand
+ * in the two definitions below alone, which a raise is the only edit to.
  *
- * One figure per PHY and per protection, the two things an image of this
- * port is built for, and one for both parts, each the larger part's.
- * Hopping and the log are in no figure as terms of their own: the images
- * measured hop and log as the shipped images can, so what they
+ * A budget holds while it is no shorter than the derivation it is held
+ * to, read on the bench at the end of every phase; how that derivation is
+ * read, its terms, its margin and how a budget it exceeds is raised are
+ * stated by the decision and the requirement row the span below names,
+ * and the last reading is the record it names.
+ *
+ * Hopping and the log are in no derivation as terms of their own: the
+ * images measured hop and log as the shipped images can, so what they
  * add is in the share they read. A layer above writes `coreChannelMap` at
  * run time, and Core then writes the channel of every action inside this
  * path, which is why hopping images are among those measured on both
  * PHYs, open and protected. The placement term is one because the
  * module's functions are 16-octet aligned while the kernel and the C
  * library code this path runs move with whatever is linked before them,
- * and that moves the path on either part's instruction cache by up to
- * the term; the share of an image is read at one placement and the term
- * covers every other. The system-clock interrupt is a term of its own
- * because the kernel's RTC1 interrupt may preempt the work item anywhere
- * on this path, so the clean share leaves it out and the term adds the
- * longest one interrupt cost.
+ * and that moves the path on either part's instruction cache; the share
+ * of an image is read at one placement, and the term, a bound on how far
+ * the pad sweep moves the share rather than its measured size, covers
+ * every other. The system-clock interrupt is a term of its own because
+ * the kernel's RTC1 interrupt may preempt the work item anywhere on this
+ * path, so the clean share leaves out the costs the derivation's test
+ * attributes to an interrupt, and the term adds the longest of them,
+ * however many interrupts coincide in it.
  */
-/** The issue path's sum of terms raised by 15 per cent: what the sum is
- * multiplied by, in per cent. */
-#define RSTX_NRF52_ISSUE_PATH_MARGIN_PERCENT 115U
-/** What the margin's product is divided by: tenths of a microsecond per
- * microsecond times per cent. */
-#define RSTX_NRF52_ISSUE_PATH_SCALE 1000U
-/**
- * @param tenths_us The issue path's sum of terms, in tenths of a
- *                  microsecond.
- */
-#define RSTX_NRF52_ISSUE_PATH_MARGIN_TICKS(tenths_us) \
-	((((tenths_us) * RSTX_NRF52_TICKS_PER_US * \
-	   RSTX_NRF52_ISSUE_PATH_MARGIN_PERCENT) + \
-	  (RSTX_NRF52_ISSUE_PATH_SCALE - 1U)) / RSTX_NRF52_ISSUE_PATH_SCALE)
 
-/** Bluetooth LE 1M, unprotected: 319.2 us, the nRF52840 follower's beacon
- * conclusion with the log on (319.188 measured), 29.2 us of placement
- * (29.189 measured) and 52.2 us of interrupt (52.189 measured) -
- * 400.6 us, 7372 ticks. */
-#define RSTX_NRF52_BLE_ISSUE_PATH_TICKS \
-	RSTX_NRF52_ISSUE_PATH_MARGIN_TICKS(4006U)
-/** Bluetooth LE 1M, protected: 434.0 us, the nRF52832 follower's
- * reception conclusion protected and hopping with the log off, read at a
- * later head than the other three (433.937 measured), with the same two
- * terms - 515.4 us, 9484 ticks. */
-#define RSTX_NRF52_BLE_SEC_ISSUE_PATH_TICKS \
-	RSTX_NRF52_ISSUE_PATH_MARGIN_TICKS(5154U)
-/** IEEE 802.15.4, unprotected: 320.2 us, the nRF52840 follower's beacon
- * conclusion with the log off, under Glossy and Robust Flooding alike
- * (320.126 measured), with the same two terms - 401.6 us, 7390 ticks.
- * The PHY is the nRF52840's alone. */
-#define RSTX_NRF52_IEEE_ISSUE_PATH_TICKS \
-	RSTX_NRF52_ISSUE_PATH_MARGIN_TICKS(4016U)
-/** IEEE 802.15.4, protected: 433.8 us, the nRF52840 follower's beacon
- * conclusion hopping and protected with the log off (433.751 measured),
- * with the same two terms - 515.2 us, 9480 ticks. */
-#define RSTX_NRF52_IEEE_SEC_ISSUE_PATH_TICKS \
-	RSTX_NRF52_ISSUE_PATH_MARGIN_TICKS(5152U)
+/** The issue path's budget on an unprotected image, either PHY, either
+ * part. */
+#define RSTX_NRF52_OPEN_ISSUE_PATH_TICKS RSTX_NRF52_US_TICKS(750U)
+/** The issue path's budget on a protected image, either PHY, either
+ * part. */
+#define RSTX_NRF52_SEC_ISSUE_PATH_TICKS RSTX_NRF52_US_TICKS(900U)
 
-/** The figure of the image built for `ieee` and `protected`, each 0 or 1:
+/** The budget of the image built for `ieee` and `protected`, each 0 or 1:
  * what the port's Core binding declares as `issue_path_ticks`
- * (platform/nrf52/nrf52_port.c). Robust Flooding is among the images
- * measured on both PHYs and the timesync node on Bluetooth LE 1M, so the
- * follower's figure, where it is the deeper, is theirs too. */
+ * (platform/nrf52/nrf52_port.c). The budget is the protection's on
+ * either PHY, so `ieee` selects nothing; the port names both, as the
+ * derivation is read per PHY and protection. */
 /**
  * @param ieee 1 for the IEEE 802.15.4 PHY, 0 for Bluetooth LE 1M.
  * @param protected 1 for a protected image, 0 otherwise.
  */
 #define RSTX_NRF52_ISSUE_PATH_TICKS(ieee, protected) \
-	((ieee) ? ((protected) ? RSTX_NRF52_IEEE_SEC_ISSUE_PATH_TICKS : \
-				 RSTX_NRF52_IEEE_ISSUE_PATH_TICKS) : \
-		  ((protected) ? RSTX_NRF52_BLE_SEC_ISSUE_PATH_TICKS : \
-				 RSTX_NRF52_BLE_ISSUE_PATH_TICKS))
+	((protected) ? RSTX_NRF52_SEC_ISSUE_PATH_TICKS : \
+		       RSTX_NRF52_OPEN_ISSUE_PATH_TICKS)
 
 /**
  * @brief Whether a reception's PTA fell later than its window.
@@ -1417,43 +1439,55 @@ struct rstx_nrf52_phy_end_judgement {
 	 * capture, which precedes the header's octets, passes it as
 	 * false. */
 	bool header_refused;
+	/** The PHY header was not on air whole by the frame deadline
+	 * (rstx_nrf52_phy_rx_header_by_deadline), so a refusal it carries
+	 * was met after the deadline. False where no deadline is spent. */
+	bool header_late;
 };
 
 /**
  * @brief The status a reception concludes with.
  *
  * The status a reception concludes with: the first condition in this
- * order that holds, SUCCESS where none does.
+ * order that holds, SUCCESS where none does. The order is the order the
+ * conditions are met on air, the first met closing the reception.
  *
  *  1. The PTA past rx_max_at. After successful frame detection, a PTA
  *     not detected by rx_max_at concludes ERROR_PTA_TIMEOUT. The
- *     condition is settled at rx_max_at, before any frame deadline
- *     anchored there can be spent, so it outranks that deadline.
- *  2. The frame deadline. A PPDU not received within frame_timeout
+ *     condition is settled at rx_max_at, before the PHY header and
+ *     before any frame deadline anchored there can be spent, so it
+ *     outranks both.
+ *  2. The PHY header. A Bluetooth PDU whose Header field has the CP
+ *     field set concludes ERROR_FRAME_REJECTED: its PSDU would begin
+ *     behind a CTEInfo field. The refusal is met when the header is
+ *     received, ahead of the check field, so it outranks the checksum,
+ *     and ahead of a frame deadline the header was on air by, so it
+ *     outranks that deadline; a header the deadline came before
+ *     (header_late) leaves the deadline's status.
+ *  3. The frame deadline. A PPDU not received within frame_timeout
  *     concludes ERROR_FRAME_TIMEOUT, settled at the deadline's own
  *     instant, and the port's report of it is only ever late: the END
  *     capture judges a frame that ends between the deadline and that
  *     report, and it has to reach the verdict the report would have,
- *     whatever the rungs below then say.
- *  3. The checksum.
- *  4. The PHY header. A Bluetooth PDU whose Header field has the CP
- *     field set, received whole with nothing above concluding it,
- *     concludes ERROR_FRAME_REJECTED: its PSDU would begin behind a
- *     CTEInfo field. A frame one of the rungs above ends keeps that
- *     status.
+ *     whatever the checksum then says.
+ *  4. The checksum, which yields to everything above: a frame any of
+ *     them ends keeps that condition's status whatever its check field.
  *
  * A PTA before rx_min_at has no rung: such a PPDU concludes nothing
  * (rstx_nrf52_phy_lock_disregards). Nor does the length field: the
  * port reports the length it states with a frame that ended, SUCCESS
- * or ERROR_FRAME_CORRUPTED, and the RAL refuses one the reception does
- * not accept, ahead of the checksum's verdict.
+ * or ERROR_FRAME_CORRUPTED, and with ERROR_FRAME_TIMEOUT where the
+ * header was on air by the deadline
+ * (rstx_nrf52_phy_rx_header_by_deadline), and the RAL refuses one the
+ * reception does not accept, ahead of the checksum's verdict and of
+ * that deadline.
  *
  * Here rather than in the port because the order is the rule, and here
  * a host test can execute it.
  *
  * @param j What the reception was found to be.
- * @return ERROR_PTA_TIMEOUT, ERROR_FRAME_TIMEOUT, ERROR_FRAME_CORRUPTED or
- *         ERROR_FRAME_REJECTED for the first condition that holds, in that
+ * @return ERROR_PTA_TIMEOUT, ERROR_FRAME_REJECTED, ERROR_FRAME_TIMEOUT or
+ *         ERROR_FRAME_CORRUPTED for the first condition that holds, in that
  *         order, otherwise SUCCESS.
  */
 static inline enum rstx_ral_status
@@ -1462,14 +1496,14 @@ rstx_nrf52_phy_end_status(const struct rstx_nrf52_phy_end_judgement *j)
 	if (j->pta_late) {
 		return RSTX_RAL_ERROR_PTA_TIMEOUT;
 	}
+	if (j->header_refused && !j->header_late) {
+		return RSTX_RAL_ERROR_FRAME_REJECTED;
+	}
 	if (j->deadline_past) {
 		return RSTX_RAL_ERROR_FRAME_TIMEOUT;
 	}
 	if (!j->crc_ok) {
 		return RSTX_RAL_ERROR_FRAME_CORRUPTED;
-	}
-	if (j->header_refused) {
-		return RSTX_RAL_ERROR_FRAME_REJECTED;
 	}
 	return RSTX_RAL_SUCCESS;
 }
@@ -1670,6 +1704,29 @@ rstx_nrf52_phy_rx_header_refused(const struct rstx_nrf52_phy *phy,
 				 const uint8_t *hdr)
 {
 	return phy->s0len > 0U && (hdr[0] & phy->s0_refused) != 0U;
+}
+
+/**
+ * @brief Octets a received PHY header runs past its LENGTH octet.
+ *
+ * Octets a received PHY header runs past its LENGTH octet: on Bluetooth
+ * LE, a Header field whose CP field is set carries its CTEInfo field
+ * behind the LENGTH octet (Bluetooth Core 6.3, Vol 6 Part B, 2.4), so it
+ * ends RSTX_NRF52_BLE_CTEINFO_OCTETS later; every other header ends at
+ * its LENGTH octet. The CP field is the one the port refuses, so this
+ * is the header whose refusal is met once that octet is received.
+ *
+ * @param phy The PHY descriptor.
+ * @param hdr The header octets as the RADIO stored them.
+ * @return RSTX_NRF52_BLE_CTEINFO_OCTETS where the header refuses the
+ *         frame, otherwise 0.
+ */
+static inline uint16_t
+rstx_nrf52_phy_rx_header_ext_octets(const struct rstx_nrf52_phy *phy,
+				    const uint8_t *hdr)
+{
+	return rstx_nrf52_phy_rx_header_refused(phy, hdr) ?
+	       (uint16_t)RSTX_NRF52_BLE_CTEINFO_OCTETS : 0U;
 }
 
 /**
@@ -2006,6 +2063,51 @@ static inline uint16_t rstx_nrf52_phy_rx_octets_by_deadline(
 }
 
 /**
+ * @brief Whether a locked frame's PHY header was on air by its frame
+ *        deadline.
+ *
+ * Whether the PHY header of a locked frame, which states its length,
+ * had arrived whole by its frame deadline: the header's air from the
+ * ADDRESS capture, both placed where the part captures them
+ * (rstx_nrf52_phy_frame_deadline_captured), a header completing exactly
+ * at the deadline arriving within it, the interval being closed at its
+ * end, as rstx_nrf52_phy_rx_octets_by_deadline() counts an octet. A
+ * frame the deadline cuts short reports its length with
+ * ERROR_FRAME_TIMEOUT only where this holds, since only then was the
+ * length rule met before the deadline. A Bluetooth Header field whose
+ * CP field is set ends `ext_octets` later, behind its CTEInfo field
+ * (rstx_nrf52_phy_rx_header_ext_octets), and its refusal is met only
+ * once that octet is received. A frame_timeout of 0 sets no deadline.
+ *
+ * @param phy The PHY descriptor.
+ * @param w The receive window.
+ * @param t_address The ADDRESS capture, in radio ticks.
+ * @param frame_timeout The client's frame timeout, in ticks; 0 asks for no
+ *                      deadline.
+ * @param rx_offset The stored phyRxRmarkerOffset, in ticks.
+ * @param ext_octets Octets of the header past the LENGTH octet.
+ * @return True where the header had arrived by the deadline.
+ */
+static inline bool rstx_nrf52_phy_rx_header_by_deadline(
+	const struct rstx_nrf52_phy *phy, const struct rstx_nrf52_phy_window *w,
+	uint64_t t_address, uint64_t frame_timeout, uint32_t rx_offset,
+	uint16_t ext_octets)
+{
+	struct rstx_nrf52_ticks left;
+
+	if (frame_timeout == 0U) {
+		return true;
+	}
+	left = rstx_nrf52_deadline_remain(
+		rstx_nrf52_phy_frame_deadline_captured(w, frame_timeout,
+						       rx_offset),
+		t_address - w->origin);
+	return left.hi > 0U ||
+	       left.lo >= phy->hdr_air_ticks +
+			  (uint64_t)ext_octets * phy->octet_ticks;
+}
+
+/**
  * @brief RSDU positions below which a concluding reception's octets are the
  *        frame's own.
  *
@@ -2058,76 +2160,6 @@ static inline bool rstx_nrf52_phy_channel_parse(const struct rstx_nrf52_phy *phy
 		return false;
 	}
 	*channel = (uint16_t)value;
-	return true;
-}
-
-/**
- * @brief Split a Bluetooth access address into its BASE0 and PREFIX0 values.
- *
- * The Bluetooth access address as the RADIO holds it. At BALEN 3, the
- * base-address length the Bluetooth LE descriptor declares, the address
- * is the PREFIX0 octet and the top three octets of BASE0: the RADIO
- * sends the ADDRESS field least significant octet and bit first whatever
- * PCNF1.ENDIAN says, and truncates BASE0 from its least significant
- * octet (nRF52840 Product Specification, RADIO, Address configuration).
- * So AA[31:24] goes to PREFIX0 and AA[23:0] to the top of BASE0, which
- * is what puts bit 0 of the value first on air, and the same two
- * registers are the address a reception correlates on. Any 32-bit value
- * is a valid address, so the split refuses none.
- *
- * @param address The access address.
- * @param base0 Set to AA[23:0] in the register's top three octets.
- * @param prefix0 Set to AA[31:24].
- */
-static inline void rstx_nrf52_phy_ble_address_split(uint32_t address,
-						    uint32_t *base0,
-						    uint8_t *prefix0)
-{
-	*prefix0 = (uint8_t)(address >> 24); /* bare: shift 24 */
-	*base0 = address << 8; /* bare: shift 8 */
-}
-
-/**
- * @brief Join BASE0 and PREFIX0 into the access address they hold.
- *
- * The access address the two registers hold, the inverse of the split
- * above: the value the port serves as phyBleAccessAddress, which before
- * any write is the descriptor's own pair joined.
- *
- * @param base0 The BASE0 value.
- * @param prefix0 The PREFIX0 octet.
- * @return The 32-bit access address.
- */
-static inline uint32_t rstx_nrf52_phy_ble_address_join(uint32_t base0,
-						       uint8_t prefix0)
-{
-	return ((uint32_t)prefix0 << 24) | (base0 >> 8); /* bare: shift 24, shift 8 */
-}
-
-/** The largest value CRCINIT holds, its 24 bits. */
-#define RSTX_NRF52_CRCINIT_MAX 0xFFFFFFUL
-
-/**
- * @brief Parse a written phyBleCrcInit value.
- *
- * The CRCINIT value a written phyBleCrcInit presets: the 24-bit
- * register takes the value as written, and the one register presets
- * the checksum computed for a transmission and the one checked for a
- * reception. A value wider than the register returns false and leaves
- * `*crcinit` as it was, which the port turns into INVALID_VALUE with
- * no state change.
- *
- * @param value The value written.
- * @param crcinit Set to `value` where it is accepted.
- * @return False where `value` is wider than the 24-bit register.
- */
-static inline bool rstx_nrf52_phy_ble_crc_init_parse(uint32_t value,
-						     uint32_t *crcinit)
-{
-	if (value > RSTX_NRF52_CRCINIT_MAX) {
-		return false;
-	}
-	*crcinit = value;
 	return true;
 }
 
@@ -2254,6 +2286,32 @@ static inline void rstx_nrf52_phy_tune(const struct rstx_nrf52_phy *phy,
 }
 
 /**
+ * @brief The rmarker pair measured for this part and a PHY.
+ *
+ * The `phyRxRmarkerOffset` and `phyTxRmarkerOffset` the port starts a RAL
+ * instance bound to @p p at where its binding gives none: the pair
+ * measured on the part the image is built for. The nRF52832 has no IEEE
+ * 802.15.4 mode, so its only pair is the Bluetooth one.
+ *
+ * @param p        The PHY the instance is bound to.
+ * @param nrf52832 True on an nRF52832, false on an nRF52840.
+ * @param rx       Receives the receive offset, in radio ticks.
+ * @param tx       Receives the transmit offset, in radio ticks.
+ */
+static inline void rstx_nrf52_phy_rmarker_measured(
+	const struct rstx_nrf52_phy *p, bool nrf52832, uint32_t *rx,
+	uint32_t *tx)
+{
+	if (p->standard == RSTX_RAL_PHY_STANDARD_IEEE_802_15_4) {
+		*rx = RSTX_NRF52_IEEE_RMARKER_RX(nrf52832);
+		*tx = RSTX_NRF52_IEEE_RMARKER_TX(nrf52832);
+	} else {
+		*rx = RSTX_NRF52_BLE_RMARKER_RX(nrf52832);
+		*tx = RSTX_NRF52_BLE_RMARKER_TX(nrf52832);
+	}
+}
+
+/**
  * @brief The Bluetooth LE 1M PHY descriptor.
  *
  * The Bluetooth LE 1M PHY descriptor.
@@ -2267,7 +2325,8 @@ const struct rstx_nrf52_phy *rstx_nrf52_phy_ble(void);
  * @brief The IEEE 802.15.4 250K PHY descriptor.
  *
  * The IEEE 802.15.4 250K PHY descriptor; only on parts whose RADIO
- * has the mode (nRF52840/nRF52833, not nRF52832).
+ * has the mode (nRF52840/nRF52833, not nRF52832); the port itself
+ * builds for the nRF52840 and nRF52832 only.
  *
  * @return The descriptor, which lives for the life of the image.
  */

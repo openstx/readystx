@@ -113,9 +113,13 @@ struct rstx_core_entry {
 	bool submitted;	/**< Entry holds the one outstanding RAL command. @note internal
 	 */
 	/** The RAL took the slot's command, so it ran the slot on the grid
-	 *  it was armed on and the end of its interval stays there, through
-	 *  every move a synchronization or a Set makes, until the entry
+	 *  it was armed on, or the slot had run to completion when a
+	 *  synchronization or a Set moved the grid, and the end of its
+	 *  interval stays there, through every later move, until the entry
 	 *  retires, whether its action concluded before the move or after.
+	 *  On a start marker, its timeframe was before the current one at
+	 *  such a move: its interval's end stays the same way, and TREF does
+	 *  not refer to it again.
 	 *  @note internal */
 	bool off_grid;
 	/** The action is ready to submit: a reception from its acceptance,
@@ -140,8 +144,11 @@ struct rstx_core_entry {
 	bool refused;
 	/** The window of permitted skips accepted since the previous
 	 *  action, which this action is the next scheduled after: Core may
-	 *  sleep the radio across it and wakes it for this action. Cleared
-	 *  once the window has been slept or passed. @note internal */
+	 *  sleep the radio across it and wakes it for this action. On a
+	 *  timeframe start or a skip without the permission, the window
+	 *  pending when that gap was scheduled, held for the action
+	 *  scheduled next ahead of the windows after it. Cleared once the
+	 *  window has been slept or passed. @note internal */
 	bool has_sleep;
 	/** System instant the window begins at, as the slot grid's floor
 	 *  through TREF: the first permitted skip's slot start. Moved with
@@ -180,8 +187,8 @@ struct rstx_core_entry {
 	/**
 	 * Absolute radio instant at which the entry's TU interval ends:
 	 * the slot's own, or the timeframe's for a start marker. Moved
-	 * with the grid by a synchronization or a Set unless the RAL has
-	 * taken the slot's operation (`off_grid`), and by TREF's move at
+	 * with the grid by a synchronization or a Set unless it stays
+	 * where the entry ran (`off_grid`), and by TREF's move at
 	 * the pairing after a sleep while the entry is not submitted.
 	 * @note internal
 	 */
@@ -217,7 +224,8 @@ struct rstx_core_entry {
 	/**
 	 * A timeframe start marker's TREF in system time, expressed when
 	 * the timeframe was scheduled as TREF is and moved with the grid,
-	 * a synchronization's move included; what
+	 * a synchronization's move included, until the timeframe is before
+	 * the current one at a move (`off_grid`); what
 	 * `CORE_Tref_Get_Command` answers once that timeframe has begun.
 	 * Meaningless for a slot.
 	 * @note internal
@@ -274,9 +282,6 @@ struct rstx_core_entry {
 	 * @note internal
 	 */
 	uint16_t frame_control;
-	/** The RX slot's command gave `frame_control`: parameters were
-	 *  passed rather than NULL. @note internal */
-	bool rx_has_frame_control;
 	/** The `src_addr` an RX slot's command gave, valid iff
 	 *  `rx_has_src_addr`: the short source address its nonce takes where
 	 *  the frame carries none. @note internal */
@@ -367,23 +372,20 @@ struct rstx_core {
 	 *  targets by, a transmission's while `phyTxRmarkerOffset`
 	 *  is 0. @note internal */
 	uint32_t sched_lead;
-	/** phyTxRmarkerOffset as last read - at init, on each dispatch
-	 *  pass and where coreActionLead, coreDetectionInterval or
-	 *  coreRxRmarkerOffset is read (rstx_core_calibration_refresh) -
+	/** phyTxRmarkerOffset as last read - at init and on each
+	 *  dispatch pass (rstx_core_calibration_refresh) -
 	 *  in radio ticks: the RAL
 	 *  instance's own transmit calibration, by which a transmission
 	 *  starts earlier and its command must precede `tx_at` beyond
 	 *  `sched_lead`.
 	 *  @note internal */
 	uint32_t tx_rmarker;
-	/** phyDetectionInterval as last read - at init, on each dispatch
-	 *  pass and where coreDetectionInterval, coreActionLead or
-	 *  coreRxRmarkerOffset is read (rstx_core_calibration_refresh) - in radio
+	/** phyDetectionInterval as last read - at init and on each
+	 *  dispatch pass (rstx_core_calibration_refresh) - in radio
 	 *  ticks past `rx_max_at`. @note internal */
-	uint32_t rx_detect;
-	/** phyRxRmarkerOffset as last read - at init, on each dispatch
-	 *  pass and where coreRxRmarkerOffset, coreDetectionInterval or
-	 *  coreActionLead is read (rstx_core_calibration_refresh) - in
+	uint64_t rx_detect;
+	/** phyRxRmarkerOffset as last read - at init and on each
+	 *  dispatch pass (rstx_core_calibration_refresh) - in
 	 *  radio ticks, 0 where the RAL does not support it: how much
 	 *  later than the end on air of the frame it receives a
 	 *  reception may end. @note internal */
@@ -393,19 +395,8 @@ struct rstx_core {
 	 *  wake Core times itself is placed ahead of.
 	 *  @note internal */
 	uint32_t wakeup_ticks;
-	/** `coreOctetDuration`, in radio ticks per octet: the airtime the
-	 *  RAL's RAL_Time_Airtime_Command answered at init for a one-octet
-	 *  unprotected RSDU less the one it answered for an empty one, at
-	 *  which a frame's header, payload and MIC are reckoned to air.
-	 *  @note internal */
-	uint64_t octet_air;
-	/** `coreTrailerDuration`, in radio ticks: the airtime the RAL's
-	 *  RAL_Time_Airtime_Command answered at init for an empty
-	 *  unprotected RSDU - the FCS and what the PHY airs behind it.
-	 *  @note internal */
-	uint64_t trailer_air;
 	/** phyPrePtaDuration captured at init, in radio ticks: what the PHY
-	 *  airs ahead of the PTA, which the `coreTxOffset` floor covers.
+	 *  airs ahead of the PTA, which the initial `coreTxOffset` covers.
 	 *  @note internal */
 	uint32_t pre_pta_air;
 	/** `rsduMaxLength` captured at init: what bounds a CorePacket's
@@ -440,9 +431,26 @@ struct rstx_core {
 	 *  the last write ended other than SUCCESS.
 	 *  @note internal */
 	bool key_written;
+	/** The protection epoch rstx_core_security_epoch() answers: a value
+	 *  no Core instance has held before, taken at the instance's
+	 *  initialisation and again at each `coreSecurityEnabled` or
+	 *  `coreSecurityKey` write it accepts. @note internal */
+	uint64_t security_epoch;
 	/** Exact radio ticks per system tick; 0 = scale by
 	 *  frequencies. @note internal */
 	uint32_t rad_per_sys;
+	/** radioTimeFrequency divided by the greatest common divisor of it
+	 *  and SYSTEM_TIME_FREQUENCY, taken at init: the radio side of the
+	 *  nominal ratio in its lowest terms. The conversions rounded to the
+	 *  nearest tick on the frequency quotient - rstx_core_sys_to_rad(),
+	 *  rstx_core_rad_to_sys() and rstx_core_age_radio() - scale by it;
+	 *  the ones that round up or down, or carry a remainder from one
+	 *  conversion to the next, scale by the two frequencies.
+	 *  @note internal */
+	uint32_t ratio_rad;
+	/** SYSTEM_TIME_FREQUENCY divided by the same divisor: the system
+	 *  side of the nominal ratio in its lowest terms. @note internal */
+	uint32_t ratio_sys;
 
 	uint32_t tu_size;	/**< coreTuSize: radio ticks per TU. @note internal */
 	/** coreTxOffset: TU between a transmit slot's start and the PTA
@@ -456,14 +464,23 @@ struct rstx_core {
 
 	bool tref_valid;	/**< A TREF is established. @note internal */
 	/** The TREF the grid is placed from, in system time: the instant
-	 *  tref_radio names, expressed from a pair sampled when it was
-	 *  established or last advanced. It is the start of the most
+	 *  tref_radio names, expressed from the pair Core holds (`pair_valid`)
+	 *  when it was established or last advanced. It is the start of the most
 	 *  recently scheduled timeframe, or the TREF a Set or a
 	 *  synchronization established where none is scheduled; TREF
 	 *  refers to it once that timeframe begins, a running timeframe's
 	 *  start staying TREF until then (`rstx_core_tref_current`).
 	 *  @note internal */
 	rstx_system_instant_t tref_sys;
+	/** The part of a system tick by which TREF lies after `tref_sys`
+	 *  where TREF was last advanced at the nominal ratio without a pair,
+	 *  carried to the next such advance and added to every grid instant
+	 *  Core expresses in system time from TREF: in radio ticks where the
+	 *  binding declares an integer ratio, in units of 1/`radioTimeFrequency`
+	 *  of a system tick on the frequency quotient; 0 where TREF was
+	 *  expressed from a pair or placed by a Set or a synchronization.
+	 *  @note internal */
+	uint64_t tref_sys_frac;
 	/** The same TREF in radio time, which every slot of the most
 	 *  recently scheduled timeframe is placed from. @note internal */
 	rstx_ral_instant_t tref_radio;
@@ -474,6 +491,12 @@ struct rstx_core {
 	 *  timeframe is ACTIVE is its end's question (`tf_span_ticks`).
 	 *  Cleared only by initialising Core. @note internal */
 	bool tf_open;
+	/** The most recently scheduled timeframe was no longer active when
+	 *  a `CORE_Tref_Set_Command` succeeded, so it stays ended although
+	 *  the TREF that Set established moves its interval. Raised by
+	 *  `rstx_core_tref_set`, cleared by the next timeframe accepted.
+	 *  @note internal */
+	bool tf_ended;
 	/**
 	 * Counts timeframe transitions modulo 2^32, so a schedule entry
 	 * can say which timeframe's grid it was placed on. Compared for
@@ -495,9 +518,8 @@ struct rstx_core {
 	 * across a later timeframe advances an adopted counter by.
 	 * Thirty-two bits, advancing modulo 2^32, the width of the `TFC`
 	 * field and of the nonce's counter octets. Before Core schedules a
-	 * timeframe it is the TFC the first takes; `coreTimeframeCounter` and
-	 * rstx_core_timeframe_counter() answer one above it once a
-	 * timeframe is scheduled, and a Set of `coreTimeframeCounter`, taken
+	 * timeframe it is the TFC the first takes; `coreTimeframeCounter`
+	 * answers one above it once a timeframe is scheduled, and a Set of `coreTimeframeCounter`, taken
 	 * only before the first timeframe is scheduled, stores the value
 	 * written.
 	 * @note internal
@@ -528,8 +550,8 @@ struct rstx_core {
 	 * reference was last confirmed is added on top per action.
 	 * Initialised from `CONFIG_READYSTX_CORE_RX_GUARD_TICKS` and
 	 * clamped to the quarter of the bound port's counter a Set is
-	 * bounded by, which at the 64-bit counter both shipped ports
-	 * declare is 2^62.
+	 * bounded by, which at the 32-bit counter the nRF52 port declares
+	 * is 2^30.
 	 * @note internal
 	 */
 	uint64_t rx_guard;
@@ -574,16 +596,28 @@ struct rstx_core {
 	 *  cancelled, which is a skip, may still be ahead:
 	 *  `last_skip_end_sys` and `last_skip_end_radio` hold the end of the
 	 *  latest one, the instant until which the Configuration Service's
-	 *  freeze holds for skips. Moved with the grid by a new TREF and
-	 *  with TREF's radio time at a pairing.
+	 *  freeze holds for skips, the remainder of a slot whose operation
+	 *  the RAL took apart. Moved with the grid by a new TREF and with
+	 *  TREF's radio time at a pairing.
 	 *  @note internal */
 	bool skip_pending;
 	/** End of the latest skip, in system time. @note internal */
 	rstx_system_instant_t last_skip_end_sys;
 	/** The same instant in radio time. @note internal */
 	rstx_ral_instant_t last_skip_end_radio;
-	/** A window of permitted skips waits for the next action to be
-	 *  scheduled, which it is attached to. @note internal */
+	/** The remainder of a cancelled slot whose operation the RAL took
+	 *  may still be ahead: `remainder_end_sys` and
+	 *  `remainder_end_radio` hold the end of the latest one, which is
+	 *  where the slot the RAL was given ends. Not moved by a new TREF,
+	 *  and moved with TREF's radio time at a pairing.
+	 *  @note internal */
+	bool remainder_pending;
+	/** End of the latest such remainder, in system time. @note internal */
+	rstx_system_instant_t remainder_end_sys;
+	/** The same instant in radio time. @note internal */
+	rstx_ral_instant_t remainder_end_radio;
+	/** A window of permitted skips waits for the next action or gap
+	 *  to be scheduled, which it is attached to. @note internal */
 	bool sleep_pending;
 	rstx_system_instant_t sleep_s_sys;	/**< Pending window's start. @note internal */
 	rstx_ral_instant_t sleep_s_radio;	/**< Pending window's start in radio time. @note internal */
@@ -636,15 +670,30 @@ struct rstx_core {
 	 *  @note internal */
 	bool tref_paired;
 	/** `pair_sys` and `pair_anchor` hold the correspondence of the
-	 *  most recent pair Core read while the RAL was not in `SLEEP`: the
-	 *  system instant of the pair and the radio instant that system tick
-	 *  began at by that pair. A `CORE_Tref_Set_Command` or
+	 *  pair Core read last while the RAL was not in `SLEEP` - at the
+	 *  wake's capture, a synchronization or a `CORE_Tref_Set_Command`,
+	 *  which pair TREF: the system
+	 *  instant of the pair and
+	 *  the radio instant that system tick began at by that pair, the
+	 *  pair Core holds. A `CORE_Tref_Set_Command` or
 	 *  `CORE_Tref_Sync_Command` issued while the RAL is in `SLEEP` places
 	 *  TREF through it, until the pairing after the wake captures TREF's
-	 *  radio time again. @note internal */
+	 *  radio time again; the accept of a timeframe expresses TREF's
+	 *  system time through it, and the capture after the next sleep
+	 *  takes TREF's system time as it extrapolates it at the nominal
+	 *  ratio, so the captures' pairs are each other's references and
+	 *  where each reading lies in its tick cancels from capture to
+	 *  capture. @note internal */
 	bool pair_valid;
 	rstx_system_instant_t pair_sys;	/**< See `pair_valid`. @note internal */
 	rstx_ral_instant_t pair_anchor;	/**< See `pair_valid`. @note internal */
+	/** The part of a radio tick, in units of 1/`system_time_freq_hz` of
+	 *  one, by which TREF's radio time as stored lies before the instant
+	 *  the most recent capture's conversion gives on the frequency
+	 *  quotient, which the next capture takes up so roundings do not
+	 *  sum; 0 after a Set or a synchronization places TREF. @note internal
+	 */
+	int64_t pairing_rem;
 
 	/** The instant the grid instants an intake asks about are compared
 	 *  with: system time, and where the RAL is not in `SLEEP` the radio
@@ -662,6 +711,12 @@ struct rstx_core {
 	bool ral_busy;	/**< At most one RAL command outstanding. @note internal
 	 */
 	bool in_dispatch;	/**< Dispatch loop re-entrancy guard. @note internal */
+	/** The instance's initialisation failed after it was cleared, so
+	 *  it processes no command: each returns -EIO with no end event
+	 *  and nothing issued to the RAL, and an event the RAL or the
+	 *  binding's alarm still delivers to it is dropped. Cleared by the
+	 *  next initialisation. @note internal */
+	bool init_failed;
 
 #ifdef CONFIG_READYSTX_CORE_DISPATCH_DIAG
 	/**
@@ -711,8 +766,7 @@ struct rstx_core {
 	 *  nonce holds it; valid iff `seed_used`. @note internal */
 	uint32_t seed_tfc;
 	/** The TUC of the previous frame Core used its seed for, as the
-	 *  nonce holds it, modulo `RSTX_CORE_TUC_LIMIT`; valid iff
-	 *  `seed_used`. @note internal */
+	 *  nonce holds it; valid iff `seed_used`. @note internal */
 	uint32_t seed_tuc;
 	/** The nonce of the protected operation Core has submitted, which
 	 *  its `nonce` parameter references: a transmission's built from the

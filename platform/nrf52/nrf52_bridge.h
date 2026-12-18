@@ -24,11 +24,16 @@
  * read when the interval closes is arithmetic and not estimation.
  *
  * The same header carries the other half of the radio clock's
- * arithmetic: the TIMER counts 32 bits and the port declares a 64-bit
- * counter (`radioTimeCounterWidth` = 64), so every reading is extended
- * in software by the wraps the TIMER has made since the previous one.
- * Radio time is that extended count plus the offset the bridge
- * maintains, and every quantity below is 64 bits wide.
+ * arithmetic. The port declares the TIMER's own 32 bits
+ * (`radioTimeCounterWidth` = 32): the radio time it serves is the
+ * TIMER's count plus the offset the bridge maintains, modulo 2^32, and
+ * no extension stands between the TIMER and the value served. Inside
+ * the port a reception's instants are measured on the TIMER's count
+ * extended by its wraps, so a window or a deadline half a period or
+ * more ahead keeps its distance; an instant the RAL hands the port is
+ * placed on that count by its signed 32-bit difference from a reading
+ * (rstx_nrf52_radio_place), and a value the port serves is that
+ * count's low 32 bits (rstx_nrf52_radio_serve).
  *
  * This header is that arithmetic and nothing else - no HAL, no
  * registers, no Zephyr - so a host test can compile it where no radio
@@ -59,6 +64,49 @@ extern "C" {
 #define RSTX_NRF52_BRIDGE_NUM 15625u
 /** Denominator of the radio ticks per always-on counter tick. */
 #define RSTX_NRF52_BRIDGE_DEN 32u
+
+/**
+ * The width in bits of the radio counter the port serves: the TIMER's
+ * own, so radio time is read off the TIMER raw.
+ */
+#define RSTX_NRF52_RADIO_BITS 32u
+
+/**
+ * @brief The radio instant a reading of the port's count serves.
+ *
+ * The count's low 32 bits, which are the TIMER's count plus the bridge's
+ * offset modulo 2^32 whatever the extension above them holds.
+ *
+ * @param t A reading of the port's count.
+ * @return @p t modulo 2^RSTX_NRF52_RADIO_BITS.
+ */
+static inline uint64_t rstx_nrf52_radio_serve(uint64_t t)
+{
+	return (uint32_t)t;
+}
+
+/**
+ * @brief Place a served radio instant on the port's count.
+ *
+ * An instant of the counter the port serves, placed on the port's own
+ * count at its signed 32-bit difference from the reading `now`: one less
+ * than half the counter's period ahead of the reading lies ahead of it,
+ * and one less than half a period behind lies behind it, whatever wraps
+ * of the TIMER the extension has counted. Every instant the RAL hands
+ * the port - a transmission's `tx_at`, a reception's `rx_min_at` - lies
+ * inside that range of the reading the arm takes, since the RAL admits
+ * it at most half a period ahead of the counter.
+ *
+ * @param now A reading of the port's count.
+ * @param instant The served instant; its low 32 bits are read.
+ * @return The value of the port's count nearest @p now whose low 32 bits are
+ *         @p instant's.
+ */
+static inline uint64_t rstx_nrf52_radio_place(uint64_t now, uint64_t instant)
+{
+	return now + (uint64_t)(int64_t)(int32_t)((uint32_t)instant -
+						  (uint32_t)now);
+}
 
 /**
  * @brief Extend a reading of the TIMER to 64 bits.
@@ -122,10 +170,9 @@ static inline uint64_t rstx_nrf52_bridge_extend_back(uint64_t now,
  * judges no distance from its own earlier sample. Both are raw 32-bit
  * TIMER values and the difference is signed over them, which orders any
  * target the arm writes, since it writes only targets within half the
- * TIMER's period of the counter on either side: one further ahead is
- * deferred and one further behind refused before the write, which is the
- * range of the compare's 32 bits and not a judgement of the target's
- * distance.
+ * TIMER's period of the counter on either side: one further from it is
+ * refused before the write, which is the range of the compare's 32 bits
+ * and not a judgement of the target's distance.
  *
  * @param raw_target The raw 32-bit target written.
  * @param raw_after The raw 32-bit counter read after the write.
@@ -140,27 +187,14 @@ static inline bool rstx_nrf52_timer_compare_ahead(uint32_t raw_target,
 }
 
 /**
- * The furthest a schedule target may lie ahead of the counter, or behind
- * it, and be written to the compare: half the TIMER's period (2^31 ticks,
- * 134 s at 16 MHz), where the signed difference over the compare's 32
- * bits stops ordering the two. The arm defers a target further ahead and
- * refuses one further behind.
+ * The distance from the counter, ahead or behind, at which a schedule
+ * target stops being written to the compare: half the TIMER's period
+ * (2^31 ticks, 134 s at 16 MHz), where the signed difference over the
+ * compare's 32 bits stops ordering the two. The arm writes a target only
+ * strictly less than this from its reading on either side and refuses
+ * one this far or further, and the RAL accepts none this far ahead.
  */
 #define RSTX_NRF52_TIMER_ARM_RANGE_TICKS ((int64_t)1 << 31)
-
-/**
- * How far ahead of the counter a deferred target must still lie for the
- * periodic reading to write it: 2^16 ticks, 4.1 ms at 16 MHz. The reading
- * finds a deferred target at least a quarter of the TIMER's period ahead
- * (RSTX_TIMER_EPOCH_US in nrf52_timer.c), so one this close is a kernel
- * timer delayed some 67 s, and the margin is three orders of magnitude
- * longer than the path from the reading to the compare write. A target
- * inside it is not written, so the write's own checks never meet a
- * target the counter is reaching, and the start route the reading
- * enables behind a write that holds cannot miss a compare that fired
- * before it.
- */
-#define RSTX_NRF52_TIMER_DEFERRED_MARGIN_TICKS ((int64_t)1 << 16)
 
 /**
  * @brief Whether the counter has reached a compare target.
@@ -300,39 +334,6 @@ static inline bool rstx_nrf52_deadline_writable(struct rstx_nrf52_ticks remain)
 	       remain.lo < (uint64_t)RSTX_NRF52_TIMER_ARM_RANGE_TICKS;
 }
 
-/** What the periodic reading does with a target the arm deferred. */
-enum rstx_nrf52_deferral {
-	/** Still beyond the arm range: the parked compare is moved on. */
-	RSTX_NRF52_DEFERRAL_WAIT = 0,
-	/** In range and ahead by more than the margin: written. */
-	RSTX_NRF52_DEFERRAL_ARM,
-	/** Due, past, or within the margin: no compare will start the
-	 * operation, and the port concludes it unstarted. */
-	RSTX_NRF52_DEFERRAL_DUE,
-};
-
-/**
- * @brief The periodic reading's decision for a deferred target.
- *
- * The periodic reading's decision for a deferred target `ahead` ticks
- * from the counter, in radio time.
- *
- * @param ahead The ticks the target lies ahead of the counter, in radio time.
- * @return RSTX_NRF52_DEFERRAL_WAIT, RSTX_NRF52_DEFERRAL_ARM or
- *         RSTX_NRF52_DEFERRAL_DUE.
- */
-static inline enum rstx_nrf52_deferral rstx_nrf52_timer_deferral(
-	int64_t ahead)
-{
-	if (ahead >= RSTX_NRF52_TIMER_ARM_RANGE_TICKS) {
-		return RSTX_NRF52_DEFERRAL_WAIT;
-	}
-	if (ahead > RSTX_NRF52_TIMER_DEFERRED_MARGIN_TICKS) {
-		return RSTX_NRF52_DEFERRAL_ARM;
-	}
-	return RSTX_NRF52_DEFERRAL_DUE;
-}
-
 /** State of one bridged interval. Zeroed at port init; `open` is what
  * says whether radio time is currently served from the TIMER (false)
  * or from the always-on counter (true). */
@@ -344,17 +345,10 @@ struct rstx_nrf52_bridge {
 	uint64_t pin_time;
 	/** Remainder of the last division, in 1/RSTX_NRF52_BRIDGE_DEN
 	 * radio ticks, carried into the next interval. Dropping it costs
-	 * under one tick per interval, and how fast that accumulates
-	 * depends on the interval LENGTH rather than on the mechanism -
-	 * over the 1245 and 1246 always-on ticks the tree's terms give the
-	 * shipped duty cycle's 1280 TU off phase, whose remainders are 5 and
-	 * 14 thirty-seconds of a radio tick, it walks a node out of its own
-	 * 50 us receive guard in about 2700 intervals, under three minutes
-	 * at one per 2048 TU timeframe, and at 1246 alone in about 1800,
-	 * under two minutes; the 1243 and 1244 an nRF52840 pair measured
-	 * walk it out sooner. That is the exact silent failure the
-	 * bridge exists to prevent, arrived at by arithmetic instead of by
-	 * silicon. */
+	 * under one tick per interval, cumulatively, in the radio time the
+	 * port serves after every sleep: Core pairs TREF with radio time
+	 * again after every wake, so its grid does not carry it, and the
+	 * carry is what keeps this port's own continuity across sleeps. */
 	uint32_t frac;
 	/** The radio time the TIMER path had already published when the
 	 * interval opened. The pin's instant is a little earlier than
@@ -491,7 +485,7 @@ static inline uint64_t rstx_nrf52_rtc_tick(uint64_t read, uint32_t counter,
 /**
  * @brief Whether one radio instant is behind another.
  *
- * Wraparound-safe "a is behind b" over the 64-bit counter: every
+ * Wraparound-safe "a is behind b" over the port's 64-bit count: every
  * comparison of two radio instants in this port is a signed difference,
  * never a magnitude test.
  *
@@ -521,9 +515,9 @@ static inline bool rstx_nrf52_bridge_behind(uint64_t a, uint64_t b)
  * products are a remainder below 32 times the numerator and a quotient
  * times the numerator that is a part of the result: nothing leaves 64
  * bits unless the span itself does, which holds the bridge exact over
- * every interval shorter than half the counter's wrap. One product of
- * `lf` and the numerator would leave 64 bits past 2^59 radio ticks of
- * interval.
+ * every interval shorter than half the wrap of the port's 64-bit count.
+ * One product of `lf` and the numerator would leave 64 bits past 2^59
+ * radio ticks of interval.
  *
  * @param lf The span, in low-frequency ticks.
  * @param frac_in The carried remainder, in 1/RSTX_NRF52_BRIDGE_DEN radio ticks.
@@ -542,33 +536,6 @@ static inline uint64_t rstx_nrf52_bridge_span(uint64_t lf, uint32_t frac_in,
 	}
 	return lf / RSTX_NRF52_BRIDGE_DEN * RSTX_NRF52_BRIDGE_NUM +
 	       part / RSTX_NRF52_BRIDGE_DEN;
-}
-
-/**
- * @brief Whether radio time may have missed a TIMER wrap between two checks.
- *
- * Whether radio time may have lost a whole TIMER period between two
- * checks of it against the always-on counter, `radio` radio ticks and
- * `lf` low-frequency ticks apart, the TIMER running at both: the
- * always-on counter's span, converted, exceeds the radio span by half the
- * TIMER's period or more. An extension that misses a wrap leaves radio
- * time a whole period short, while the two crystals' tolerances part the
- * spans by under half a period over any span shorter than half the
- * period over their relative drift, days at the parts' tolerances. A
- * radio span AHEAD of the always-on one - the nRF52832's system clock
- * stopping across a debugger halt the TIMER counts - is never a loss.
- *
- * @param radio The radio time elapsed between the checks, in radio ticks.
- * @param lf The always-on counter's ticks elapsed between them.
- * @return True where the always-on span leads the radio span by half the
- *         TIMER's period or more.
- */
-static inline bool rstx_nrf52_timer_wrap_missed(uint64_t radio, uint64_t lf)
-{
-	uint64_t sys = rstx_nrf52_bridge_span(lf, 0U, NULL);
-
-	return sys >= radio &&
-	       sys - radio >= (uint64_t)RSTX_NRF52_TIMER_ARM_RANGE_TICKS;
 }
 
 /**
@@ -629,9 +596,10 @@ rstx_nrf52_bridge_serve(const struct rstx_nrf52_bridge *b, uint64_t lf_now)
  * on. Returns the offset to add to every subsequent extended TIMER
  * read, and carries the division's remainder into the next interval.
  *
- * The offset is a plain 64-bit difference and wraps with the counter,
- * which is the whole of the wraparound handling: radio time is 64 bits
- * and every comparison against it is already wraparound-safe.
+ * The offset is a plain 64-bit difference on the port's count, which
+ * is the whole of the wraparound handling: every comparison on that
+ * count is already wraparound-safe, and the counter served is its low
+ * 32 bits, so the offset it carries is this one modulo 2^32.
  *
  * @param b The bridge.
  * @param lf The low-frequency tick the closing pin captured at.

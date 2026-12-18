@@ -80,8 +80,19 @@ zephyr_library_sources(${RSTX_ROOT}/api/readystx_app.c)
 if(CONFIG_READYSTX_NRF52_PHY_IEEE_REQUESTED AND NOT CONFIG_READYSTX_NRF52_PHY_IEEE)
   message(FATAL_ERROR
     "readystx: the IEEE 802.15.4 PHY was requested (snippet rstx-phy-ieee) "
-    "but this SoC's RADIO does not have the mode. It exists on nRF52840 and "
-    "nRF52833; nRF52832 is Bluetooth-only.")
+    "but this SoC's RADIO does not have the mode. Of the parts the port "
+    "builds for, only the nRF52840 has it; the nRF52832 is Bluetooth-only.")
+endif()
+
+# The nRF52 port builds for the parts its timing figures are measured
+# on - the issue path, the calibrations and, on the nRF52832, the
+# detection interval's late-band cut among them - so another part of
+# the family - the nRF52833, whose RADIO has both PHYs, among them - is
+# refused here rather than at the port's own compile.
+if(CONFIG_READYSTX_PLATFORM_NRF52 AND NOT (CONFIG_SOC_NRF52840 OR CONFIG_SOC_NRF52832))
+  message(FATAL_ERROR
+    "readystx: the nRF52 port is built for nRF52840 and nRF52832, the parts "
+    "its timing figures are measured on; this SoC is neither.")
 endif()
 
 if(CONFIG_READYSTX_PLATFORM_NRF52)

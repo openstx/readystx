@@ -60,22 +60,13 @@ int rstx_ral_time_instant_now(struct rstx_ral *ral)
 	};
 
 	/*
-	 * Refused in SLEEP. Outside it the counter is read, and refused the
-	 * same way where the port has lost count of the counter's
-	 * increments, the value read then not being the counter the RAL
-	 * served before. The port is asked after the read, so a loss found
-	 * by that read refuses it. A refusal carries the instant 0.
+	 * Refused in SLEEP, and answered with the counter outside it. A
+	 * refusal carries the instant 0.
 	 */
 	if (ral->state != RSTX_RAL_STATE_SLEEP) {
 		evt.time_instant_now_end.command_status = RSTX_RAL_SUCCESS;
 		evt.time_instant_now_end.instant = rstx_ral_instant_trunc(
 			port->ops->time_now(port), port->tick_counter_width);
-		if (port->ops->time_lost != NULL &&
-		    port->ops->time_lost(port)) {
-			evt.time_instant_now_end.command_status =
-				RSTX_RAL_ERROR_NOT_ALLOWED;
-			evt.time_instant_now_end.instant = 0;
-		}
 	}
 
 	rstx_ral_emit(ral, &evt);

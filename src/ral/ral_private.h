@@ -102,7 +102,12 @@ static inline bool rstx_ral_has_active(const struct rstx_ral *ral)
  * is the one quantity that still measures the buffer, for the questions
  * that are about the buffer's end - whether an RSDU fits behind the
  * reference, and which octets of a range lie inside `buffer_data` at
- * all.
+ * all. It holds only for a buffer whose `buffer_size` does not end
+ * before the reference (rstx_ral_rsdu_past_buffer()), which the two
+ * schedule intakes judge before reading it; a reader after an intake
+ * reads it of the operation's record (`tx_packet`, `rx_packet`), since
+ * the client may write the field afterwards, below the reference
+ * included.
  *
  * @param pb The PacketBuffer.
  * @return The room an RSDU has in its buffer.
@@ -110,6 +115,24 @@ static inline bool rstx_ral_has_active(const struct rstx_ral *ral)
 static inline uint16_t rstx_ral_rsdu_room(const struct rstx_ral_packet_buffer *pb)
 {
 	return (uint16_t)(pb->buffer_size - (uint16_t)(pb->rsdu - pb->buffer_data));
+}
+
+/**
+ * @brief Whether `buffer_size` ends before the `rsdu` reference.
+ *
+ * Whether the client has written `buffer_size` below the offset of the
+ * `rsdu` reference into `buffer_data`: `buffer_size` less that offset is
+ * then below zero, so every RSDU and tailroom exceeds it and the
+ * schedule commands' buffer bounds reject the command, an empty RSDU
+ * included, before their intake reads rstx_ral_rsdu_room(), which counts
+ * from the reference and so holds only for a buffer this is false of.
+ *
+ * @param pb The PacketBuffer.
+ * @return True where `buffer_size` ends before the `rsdu` reference.
+ */
+static inline bool rstx_ral_rsdu_past_buffer(const struct rstx_ral_packet_buffer *pb)
+{
+	return pb->buffer_size < (uint16_t)(pb->rsdu - pb->buffer_data);
 }
 
 /**
@@ -161,16 +184,15 @@ static inline bool rstx_ral_region_span(uint32_t from, uint32_t to,
  * (ral-buffer-manager-service.md "RSDU Partitioning and Region
  * Addressing"), and each region begins where the ones before it end -
  * which is region order and, on both of this tree's PHYs, on-air order
- * too. The regions are the partition `Buffer_Configure_Regions`
+ * too. The boundaries are the two sizes `Buffer_Configure_Regions`
  * declared, whatever a client or a reception has written into the
- * `PacketBuffer`'s fields since: the two declared sizes fix the
- * boundaries, and the regions end at the lower of the declared
- * `rsdu_length` and the one the field holds, a boundary past that end
- * lying at it. So a field written longer than the declaration
- * adds its extra octets to no region - they are addressed absolutely,
- * and the protection the declaration gives no region is named by none -
- * and one written shorter, or the frame a reception delivered, ends the
- * regions with the RSDU. The data commit translates its target
+ * size fields since, and the regions end at the `PacketBuffer`'s
+ * `rsdu_length`, which fixes the end of the third region, a boundary
+ * past it lying at it. So a field written longer than the declaration
+ * lengthens the third region - whether the frame is protected is read
+ * from the declaration, not from the regions - and one written shorter,
+ * or the frame a reception delivered, ends the regions with the RSDU,
+ * which they always cover whole. The data commit translates its target
  * through the same regions as both range commands do, over the record
  * its transmission's intake took, and the range commands hand it the
  * record an active reception into the buffer took of the partition it
@@ -188,8 +210,7 @@ static inline bool rstx_ral_region_at(const struct rstx_ral *ral,
 				      enum rstx_ral_buffer_region addressing_mode,
 				      uint16_t *base, uint16_t *len)
 {
-	const uint16_t end = pb->rsdu_length < pb->partition_rsdu_len ?
-		pb->rsdu_length : pb->partition_rsdu_len;
+	const uint16_t end = pb->rsdu_length;
 	const uint32_t unsecured = pb->partition_unsecured_size;
 	const uint32_t clear = unsecured + pb->partition_authenticated_size;
 
@@ -340,10 +361,11 @@ static inline uint16_t rstx_ral_mic_size(const struct rstx_ral *ral)
  * 16 octets for the MIC - the largest `micSize` rather than the current
  * one, so a buffer a caller sized by the attribute stays wide enough
  * across a `micSize` write, and counted by the image rather than by an
- * arming that has not happened yet. The FCS is not in it, `rsdu_length`
- * counting it. One number for the three places that read it - the
- * attribute, the `Buffer_Create` floor and the Configure_Regions fit -
- * so a buffer a caller sized by the attribute is one the other two
+ * arming that has not happened yet. The FCS is not in `rsdu_length`;
+ * what the radio writes behind the RSDU where the FCS stands is in the
+ * port's own tailroom. One number for the three places that read it -
+ * the attribute, the `Buffer_Create` floor and the Configure_Regions
+ * fit - so a buffer a caller sized by the attribute is one the other two
  * accept.
  *
  * @param ral The RAL instance.
@@ -493,15 +515,5 @@ enum rstx_ral_rx_reveal rstx_ral_crypto_rx_reveal(struct rstx_ral *ral,
  */
 void rstx_ral_crypto_rx_erase(struct rstx_ral *ral,
 			      struct rstx_ral_packet_buffer *pb);
-/**
- * @brief Leave no key installed and no copy of one held.
- *
- * ral_crypto.c: set every copy of a key the bound cipher backend holds
- * to zero and leave no key installed, so an instance starts with none.
- * A no-op where no cipher is bound.
- *
- * @param ral The RAL instance.
- */
-void rstx_ral_crypto_reset_key(struct rstx_ral *ral);
 
 #endif /* READYSTX_SRC_RAL_PRIVATE_H_ */

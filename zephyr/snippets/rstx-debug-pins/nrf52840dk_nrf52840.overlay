@@ -16,10 +16,11 @@
  * receive as well.
  *
  * BCMATCH is deliberately not given a pin here: with four channels it
- * shares txen, which is idle on every receive - and BCMATCH is idle on
- * every transmit, which is the port's doing rather than the radio's,
- * since the bit counter runs on every operation and what keeps it from
- * matching is a parked compare.
+ * shares txen, which no receive fires. A transmit matches the bit
+ * counter only where it misses an octet's commit deadline, and then
+ * toggles the pin a second time; the bit counter runs on every
+ * operation, and the port parks its compare where no index is armed and
+ * no commit deadline is watched.
  *
  * Copyright (c) 2026 OpenSTX Foundation
  *

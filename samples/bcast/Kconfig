@@ -101,17 +101,16 @@ config READYSTX_SAMPLE_TX_POWER
 config READYSTX_SAMPLE_TRACE
 	bool "Emit a per-slot trace of every timeframe"
 	default n
+	depends on READYSTX_BCAST_DIAG
 	select BASE64
 	help
 	  Adds a machine-readable channel: what this node
 	  did with every slot of every timeframe, as base64 blocks on
 	  `trc` lines. The human-readable lines are unchanged and still
 	  say everything they said, so a console stays readable.
-	  The option sets neither the longer callback time its blocks
-	  take nor the larger log buffer they need: an image that sets
-	  it also sets READYSTX_SAMPLE_CALLBACK_NS to 168188 and
-	  CONFIG_LOG_BUFFER_SIZE to 4096, as trace.conf beside this file
-	  does. samples/bcast/viewer/ draws the blocks.
+	  The option does not set the larger log buffer its blocks
+	  need: an image that sets it also sets CONFIG_LOG_BUFFER_SIZE to
+	  4096, as trace.conf beside this file does. samples/bcast/viewer/ draws the blocks.
 
 	  It answers what the counters cannot. They say a node received;
 	  this says in WHICH slot, so a flood's propagation is visible
@@ -148,8 +147,7 @@ config READYSTX_SAMPLE_TRACE_BYTES
 	  workqueue stack, which the sample sizes for the default whether
 	  or not the trace is on: SYSTEM_WORKQUEUE_STACK_SIZE in prj.conf,
 	  3072 octets on either PHY, with a traced image setting
-	  a 4096-octet CONFIG_LOG_BUFFER_SIZE and a
-	  READYSTX_SAMPLE_CALLBACK_NS of 168188 beside it. A larger block needs a larger stack with
+	  a 4096-octet CONFIG_LOG_BUFFER_SIZE beside it. A larger block needs a larger stack with
 	  it, and getting that wrong is an MPU fault rather than a
 	  truncated line.
 
@@ -164,7 +162,7 @@ config READYSTX_SAMPLE_TESTBED
 	  less, not more.
 
 	  Only the repetition is thrown away. Every state change - the
-	  first synchronization, a rescan, a stall - still emits its
+	  first synchronization, a rescan, an early termination - still emits its
 	  line as it happens, and the periodic line carries cumulative
 	  counters, so a dropped one costs nothing that the next one
 	  does not carry.
@@ -319,7 +317,7 @@ config READYSTX_SAMPLE_HOP_CHANNELS
 	  channel the bound PHY does not have. The radio refuses that
 	  channel at each action Core selects it for, and a run of such
 	  refusals made ahead of the clock fills the Core schedule until
-	  the clock passes them, so the node can stall rather than hop
+	  the clock passes them, so the node can end its run early rather than hop
 	  over the members that remain - which the build reports instead
 	  of a console. The plan is read from the port's own definition
 	  (platform/nrf52/nrf52_phy.h) by this sample's CMakeLists.txt.
@@ -372,7 +370,7 @@ config READYSTX_SAMPLE_SLOT_TU
 	int "Action slot in TU, the network's (BCAST_ACTION_DURATION)"
 	default 128 if READYSTX_NRF52_PHY_IEEE
 	default 64
-	range 0 65535
+	range 1 65535
 	help
 	  The protocol's action slot, written to the configuration's
 	  action_slot_tu before the start. It is a NETWORK parameter:
@@ -383,44 +381,38 @@ config READYSTX_SAMPLE_SLOT_TU
 	  and it changes only for the whole network at once.
 
 	  64 TU on Bluetooth LE and 128 TU on IEEE 802.15.4, at the
-	  timeframes above: a fixed ceiling, the same on every node and
-	  port, above the least slot any image this tree ships holds. The
-	  start still holds the slot to that node's own floor and refuses
-	  it short of it, so an image that cannot hold the slot says so
-	  at its start.
+	  timeframes above: one value on every node and port, which holds
+	  every shipped image's frames past READYSTX_SAMPLE_TX_OFFSET_TU.
+	  The protocol checks no slot against its frames: a slot too short
+	  shows as failed transmissions and receptions, not as a refused
+	  start.
 
-	  Zero leaves the slot to the start, which derives the least that
-	  holds the node's own floor: a tighter network with no other
-	  ports in it, whose nodes are all built alike, since a derived
-	  slot is one network-wide value only where every node derives it
-	  from the same figures.
-
-config READYSTX_SAMPLE_CALLBACK_NS
-	int "The longest this sample's callbacks take inside an end event, in ns"
-	default 47495
-	range 0 2147483647
+config READYSTX_SAMPLE_TX_OFFSET_TU
+	int "coreTxOffset in TU, the network's (BCAST_TX_OFFSET)"
+	default 14 if READYSTX_SAMPLE_DUTY && READYSTX_NRF52_PHY_IEEE
+	default 7 if READYSTX_SAMPLE_DUTY
+	default 11 if READYSTX_NRF52_PHY_IEEE
+	default 5
+	range 1 65535
 	help
-	  The protocol's callback_ns, its BCAST_ORCHESTRATION_TIME: what
-	  this application declares its callbacks take inside the Core end
-	  events the protocol delivers, which the protocol's start holds
-	  every action slot to beside its own handling time and Core's
-	  coreActionLead. An application bounds what it owns, so the
-	  figure is this sample's and not the protocol's.
+	  The interval from the start of each action slot to the expected
+	  PTA of its frame, written to the configuration's tx_offset_tu
+	  before the start, which writes it to coreTxOffset. It is a
+	  NETWORK parameter: no frame carries it, and a node running
+	  another one places its receive windows around another instant
+	  than the one the network's frames are on air at, so EVERY node of
+	  a network carries the same value whatever part, port, protection
+	  or build it is, and it changes only for the whole network at
+	  once.
 
-	  The default is the deepest measured duration of the report line
-	  the notification callback logs on a timeframe's first reception
-	  or beacon, 41.3 us on the nRF52840 at the shipped log level, and
-	  15 per cent more; the timesync node's notification also hands
-	  down the next payload, a copy of a few octets the figure was not
-	  measured with. An image with the per-slot trace declares its own,
-	  168188 ns: the callbacks of one end event, the record callback
-	  flushing a block among them, 146.25 us at their deepest as
-	  measured, and 15 per cent more.
-
-	  The start holds the network's action slot (READYSTX_SAMPLE_SLOT_TU)
-	  to this node's floor with it in, and refuses a slot short of
-	  that floor; where the slot is zero the start derives it with this
-	  figure in, and then every node carries the same value.
+	  5 TU on Bluetooth LE 1M at 1024 TU and 7 at duty.conf's 2048 TU,
+	  11 on IEEE 802.15.4 at 2048 TU and 14 at duty.conf's 4096 TU: the
+	  smallest whole TU covering the headers the PHY airs ahead of the
+	  PTA, the default receive guard and the drift room the default
+	  clock bound allows over the default resynchronization threshold
+	  and twelve slots of READYSTX_SAMPLE_SLOT_TU at that period. The
+	  protocol checks no offset against the PHY: one too short shows as
+	  failed transmissions and receptions.
 
 config READYSTX_SAMPLE_CALIBRATED
 	bool "Apply the measured rmarker calibration"
@@ -436,7 +428,11 @@ config READYSTX_SAMPLE_CALIBRATED
 	  its own CONF_FILE, which replaces the board fragment;
 	  calibrated.conf turns it on for a board of another target
 	  carrying one of those parts, and an image that wants the
-	  uncalibrated behaviour sets it off.
+	  uncalibrated behaviour sets it off. The sample gives the port
+	  the pair below either way, which with it off is 0 for both
+	  unless the build sets them, and the RAL serves its accuracy
+	  bounds wider by the distance of that pair from the measured
+	  one.
 
 	  Both offsets are per-PHY and per-part constants: sync header,
 	  symbol rate and receive chain all differ, and the 802.15.4
@@ -444,7 +440,8 @@ config READYSTX_SAMPLE_CALIBRATED
 	  PHY's numbers to the other shifts every transmission off the
 	  shared grid rather than failing visibly, so no fragment selects
 	  numbers of its own - the bound PHY and the part do, in the
-	  defaults below. A part with no numbers here stays at 0.
+	  defaults below, which the sample holds to the port's measured
+	  pair at build time.
 
 config READYSTX_SAMPLE_PAN_ID
 	hex "corePanId: the network this node claims and admits"
@@ -554,7 +551,10 @@ config READYSTX_SAMPLE_TFC_PERSIST
 	  initialised again over the RAL it ran on. While it runs,
 	  once half a reserve is spent the TFC becomes the next base,
 	  written on a low-priority work queue of its own after a flood
-	  ends and only while the off phase leaves the next arm a
+	  ends - its turn given where the protocol hands the store the
+	  next flood timeframe's TFC, at that timeframe's opening, and
+	  not by the per-timeframe record, so the image needs no
+	  diagnostics - and only while the off phase leaves the next arm a
 	  millisecond clear past READYSTX_SAMPLE_TFC_PERSIST_WRITE_US;
 	  nothing is erased while the protocol runs, so a base the active
 	  sector cannot take, with room for the unknown mark after it, is
@@ -570,8 +570,15 @@ config READYSTX_SAMPLE_TFC_PERSIST
 	  on. Every clean write asks room for itself and the mark, so
 	  the mark always fits, and a
 	  persisting follower's start is refused on a layout that leaves
-	  no write window, or on an action slot of 0, which the start
-	  derives and the window cannot be read ahead of.
+	  no write window, or on an action slot of 0, which every start
+	  refuses.
+
+	  With READYSTX_NRF52_IV_SEED_CC310, the port's seed helper runs
+	  a handed-over draw one priority above this writer's queue, so a
+	  write does not hold a draw past READYSTX_NRF52_CSPRNG_BOUND_US;
+	  a CryptoCell that spins holds the writer off at most that bound
+	  per draw, the helper dropping to the lowest application
+	  priority once the draw is given up.
 
 	  A record the store cannot read, one whose check fails included,
 	  a partition that holds writes and no record the store reads - a
