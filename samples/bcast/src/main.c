@@ -282,17 +282,35 @@ static bool report_due(enum rstx_bcast_state state)
 
  */
 /**
+ * @brief The address a deployment assigns this node after the image is
+ *        built.
+ *
+ * One word each node's copy of the image carries: a deployment's
+ * tooling writes a distinct value into it per node, and the image as
+ * built holds 0xffff, unassigned. Read through a volatile so the word in flash is
+ * the word used, the compiler folding in no value of its own.
+ * Implementation-level, not an OpenSTX primitive.
+ */
+__attribute__((used, section(".rodata.rstx_node_addr")))
+const volatile uint16_t rstx_sample_node_addr = 0xffffu;
+
+/**
  * @brief The short address this node announces.
  *
  * The short address this node announces.
  *
  * `READYSTX_SAMPLE_SHORT_ADDR` is an override: any value but `0xffff`
  * is written as it stands, which is what the netid fragments use to put
- * two known identities on the air. At the default the address is
+ * two known identities on the air. Without it, the address a deployment
+ * wrote into the image (`rstx_sample_node_addr`) is used. A protected
+ * image takes no other: the upper layer of a protected network gives
+ * every node an address no other node uses, which a
+ * fold of the part's identifier does not guarantee, so without an
+ * assigned address the address stays unassigned and bring-up refuses.
+ * An unprotected image without one has its address
  * DERIVED from the part, because every frame announces a source and
- * needs one that is the node's own - placeholder identities shared
- * across a fleet would, on a secured image, put two nodes' frames under
- * one nonce.
+ * needs one that is the node's own rather than a placeholder a fleet
+ * shares.
  *
  * The fold is the exclusive-or of the device identifier's four 16-bit
  * words, which uses every bit the part supplies and folded without a
@@ -305,8 +323,9 @@ static bool report_due(enum rstx_bcast_state state)
  * the address unassigned, and the start then refuses - which says so at
  * the console rather than airing frames nobody can attribute.
  *
- * @return The configured override, the fold of the part's device identifier, or
- *         0xffff where the part has no identifier.
+ * @return The configured override, the assigned address, the fold of
+ *         the part's device identifier on an unprotected image, or 0xffff
+ *         where none of them applies.
  */
 static uint16_t sample_short_addr(void)
 {
@@ -316,6 +335,12 @@ static uint16_t sample_short_addr(void)
 
 	if (CONFIG_READYSTX_SAMPLE_SHORT_ADDR != 0xffff) {
 		return (uint16_t)CONFIG_READYSTX_SAMPLE_SHORT_ADDR;
+	}
+	if (rstx_sample_node_addr != 0xffffu) {
+		return rstx_sample_node_addr;
+	}
+	if (IS_ENABLED(CONFIG_READYSTX_SECURITY)) {
+		return 0xffffu;
 	}
 	got = (int)hwinfo_get_device_id(id, sizeof(id));
 	if (got < (int)sizeof(id)) {
@@ -1320,6 +1345,17 @@ static int sample_identity(struct rstx_core *core, bool say)
 		LOG_INF("corePanId 0x%04x", CONFIG_READYSTX_SAMPLE_PAN_ID);
 	}
 #endif
+	if (IS_ENABLED(CONFIG_READYSTX_SECURITY) &&
+	    sample_short_addr() == 0xffffu) {
+		/* A protected network needs an address per node that no
+		 * other node of it uses, which the part's identifier does not
+		 * guarantee, so a protected image runs only on an address
+		 * assigned to it. */
+		LOG_ERR("no coreShortAddress assigned: a protected network "
+			"needs one per node (READYSTX_SAMPLE_SHORT_ADDR, or "
+			"one written into this node's copy of the image)");
+		return -EADDRNOTAVAIL;
+	}
 	if (sample_short_addr() != 0xffffu) {
 		err = rstx_core_config_set(core, RSTX_CORE_ATTR_SHORT_ADDRESS,
 					   sample_short_addr());

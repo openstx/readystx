@@ -222,13 +222,10 @@ enum rstx_ral_status {
 	 *  describes. The RAL emits it from a preschedule op_at not in the
 	 *  future, from a Buffer_Create whose type names no specialization
 	 *  or whose buffer, of either type, is shorter than
-	 *  `bufferSpaceMargin` where TCPB rule 1 has not refused it, from
-	 *  a Buffer_Configure_Regions whose region sizes describe no
-	 *  partition of the RSDU they are given, judged after the buffer
-	 *  fit and before the partitions a RAL supports, and from a region
-	 *  value that names no region on a buffer whose partition is
-	 *  declared - answered by both range commands before the range is
-	 *  judged, and where no partition is declared they answer
+	 *  `bufferSpaceMargin` where TCPB rule 1 has not refused it, and
+	 *  from a region value that names no region on a buffer whose
+	 *  partition is declared - answered by both range commands before
+	 *  the range is judged, and where no partition is declared they answer
 	 *  ERROR_REGION_NOT_CONFIGURED instead. */
 	RSTX_RAL_ERROR_INVALID_PARAMETER,
 	/** `ERROR_ACTIVE_COMMAND_NOT_FOUND`: cancel issued with no
@@ -577,7 +574,8 @@ struct rstx_ral_packet_buffer {
 	 *  and for a range command over a buffer a reception is active in,
 	 *  the declared length - a boundary past that end standing at it.
 	 *  A client that lengthens the field past the declaration
-	 *  lengthens the third region, and writing these size fields moves
+	 *  lengthens the third region, or the unsecured one where the
+	 *  declaration protects nothing, and writing these size fields moves
 	 *  no boundary. A
 	 *  region-relative offset is bounded by the size its region has
 	 *  among those regions rather than by the size field. */
@@ -621,8 +619,11 @@ struct rstx_ral_packet_buffer {
  * unsupported (non-UWB PHY, NOT_ALLOWED).
  */
 enum rstx_ral_conf_attr {
-	/** `phyBroadcastTxPower`: not supported on this binding, so Get
-	 *  and Set both end with `NOT_ALLOWED`. */
+	/** `phyBroadcastTxPower`: dBm in two's complement, supported where
+	 *  the bound port serves it, which both ports of this tree do. A
+	 *  write above `phyTxPower` ends with `INVALID_VALUE`, and every
+	 *  PPDU is transmitted at the highest level of the radio above
+	 *  neither value; it reads `phyMaxTxPower` until written. */
 	RSTX_RAL_ATTR_PHY_BROADCAST_TX_POWER = 0,
 	/** `phyCurrentChannelInfo`: the channel number within the
 	 *  channel plan of the PHY the RAL instance runs (IEEE defines
@@ -1695,8 +1696,8 @@ int rstx_ral_conf_get(struct rstx_ral *ral, enum rstx_ral_conf_attr attribute);
  * order: a TCPB request of an octet or more fails with
  * ERROR_BUFFER_CREATE_TCPB_NO_SPACE_AVAILABLE, rule 1 at the TCPB
  * capacity 0 this GPPB-only implementation reports; then a buffer of
- * either type shorter than `bufferSpaceMargin` fails with the
- * RAL-specific ERROR_INVALID_PARAMETER; then a TCPB request still
+ * either type shorter than `bufferSpaceMargin` fails with
+ * ERROR_INVALID_PARAMETER; then a TCPB request still
  * standing fails with the TCPB status, and a `buffer_type` naming no
  * specialization or a NULL `buffer_data` with ERROR_INVALID_PARAMETER;
  * then metadata pool exhaustion reports the RAL-specific

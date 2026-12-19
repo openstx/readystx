@@ -62,7 +62,9 @@ int rstx_core_radio_now(struct rstx_core *core, rstx_ral_instant_t *now)
  * stop the system clock, so a tick can turn between them, and a reading
  * paired with the tick after its own errs by a whole tick the other way
  * from every other pair. So system time is read on both sides of the
- * radio reading and the pair is kept only where both name the same tick,
+ * radio reading - the first side, without an exact ratio, read until the
+ * tick turns, so the reading is taken at the start of its tick - and the
+ * pair is kept only where both name the same tick,
  * read again where they do not, and RSTX_CORE_PAIR_ATTEMPTS attempts left
  * no reading unpaired on the nRF52840 probe image this binding measured
  * them on. A pair whose readings disagree on every attempt is not read,
@@ -79,6 +81,24 @@ int rstx_core_time_pair(struct rstx_core *core,
 		rstx_system_instant_t before =
 			core->port->system_time_now(core->port);
 
+		/* Without an exact ratio the pair's radio reading is its
+		 * tick's anchor (rstx_core_sys_tick_anchor), so the reading
+		 * is taken as the tick turns: system time is read until it
+		 * names the next tick, which is then the tick both sides of
+		 * the reading name. An exact ratio anchors the tick's start
+		 * whatever the reading, and waits for nothing. */
+		if (core->rad_per_sys == 0) {
+			for (unsigned int p = 0u;
+			     p < RSTX_CORE_PAIR_EDGE_POLLS; p++) {
+				rstx_system_instant_t turn =
+					core->port->system_time_now(core->port);
+
+				if (turn != before) {
+					before = turn;
+					break;
+				}
+			}
+		}
 		if (rstx_core_radio_now(core, radio_now) != 0) {
 			err = -EIO;
 			break;
@@ -163,8 +183,8 @@ void rstx_core_pairing_record(struct rstx_core *core,
  * radio time moved by. A retained reception's timestamp does not move: a
  * reception taken before the sleep is not synchronized from, and one
  * taken after the wake was taken after this pairing. The capture takes
- * TREF's system time as the pair Core holds extrapolates it, to the
- * radio tick (rstx_core_tref_correct), which is as accurate as the two
+ * as TREF's radio time the value to which the pair Core holds
+ * extrapolates TREF's system time, to the radio tick (rstx_core_tref_correct), which is as accurate as the two
  * pairs' system time ticks allow. Called after a wake or
  * before an action is submitted; a call while the RAL is in SLEEP - an
  * intake asking about a grid instant, or a submission whose wake the RAL
@@ -435,7 +455,9 @@ static void record_cancelled_remainder(struct rstx_core *core,
  * longer in use, but the entry goes on counting against the capacity
  * until the TU interval the slot was allocated has ended, a cancelled
  * slot's included, whose remainder is a skip. The handle stays on the
- * entry so that it is not reused while the entry is retained.
+ * entry and nothing reads it there: it is no longer an active command's,
+ * so a new command may be given it while the entry still counts
+ * (handle_in_use).
  *
  * @param core The Core instance.
  * @param idx Logical index of the entry (0 = head).
@@ -3876,9 +3898,13 @@ static void sleep_moved(struct rstx_core *core)
 		/* The moved window has not begun: the radio is woken and the
 		 * hold slept again from the moved start. A radio already woken
 		 * for a skip without the permission is held awake to the moved
-		 * W. */
+		 * W. A wake the RAL refuses here concludes the action it was
+		 * issued for, as one refused at W does: nothing can be
+		 * submitted to a RAL in SLEEP. */
 		core->sleep_state = SLEEP_NONE;
-		(void)rstx_core_ral_awake(core);
+		if (rstx_core_ral_awake(core) != 0) {
+			conclude_refused(core, (uint8_t)idx);
+		}
 		dispatch(core);
 		return;
 	}
@@ -5222,6 +5248,15 @@ static int schedule_action(struct rstx_core *core, uint8_t kind,
 	up_retire(core);
 	status = slot_check(core, duration_tu, RSTX_CORE_REJECTED,
 			    RSTX_CORE_REJECTED, RSTX_CORE_REJECTED);
+	/*
+	 * A transmission or a reception of no TU is refused: it would
+	 * allocate no TU, so the slot after it would start at its TUC, and
+	 * two slots of one timeframe would carry one TUC, which a frame
+	 * recorded in one would pass the check of in the other.
+	 */
+	if (status == RSTX_CORE_SUCCESS && duration_tu == 0u) {
+		status = RSTX_CORE_REJECTED;
+	}
 	/*
 	 * Every transmission and every reception is refused where its
 	 * slot's `TUC_slot + coreTxOffset` does not fit the three octets of

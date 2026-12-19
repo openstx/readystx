@@ -165,6 +165,14 @@ int rstx_core_radio_now(struct rstx_core *core, rstx_ral_instant_t *now);
  * refused the reading, -EAGAIN where no attempt's two system readings
  * agreed. */
 #define RSTX_CORE_PAIR_ATTEMPTS 3u /**< Attempts at a pair inside one system tick. */
+/* core_exec.c: where the binding declares no exact ratio, how many
+ * system time reads an attempt at a pair makes waiting for the tick to
+ * turn before it reads radio time, so the reading is taken at the start
+ * of the tick it is paired with rather than anywhere inside it. Many
+ * more than a tick holds on the parts this tree binds; a system clock
+ * that does not turn within them - the simulator's, which no read
+ * advances - is read as the attempt finds it. */
+#define RSTX_CORE_PAIR_EDGE_POLLS 256u /**< System time reads an attempt makes waiting for its tick to turn. */
 /**
  * @brief Read the (system, radio) pair inside one system tick.
  *
@@ -229,9 +237,8 @@ int rstx_core_tref_pair(struct rstx_core *core);
  *
  * core_exec.c: the capture `rstx_core_tref_pair` makes after a wake, and
  * the one a Set makes where no pairing holds, from a pair the caller
- * read: TREF's radio time is taken from the system time
- * elapsed since TREF, TREF's system time as the pair Core holds
- * extrapolates it, and every radio instant Core derived from TREF moves
+ * read: TREF's radio time is the value to which the pair Core holds
+ * extrapolates TREF's system time, and every radio instant Core derived from TREF moves
  * by what TREF's radio time moved - the interval end of a slot the RAL
  * ran included - while a slot whose operation is submitted keeps its
  * own. Records no pairing; the caller does.

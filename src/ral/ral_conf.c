@@ -100,6 +100,31 @@ int rstx_ral_conf_set(struct rstx_ral *ral, enum rstx_ral_conf_attr attribute,
 					port, attribute, value));
 			}
 			break;
+		case RSTX_RAL_ATTR_PHY_BROADCAST_TX_POWER: {
+			/* Supported where the port's reader serves it and a
+			 * setter exists, as phyRxRmarkerOffset is, and where
+			 * the port serves phyTxPower, the bound it is judged
+			 * against. A value above phyTxPower fails validation
+			 * before the port is asked: the imported attribute
+			 * "shall be lower or equal to phyTxPower" (IEEE
+			 * 802.15.4-2024, Table 12-2), and which level a PPDU
+			 * airs at is the port's. */
+			rstx_ral_conf_value_t tx_power;
+
+			if (port->ops->conf_apply == NULL ||
+			    conf_read_from_port(port, RSTX_RAL_ATTR_PHY_TX_POWER,
+						&tx_power) != RSTX_RAL_SUCCESS ||
+			    conf_read_from_port(port, attribute, &held) !=
+				    RSTX_RAL_SUCCESS) {
+				status = RSTX_RAL_ERROR_NOT_ALLOWED;
+			} else if ((int32_t)value > (int32_t)tx_power) {
+				status = RSTX_RAL_ERROR_INVALID_VALUE;
+			} else {
+				status = port_err_status(port->ops->conf_apply(
+					port, attribute, value));
+			}
+			break;
+		}
 		case RSTX_RAL_ATTR_PHY_MAX_TX_POWER:
 			/* Read-only, and supported where the port's reader
 			 * serves it, as its Get is: there the write fails
@@ -162,9 +187,9 @@ int rstx_ral_conf_set(struct rstx_ral *ral, enum rstx_ral_conf_attr attribute,
 			}
 			break;
 		default:
-			/* The UWB group, `phyBroadcastTxPower` and unknown
-			 * ids: not supported, answered by the service so every
-			 * platform answers alike. */
+			/* The UWB group and unknown ids: not supported,
+			 * answered by the service so every platform answers
+			 * alike. */
 			status = RSTX_RAL_ERROR_NOT_ALLOWED;
 			break;
 		}
@@ -387,11 +412,11 @@ int rstx_ral_conf_get(struct rstx_ral *ral, enum rstx_ral_conf_attr attribute)
 		case RSTX_RAL_ATTR_PHY_RX_RMARKER_OFFSET:
 		case RSTX_RAL_ATTR_PHY_TX_POWER:
 		case RSTX_RAL_ATTR_PHY_TX_RMARKER_OFFSET:
+		case RSTX_RAL_ATTR_PHY_BROADCAST_TX_POWER:
 			status = conf_read_from_port(port, attribute, &value);
 			break;
 		default:
-			/* The UWB group, `phyBroadcastTxPower` and
-			 * unknown ids. */
+			/* The UWB group and unknown ids. */
 			status = RSTX_RAL_ERROR_NOT_ALLOWED;
 			break;
 		}

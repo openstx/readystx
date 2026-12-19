@@ -979,7 +979,8 @@ struct rstx_core_tx_params {
  * and a status.
  *
  * @param core        Core instance.
- * @param duration_tu Slot duration in TU, greater than 0.
+ * @param duration_tu Slot duration in TU, greater than 0; a duration of 0
+ *        is rejected (CORE_CommandStatusEvent REJECTED).
  * @param core_packet CorePacket carrying the payload to transmit.
  * @param params      Per-frame header parameters, or NULL for every
  *                    member at its zero value (`dst_addr_mode = NONE`,
@@ -1084,7 +1085,8 @@ struct rstx_core_rx_params {
  * exposed.
  *
  * @param core        Core instance.
- * @param duration_tu Slot duration in TU, greater than 0.
+ * @param duration_tu Slot duration in TU, greater than 0; a duration of 0
+ *        is rejected (CORE_CommandStatusEvent REJECTED).
  * @param core_packet CorePacket into which the received payload is
  *                    delivered.
  * @param discovery   The receive intent: TRUE where the slot is
@@ -1228,9 +1230,9 @@ int rstx_core_tref_get(struct rstx_core *core);
  * (core-synchronization-service.md). Solicits
  * `CORE_Tref_Sync_CommandEndEvent` (synchronous terminal: SUCCESS with
  * the new TREF; ERROR_INVALID_ACTION if the handle does not identify an
- * RX action whose lifecycle has closed; ERROR_NOT_SYNCHRONIZABLE if the
- * received Core header carries no TUC, the reception did not end
- * SUCCESS, or it took place outside
+ * RX action Core retains whose lifecycle has closed;
+ * ERROR_NOT_SYNCHRONIZABLE if the reception did not end SUCCESS, the
+ * received Core header carries no TUC, or it took place outside
  * the most recently scheduled timeframe or before the RAL last entered
  * SLEEP). Core back-computes TREF as the retained PTA radio timestamp
  * minus received TUC times coreTuSize as it stands at the command,

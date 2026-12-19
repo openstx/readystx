@@ -190,7 +190,9 @@ static inline bool rstx_ral_region_span(uint32_t from, uint32_t to,
  * `rsdu_length`, which fixes the end of the third region, a boundary
  * past it lying at it. So a field written longer than the declaration
  * lengthens the third region - whether the frame is protected is read
- * from the declaration, not from the regions - and one written shorter,
+ * from the declaration, not from the regions - or, where the
+ * declaration protects nothing, the unsecured one, and one written
+ * shorter,
  * or the frame a reception delivered, ends the regions with the RSDU,
  * which they always cover whole. The data commit translates its target
  * through the same regions as both range commands do, over the record
@@ -211,7 +213,14 @@ static inline bool rstx_ral_region_at(const struct rstx_ral *ral,
 				      uint16_t *base, uint16_t *len)
 {
 	const uint16_t end = pb->rsdu_length;
-	const uint32_t unsecured = pb->partition_unsecured_size;
+	/* A declaration that protects nothing puts every octet up to the
+	 * field in the unsecured region, the octets a longer field adds
+	 * included: they go on air in the clear, so no other region names
+	 * them. */
+	const bool protects = pb->partition_authenticated_size != 0U ||
+			      pb->partition_encrypted_size != 0U;
+	const uint32_t unsecured = protects ? pb->partition_unsecured_size :
+					      (uint32_t)end;
 	const uint32_t clear = unsecured + pb->partition_authenticated_size;
 
 	(void)ral;

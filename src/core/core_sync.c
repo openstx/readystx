@@ -115,9 +115,6 @@ static void pair_record(struct rstx_core *core, rstx_system_instant_t sys_now,
  */
 static void move_grid(struct rstx_core *core, uint64_t dradio, int64_t dsys)
 {
-	if (!core->tref_valid) {
-		return;
-	}
 	if (core->skip_pending) {
 		core->last_skip_end_sys += (rstx_system_instant_t)dsys;
 		core->last_skip_end_radio = rstx_core_mask_radio(core,
@@ -328,6 +325,20 @@ int rstx_core_tref_set(struct rstx_core *core,
 	 * reasoning.
 	 */
 	dsys_mag = (dsys < 0) ? -(uint64_t)dsys : (uint64_t)dsys;
+
+	/* The accuracy of a TREF set from system time is bounded by the
+	 * system time tick granularity, and an instant away from the pair
+	 * Core samples reaches its radio time through the two clocks'
+	 * nominal ratio, which the drift bound Core holds lets stray by
+	 * that bound times the distance. An instant so far from the pair
+	 * that the drift could exceed one system tick is one Core cannot
+	 * place within the bound, so it is not a valid SystemInstant; a
+	 * bound of 0, sources that do not drift against each other,
+	 * refuses no instant for it. */
+	if (core->sys_accuracy_ppb != 0u &&
+	    dsys_mag > RSTX_CORE_PPB_ONE / core->sys_accuracy_ppb) {
+		goto invalid;
+	}
 
 	/* A SystemInstant whose radio time extrapolation a signed 64-bit
 	 * radio time difference cannot carry is one Core cannot place, so

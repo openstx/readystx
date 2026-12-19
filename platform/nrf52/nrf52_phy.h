@@ -2218,6 +2218,35 @@ rstx_nrf52_phy_tx_power_parse(const struct rstx_nrf52_tx_level *levels,
 	return NULL;
 }
 
+/**
+ * @brief The level a PPDU is transmitted at under two bounds.
+ *
+ * phyTxPower and phyBroadcastTxPower. No command tells a broadcast from
+ * another transmission, so the lower of the two values bounds every
+ * PPDU, and the radio transmits at the highest level of the part that is
+ * above neither.
+ *
+ * @param levels The part's transmit power levels, in descending order.
+ * @param count Number of entries in `levels`, at least one.
+ * @param tx_dbm phyTxPower, in dBm.
+ * @param broadcast_dbm phyBroadcastTxPower, in dBm.
+ * @return The highest level above neither value, or NULL where every level
+ *         is above one of them.
+ */
+static inline const struct rstx_nrf52_tx_level *
+rstx_nrf52_phy_tx_level_under(const struct rstx_nrf52_tx_level *levels,
+			      size_t count, int8_t tx_dbm, int8_t broadcast_dbm)
+{
+	int8_t bound = tx_dbm < broadcast_dbm ? tx_dbm : broadcast_dbm;
+
+	for (size_t i = 0U; i < count; i++) {
+		if (levels[i].dbm <= bound) {
+			return &levels[i];
+		}
+	}
+	return NULL;
+}
+
 /** The frequency in MHz FREQUENCY is an offset from, with MAP at its
  * default. */
 #define RSTX_NRF52_RADIO_BASE_MHZ 2400U

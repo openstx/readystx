@@ -105,7 +105,12 @@ Each is a `.conf` fragment beside the application, passed image-scoped so sysbui
                       reads as payload. The network's slot holds the
                       integrity code on either PHY, so a protected
                       image runs the period and the slot an open one
-                      does
+                      does. A secured node runs only on a short address
+                      assigned to it - READYSTX_SAMPLE_SHORT_ADDR, or
+                      the one a deployment writes into its copy of the
+                      image - and refuses to come up without one,
+                      since a protected network needs an address per
+                      node that no other node of it uses
     persist.conf      on top of sec.conf: keep the TFC across a reboot
                       in flash, resuming above the mark it wrote
     production.conf   on top of sec.conf: the production image, which

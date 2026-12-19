@@ -2174,6 +2174,12 @@ static int sim_port_conf_apply(const struct rstx_ral_port *port,
 			return RSTX_RAL_PORT_CONF_INVALID_VALUE;
 		}
 		break;
+	case RSTX_RAL_ATTR_PHY_BROADCAST_TX_POWER:
+		/* dBm, signed, as phyTxPower is. The RAL has already
+		 * refused a value above phyTxPower; this model has no
+		 * lowest level to refuse below and no power on air, so the
+		 * value is stored and read back. */
+		break;
 	case RSTX_RAL_ATTR_PHY_CURRENT_CHANNEL_INFO:
 		/* One abstract PHY, whose channel plan has no top unless
 		 * a test gives it one: the per-PHY rejection rules live
@@ -2222,6 +2228,7 @@ static int sim_port_conf_read(const struct rstx_ral_port *port,
 	switch (attribute) {
 	case RSTX_RAL_ATTR_PHY_TX_POWER:
 	case RSTX_RAL_ATTR_PHY_MAX_TX_POWER:
+	case RSTX_RAL_ATTR_PHY_BROADCAST_TX_POWER:
 	case RSTX_RAL_ATTR_PHY_CURRENT_CHANNEL_INFO:
 	case RSTX_RAL_ATTR_PHY_RX_RMARKER_OFFSET:
 	case RSTX_RAL_ATTR_PHY_TX_RMARKER_OFFSET:
@@ -2723,6 +2730,10 @@ const struct rstx_ral_port *rstx_sim_node_init(struct rstx_sim_node *node,
 	 * the nRF52 port starts on both parts. */
 	node->conf[RSTX_RAL_ATTR_PHY_TX_POWER] = 0;
 	node->conf[RSTX_RAL_ATTR_PHY_MAX_TX_POWER] = RSTX_SIM_MAX_TX_POWER_DBM;
+	/* phyBroadcastTxPower until written: phyMaxTxPower, as the nRF52
+	 * port starts, so a node writing phyTxPower alone transmits at it. */
+	node->conf[RSTX_RAL_ATTR_PHY_BROADCAST_TX_POWER] =
+		RSTX_SIM_MAX_TX_POWER_DBM;
 	/* The calibration the binding gives the node, carried from the
 	 * RAL instance's initialisation. */
 	node->conf[RSTX_RAL_ATTR_PHY_RX_RMARKER_OFFSET] = cfg->rx_rmarker_offset;

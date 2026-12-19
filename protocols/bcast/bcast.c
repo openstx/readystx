@@ -151,9 +151,6 @@
 /** One, in the parts per billion a clock accuracy is given in. */
 #define RSTX_BCAST_PPB_ONE 1000000000ull
 
-/** Nanoseconds in a second. */
-#define RSTX_BCAST_NS_PER_S 1000000000ull
-
 /** The timeframes a discovery cycle opens: its step and its window. */
 #define RSTX_BCAST_DISCOVERY_CYCLE_TIMEFRAMES 2u
 
@@ -1321,9 +1318,9 @@ static int tfc_record(struct rstx_bcast *bcast, uint64_t tfc)
  * the same reason: a follower's first cycle is its step plus its scan
  * slot, both 32-bit configuration fields, so forming that sum at the
  * field width would accept an interval the first cycle runs far past
- * wherever the sum wraps. `scan_slot_tu` is the larger of the two,
- * the step being bounded below the slot above, so it is the term the
- * subtraction takes first.
+ * wherever the sum wraps. Neither term bounds the other, a configured
+ * step being taken as configured, so the slot is subtracted first and
+ * the step only from what is left.
  *
  * @param bcast The protocol instance.
  * @return True where it does.
@@ -2168,7 +2165,14 @@ static void flood_on_rx_end(struct rstx_bcast *bcast,
 			BCAST_DIAG(bcast->stats.last_counter =
 				   (next - 1u) & (RSTX_CORE_TFC_LIMIT - 1u));
 			if (cycle_wraps_the_tfc(bcast, next, false)) {
+				/* The time reference is derived from this
+				 * reception all the same, so it is the
+				 * timeframe's first: a later reception of the
+				 * timeframe derives nothing and is taken and
+				 * relayed as any later one is, under the TFC
+				 * of this timeframe. */
 				bcast->tfc_frame_spent = true;
+				bcast->first_rx_slot = flood_slot(bcast);
 				BCAST_DIAG(bcast->stats.stale_syncs++);
 				frame_mark(bcast, flood_slot(bcast),
 					   RSTX_BCAST_SLOT_RX_STALE);
@@ -2680,6 +2684,52 @@ static bool scan_step_short(const struct rstx_bcast *bcast, uint64_t blind,
 }
 
 /**
+ * @brief Derive the discovery step a start is configured to derive.
+ *
+ * The least whole TU above the stretch and the drift (scan_step_short),
+ * with no other bound: where that step lies
+ * outside the range the join bound rests on, it runs and voids the bound,
+ * as a configured step does. A step's shortfall does not grow as the step
+ * does, since the drift grows by less than a TU per TU while the bound is
+ * below one in one, so the least one is found by halving the field's
+ * range. Where no step of the field's width clears them - a bound of one
+ * in one or more, or a stretch past the field - the step is the field's
+ * largest, which no interval holds a first cycle of, and the start is
+ * refused for that (first_cycle_fits).
+ *
+ * @param bcast The protocol instance, its `scan_step_tu` set.
+ * @param blind The stretch of a timeframe the window leaves uncovered.
+ * @param window The window's span, in radio ticks.
+ * @param tu_size Radio ticks per TU.
+ */
+static void derive_scan_step(struct rstx_bcast *bcast, uint64_t blind,
+			     uint64_t window, uint32_t tu_size)
+{
+	uint64_t lo = blind / tu_size + 1u;
+	uint64_t hi = UINT32_MAX;
+
+	if (lo > hi) {
+		bcast->cfg.scan_step_tu = UINT32_MAX;
+		return;
+	}
+	bcast->cfg.scan_step_tu = (uint32_t)hi;
+	if (scan_step_short(bcast, blind, window, tu_size)) {
+		return;
+	}
+	while (lo < hi) {
+		uint64_t mid = lo + (hi - lo) / 2u; /* bare: round 2u */
+
+		bcast->cfg.scan_step_tu = (uint32_t)mid;
+		if (scan_step_short(bcast, blind, window, tu_size)) {
+			lo = mid + 1u;
+		} else {
+			hi = mid;
+		}
+	}
+	bcast->cfg.scan_step_tu = (uint32_t)lo;
+}
+
+/**
  * @brief How far ahead of its expected PTA a frame may arrive at a follower.
  *
  * How far ahead of its expected PTA a frame of the network may arrive at
@@ -3109,13 +3159,7 @@ static int start_body(struct rstx_bcast *bcast, struct rstx_core *core,
 		 * `clock_accuracy_ppb` move apart over two discovery windows
 		 * and the step between them (scan_step_short). */
 		if (bcast->cfg.scan_step_tu == 0u) {
-			bcast->cfg.scan_step_tu =
-				(uint32_t)(blind / tu_size + 1u);
-			while (scan_step_short(bcast, blind, window, tu_size) &&
-			       (uint64_t)bcast->cfg.scan_step_tu * tu_size <
-			       window) {
-				bcast->cfg.scan_step_tu++;
-			}
+			derive_scan_step(bcast, blind, window, tu_size);
 		}
 	}
 
@@ -3366,6 +3410,10 @@ void rstx_bcast_stop(struct rstx_bcast *bcast)
 int rstx_bcast_data_request(struct rstx_bcast *bcast, const uint8_t *payload,
 			    uint8_t len)
 {
+	/* A request past the storage the instance holds the latest one in,
+	 * the longest payload a CorePacket of this binding carries, is
+	 * refused whatever length is configured: a configured length past
+	 * it is one whose start Core refuses anyway. */
 	if (bcast == NULL || payload == NULL || len == 0u ||
 	    len > RSTX_CORE_MAX_DATA_LEN_LIMIT) {
 		return -EINVAL;

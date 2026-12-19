@@ -469,11 +469,14 @@ config READYSTX_SAMPLE_SHORT_ADDR
 	  frame carries Src Addr, a SHORT source, and any value but 0xffff
 	  is written through the Core Configuration Service before the
 	  protocol starts - the netid-a and netid-b fragments select this
-	  beside their PAN. At 0xffff the address is DERIVED from the
-	  part - the exclusive-or of the device identifier's four 16-bit
-	  words - because it has to be the node's own rather than a
-	  placeholder a fleet shares: on a secured image the source is two
-	  of the nonce's thirteen octets.
+	  beside their PAN. At 0xffff the address is the one a deployment
+	  wrote into this node's copy of the image.
+	  A secured image takes no other: a protected network needs an
+	  address per node that no other node of it uses, so without one
+	  the node refuses to come up. An unsecured image without one
+	  DERIVES its address from the part - the exclusive-or of the
+	  device identifier's four 16-bit words - because it has to be the
+	  node's own rather than a placeholder a fleet shares.
 
 config READYSTX_SAMPLE_RX_RMARKER
 	int "phyRxRmarkerOffset calibration value (radio ticks)"

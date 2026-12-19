@@ -1312,9 +1312,14 @@ static enum rstx_ral_status tx_late_status(const struct rstx_ral *ral,
 	uint16_t clear;
 	uint16_t from;
 
-	/* An unprotected transmission airs from the caller's buffer, so the
-	 * octets its port holds final are the committed ones and every
-	 * octet it reports is decided here. */
+	/* An unprotected transmission has no nonce, so a late report of one
+	 * is a data commit's whatever octet it names, the octets past its
+	 * declaration included. */
+	if (!rstx_ral_port_secured(pb)) {
+		return RSTX_RAL_ERROR_TX_DATA_LATE;
+	}
+	/* A protected one whose commit position the due octets passed is
+	 * late for its data before anything the cipher waits on. */
 	if (commit_pos < end && due_end > commit_pos) {
 		return RSTX_RAL_ERROR_TX_DATA_LATE;
 	}

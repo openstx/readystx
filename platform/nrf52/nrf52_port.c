@@ -506,11 +506,13 @@ struct nrf52_port_data {
 	 * descriptor of the bound port: set once by the port getter and
 	 * never changed afterwards. */
 	const struct rstx_nrf52_phy *phy;
-	/* phyTxPower as written, which is what a Get reads, and the
-	 * level the radio transmits at for it: the highest one the part
-	 * has that is not above the written bound. Both come from one
-	 * call of rstx_nrf52_phy_tx_power_parse. */
+	/* phyTxPower and phyBroadcastTxPower as written, which is what a
+	 * Get reads, and the level the radio transmits at for them: the
+	 * highest one the part has that is above neither
+	 * (rstx_nrf52_phy_tx_level_under), each value accepted through
+	 * rstx_nrf52_phy_tx_power_parse. */
 	int8_t tx_power_dbm; /**< phyTxPower as written, in dBm. */
+	int8_t broadcast_power_dbm; /**< phyBroadcastTxPower as written, in dBm. */
 	const struct rstx_nrf52_tx_level *tx_level; /**< The level the radio transmits at. */
 	uint16_t channel; /**< The channel number the last accepted write stored. */
 	/** The channel the operation in flight was ACCEPTED with. The
@@ -3218,6 +3220,9 @@ static int nrf52_port_init(const struct rstx_ral_port *port,
 		nrf52_tx_power_table, ARRAY_SIZE(nrf52_tx_power_table), 0U,
 		&d->tx_power_dbm);
 	__ASSERT_NO_MSG(d->tx_level != NULL);
+	/* phyBroadcastTxPower until written: phyMaxTxPower, so a client
+	 * writing phyTxPower alone transmits at the level it bounds. */
+	d->broadcast_power_dbm = nrf52_tx_power_table[0].dbm;
 	d->rx_rmarker_offset = nrf52_init_rx_rmarker;
 	d->tx_rmarker_offset = nrf52_init_tx_rmarker;
 	d->channel = d->phy->default_channel;
@@ -3631,7 +3636,28 @@ static int nrf52_port_conf_apply(const struct rstx_ral_port *port,
 		if (level == NULL) {
 			return RSTX_RAL_PORT_CONF_INVALID_VALUE;
 		}
-		d->tx_level = level;
+		d->tx_level = rstx_nrf52_phy_tx_level_under(
+			nrf52_tx_power_table, ARRAY_SIZE(nrf52_tx_power_table),
+			d->tx_power_dbm, d->broadcast_power_dbm);
+		if (d->awake) {
+			nrf52_apply_tx_power(d);
+		}
+		return 0;
+	}
+	case RSTX_RAL_ATTR_PHY_BROADCAST_TX_POWER: {
+		/* The same dBm value space as phyTxPower, the RAL having
+		 * refused a value above it; a value below the part's lowest
+		 * level is refused here. Every PPDU airs at the highest
+		 * level above neither value. */
+		if (rstx_nrf52_phy_tx_power_parse(
+			    nrf52_tx_power_table,
+			    ARRAY_SIZE(nrf52_tx_power_table), value,
+			    &d->broadcast_power_dbm) == NULL) {
+			return RSTX_RAL_PORT_CONF_INVALID_VALUE;
+		}
+		d->tx_level = rstx_nrf52_phy_tx_level_under(
+			nrf52_tx_power_table, ARRAY_SIZE(nrf52_tx_power_table),
+			d->tx_power_dbm, d->broadcast_power_dbm);
 		if (d->awake) {
 			nrf52_apply_tx_power(d);
 		}
@@ -3684,6 +3710,9 @@ static int nrf52_port_conf_read(const struct rstx_ral_port *port,
 	switch (attribute) {
 	case RSTX_RAL_ATTR_PHY_TX_POWER:
 		*value = (rstx_ral_conf_value_t)(int32_t)d->tx_power_dbm;
+		return 0;
+	case RSTX_RAL_ATTR_PHY_BROADCAST_TX_POWER:
+		*value = (rstx_ral_conf_value_t)(int32_t)d->broadcast_power_dbm;
 		return 0;
 	case RSTX_RAL_ATTR_PHY_MAX_TX_POWER:
 		/* Served so phyTxPower validation has a visible bound

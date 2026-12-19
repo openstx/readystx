@@ -1513,7 +1513,7 @@ struct rstx_bcast {
 	 *  the same Core, which requests that skip first. @note internal */
 	uint32_t tf_remaining_tu;
 	uint32_t elapsed_tu;	/**< TU of the reserved interval already opened, against cfg.duration_tu. @note internal */
-	uint8_t misses;	/**< Follower: consecutive missed receptions, held at UINT8_MAX once there. @note internal */
+	uint8_t misses;	/**< Follower: consecutive missed timeframes, the run leaving at resync_threshold before it could reach UINT8_MAX. @note internal */
 	/** Whether this run has handed its TFC store a value. @note internal */
 	bool tfc_recorded;
 	/** A synchronization left the counter where the follower's next
